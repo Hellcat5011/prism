@@ -33,9 +33,9 @@ const SPACING: f64 = 12.0;
 /// Room on the screen edge's side for the running indicator.
 const INDICATOR: f64 = 8.0;
 /// How long the dock stays after the pointer has left.
-const HIDE_DELAY: Duration = Duration::from_millis(400);
+pub const HIDE_DELAY: Duration = Duration::from_millis(400);
 /// Slide in and out.
-const SPRING_SLIDE: (f64, f64) = (0.36, 0.9);
+pub const SPRING_SLIDE: (f64, f64) = (0.36, 0.9);
 
 // ── Pins ──────────────────────────────────────────────────────────────────
 

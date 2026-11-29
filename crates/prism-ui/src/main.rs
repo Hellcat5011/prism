@@ -2811,6 +2811,14 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                 }
                 continue;
             }
+            // Volume, brightness and simple notifications may show on the bar instead.
+            let fullscreen = tracker.as_ref().is_some_and(|t| t.focused_fullscreen());
+            let Some(cmd) = (match desktop.as_mut() {
+                Some(d) => d.offer_bar_event(cmd, fullscreen),
+                None => Some(cmd),
+            }) else {
+                continue;
+            };
             handle_command(cmd, &conn, &globals, &mut overlays, &mut edit, &mut toasts, &mut res, &waker);
         }
 

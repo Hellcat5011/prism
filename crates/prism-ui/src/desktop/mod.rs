@@ -19,6 +19,8 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 pub mod bar;
+pub mod bar_events;
+pub mod bar_looks;
 pub mod cal_looks;
 pub mod cat;
 pub mod clock_faces;
@@ -184,8 +186,8 @@ enum PointerOn {
     Menu,
     Catcher,
     Panel(panel::PanelId),
-    /// The strip along the screen edge that brings a hidden dock back.
-    Strip,
+    /// The strip along the screen edge that brings a hidden dock or bar back.
+    Strip(panel::PanelId),
     /// A hot corner (0 top left, 1 top right, 2 bottom left, 3 bottom right).
     Corner(usize),
 }
@@ -454,6 +456,52 @@ impl Desktop {
 
     pub fn config_seq(&self) -> u64 {
         self.state.config_seq
+    }
+
+    /// Volume, brightness and notifications go to the bar when its style shows them
+    /// (Settings > Bar > On the Bar). Returns the command when the bar does not take it, or
+    /// takes it only partly (a side bar's marker: the popup shows the text too).
+    /// `fullscreen`: a fullscreen window has focus and may cover the bar.
+    pub fn offer_bar_event(&mut self, cmd: prism_common::UiCommand, fullscreen: bool) -> Option<prism_common::UiCommand> {
+        use bar_events::{Content, Level};
+        use prism_common::{NotifOverlayMessage, UiCommand};
+        let d = &mut self.state;
+        let cfg = &d.config.bar;
+        let kind = bar_looks::Kind::of(cfg);
+        if d.panels.bar.is_none() || kind == bar_looks::Kind::Classic || fullscreen || d.panels.bar_state.hide.hidden() {
+            return Some(cmd);
+        }
+        let vertical = bar::is_vertical(cfg);
+        let events = &mut d.panels.bar_state.events;
+        events.set_kind(kind);
+        let rest = match &cmd {
+            UiCommand::Osd { kind: what, value } if cfg.show_osd => {
+                let level = if what == "brightness" { Level::Brightness } else { Level::Volume };
+                events.level(level, (*value as f64 / 100.0).clamp(0.0, 1.0), &d.style);
+                None
+            }
+            UiCommand::Notify(NotifOverlayMessage::Add { summary, body, urgency, actions, preview, .. }) => {
+                let buttons = actions.iter().any(|(key, _)| key != "default");
+                let fits = match cfg.notifications.as_str() {
+                    "all" => *urgency < 2 && !buttons,
+                    "simple" => *urgency < 2 && !buttons && !*preview,
+                    _ => false,
+                };
+                if !fits {
+                    Some(cmd)
+                } else if vertical {
+                    events.message(Content::Marker, &d.style);
+                    Some(cmd)
+                } else {
+                    events.message(Content::Message { summary: summary.clone(), body: body.clone() }, &d.style);
+                    None
+                }
+            }
+            _ => Some(cmd),
+        };
+        let qh = self.queue.handle();
+        self.state.mark_panel(panel::PanelId::Bar, &qh);
+        rest
     }
 
     pub fn inotify_fd(&self) -> Option<i32> {
@@ -1357,7 +1405,7 @@ impl Desk {
                 }
             }
             PointerOn::Panel(id) => self.panel_click(id, button, qh),
-            PointerOn::None | PointerOn::Strip | PointerOn::Corner(_) => {}
+            PointerOn::None | PointerOn::Strip(_) | PointerOn::Corner(_) => {}
         }
     }
 
@@ -1956,7 +2004,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desk {
                 } else if d.panels.dock.as_ref().is_some_and(|p| p.owns(&surface)) {
                     PointerOn::Panel(panel::PanelId::Dock)
                 } else if d.panels.strip.as_ref().is_some_and(|s| s.owns(&surface)) {
-                    PointerOn::Strip
+                    PointerOn::Strip(panel::PanelId::Dock)
+                } else if d.panels.bar_strip.as_ref().is_some_and(|s| s.owns(&surface)) {
+                    PointerOn::Strip(panel::PanelId::Bar)
                 } else if let Some(i) = d.corners.which(&surface) {
                     PointerOn::Corner(i)
                 } else if d.menu.as_ref().map(|m| m.surface == surface).unwrap_or(false) {
@@ -1970,7 +2020,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desk {
                 d.panels.hover = None;
                 d.cat.hover(d.ptr_on == PointerOn::Widget(WidgetId::Cat));
                 d.corner_pointer(if let PointerOn::Corner(i) = d.ptr_on { Some(i) } else { None });
-                d.panel_pointer();
+                d.panel_pointer(qh);
                 d.on_motion(qh);
             }
             wl_pointer::Event::Leave { .. } => {
@@ -1981,7 +2031,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desk {
                 d.pressed = false;
                 d.cat.hover(false);
                 d.corner_pointer(None);
-                d.panel_pointer();
+                d.panel_pointer(qh);
                 if let PointerOn::Panel(id) = prev {
                     d.panel_left(id, qh);
                 }

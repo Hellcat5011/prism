@@ -26,6 +26,7 @@ use crate::ui::Style;
 use crate::uikit::{self, ButtonKind, Dropdown, Palette};
 use crate::desktop::clock_faces::Face;
 use crate::desktop::layout::WidgetId;
+use crate::desktop::bar;
 use crate::desktop::styles;
 use crate::waker::Waker;
 use std::sync::atomic::Ordering::Relaxed;
@@ -166,6 +167,8 @@ enum Control {
     Calendars,
     /// Settings > Widgets: a preview of each style of the chosen widget; a click picks it.
     WidgetStyles,
+    /// Settings > Bar: a preview strip of each bar style; a click picks it.
+    BarStyles,
     /// Small print at the end of a tab (the row subtitle); not focusable, hidden in search results.
     Note,
     /// Section heading (the row title) grouping the rows after it; not focusable, hidden
@@ -224,6 +227,11 @@ fn selected_widget() -> WidgetId {
 
 fn widget_searching() -> bool {
     WIDGET_SEARCH.load(Relaxed)
+}
+
+/// A row about bar style `id`: shown while it is the bar's style, and in search results.
+fn bar_style_shown(c: &Config, id: &str) -> bool {
+    widget_searching() || c.bar.style_id() == id
 }
 
 /// A row about widget `id`: shown while it is the chosen widget, and in search results.
@@ -362,6 +370,22 @@ fn preview_clock(id: WidgetId) -> Option<u64> {
         WidgetId::Clock => Some(secs / 60),
         _ => None,
     }
+}
+
+/// The bar previews: drawn this long, then scaled to the row's width.
+const BAR_PREVIEW_W: f64 = 820.0;
+const BAR_PREVIEW_T: f64 = 40.0;
+
+/// Height of one bar style's tile in a row `w` wide.
+fn bar_tile_h(w: f64) -> f64 {
+    let scale = (w - 36.0) / BAR_PREVIEW_W;
+    BAR_PREVIEW_T * scale + 28.0 + STYLE_LABEL_H
+}
+
+/// Height of the bar style previews.
+fn bar_styles_height(w: f64) -> f64 {
+    let n = bar::STYLES.len() as f64;
+    n * bar_tile_h(w) + (n - 1.0) * STYLE_GAP
 }
 
 /// Height of the chosen widget's style previews.
@@ -525,6 +549,7 @@ impl Control {
             Control::Pills { get, .. } => Some(get(c).join(",")),
             Control::BarModules => Some(format!("{:?}", (&c.bar.left, &c.bar.center, &c.bar.right))),
             Control::WidgetStyles => Some(selected_widget().cfg(&c.desktop_layout).style.clone()),
+            Control::BarStyles => Some(c.bar.style_id().to_string()),
             Control::Buttons(_) | Control::Heading | Control::Note | Control::Calendars => None,
         }
     }
@@ -544,6 +569,7 @@ impl Control {
                 to.bar.center = from.bar.center.clone();
                 to.bar.right = from.bar.right.clone();
             }
+            Control::BarStyles => to.bar.set_style(from.bar.style_id()),
             Control::WidgetStyles => {
                 let id = selected_widget();
                 id.cfg_mut(&mut to.desktop_layout).style = id.cfg(&from.desktop_layout).style.clone();
@@ -813,27 +839,56 @@ fn rows() -> Vec<Row> {
         heading(5, "Bar"),
         Row { tab: 5, title: "Show Bar", subtitle: "A panel along one edge of the screen.", visible: always,
             control: Switch(|c| c.bar.enabled, |c, v| c.bar.enabled = v) },
+        Row { tab: 5, title: "Style", subtitle: "", visible: |_| !widget_searching(), control: BarStyles },
+        // ── The chosen style's own options ──
+        Row { tab: 5, title: "Layout", subtitle: "Edge to edge, one floating panel, or a separate island for each section.", visible: |c| bar_style_shown(c, "classic"),
+            control: Combo { options: |_| opts(&[("Full Width", "full"), ("Floating", "floating"), ("Islands", "islands")]), get: |c| c.bar.layout_id().to_string(), set: |c, v| c.bar.set_layout(v), fonts: false } },
+        Row { tab: 5, title: "Layout", subtitle: "A floating panel with rounded corners, or fixed edge to edge.", visible: |c| widget_searching() || c.bar.style_id() != "classic",
+            control: Combo { options: |_| opts(&[("Floating", "floating"), ("Fixed", "full")]), get: |c| if c.bar.edge_to_edge() { "full".into() } else { "floating".into() }, set: |c, v| c.bar.set_layout(v), fonts: false } },
+        Row { tab: 5, title: "Workspace Style", subtitle: "How workspaces are drawn.", visible: |c| bar_style_shown(c, "classic"),
+            control: Combo { options: |_| opts(&[("Numbers", "numbers"), ("Dots", "dots"), ("Pills", "pills")]), get: |c| c.bar.workspace_style.clone(), set: |c, v| c.bar.workspace_style = v.to_string(), fonts: false } },
+        Row { tab: 5, title: "Rainbow Edge", subtitle: "A spectrum line along the bar's inner edge, brightest under the active workspace.", visible: |c| bar_style_shown(c, "prism"),
+            control: Switch(|c| c.bar.prism_rainbow_edge, |c, v| c.bar.prism_rainbow_edge = v) },
+        Row { tab: 5, title: "Paper", subtitle: "Cream paper, or paper tinted with your colour scheme.", visible: |c| bar_style_shown(c, "halftone"),
+            control: Combo { options: |_| opts(&[("Cream", "cream"), ("Palette Colour", "palette")]), get: |c| c.bar.halftone_paper.clone(), set: |c, v| c.bar.halftone_paper = v.to_string(), fonts: false } },
+        Row { tab: 5, title: "Sound Effects", subtitle: "Comic words such as POW! and WHOOSH when something happens on the bar.", visible: |c| bar_style_shown(c, "halftone"),
+            control: Switch(|c| c.bar.halftone_effects, |c, v| c.bar.halftone_effects = v) },
+        Row { tab: 5, title: "Prompt Name", subtitle: "The name in the prompt at the start of the bar.", visible: |c| bar_style_shown(c, "terminal"),
+            control: Text { get: |c| c.bar.terminal_prompt.clone(), set: |c, v| { c.bar.terminal_prompt = v.trim().to_string(); true }, placeholder: "prism", browse: false } },
+        Row { tab: 5, title: "Workspace Names", subtitle: "Names for the workspaces in order, separated by commas, such as web, code, chat. Empty: their numbers only. A side bar shows the numbers.", visible: |c| bar_style_shown(c, "terminal"),
+            control: Text { get: |c| c.bar.terminal_names.clone(), set: |c, v| { c.bar.terminal_names = v.trim().to_string(); true }, placeholder: "web, code, chat", browse: false } },
+        Row { tab: 5, title: "Text Colour", subtitle: "", visible: |c| bar_style_shown(c, "terminal"),
+            control: Combo { options: |_| opts(&[("Green", "green"), ("Amber", "amber"), ("Palette Colour", "palette")]), get: |c| c.bar.terminal_color.clone(), set: |c, v| c.bar.terminal_color = v.to_string(), fonts: false } },
+        Row { tab: 5, title: "Blinking Cursor", subtitle: "", visible: |c| bar_style_shown(c, "terminal"),
+            control: Switch(|c| c.bar.terminal_cursor_blink, |c, v| c.bar.terminal_cursor_blink = v) },
+        Row { tab: 5, title: "Shooting Stars", subtitle: "Now and then a shooting star crosses the bar.", visible: |c| bar_style_shown(c, "constellation"),
+            control: Combo { options: |_| opts(&[("Off", "off"), ("Rare", "rare"), ("Often", "often")]), get: |c| c.bar.constellation_shooting_stars.clone(), set: |c, v| c.bar.constellation_shooting_stars = v.to_string(), fonts: false } },
+        Row { tab: 5, title: "Moon Phase", subtitle: "Tonight's moon beside the clock.", visible: |c| bar_style_shown(c, "constellation"),
+            control: Switch(|c| c.bar.constellation_moon, |c, v| c.bar.constellation_moon = v) },
+        // ── Every style ──
         Row { tab: 5, title: "Position", subtitle: "The screen edge the bar sits on.", visible: always,
             control: Combo { options: |_| opts(&[("Top", "top"), ("Bottom", "bottom"), ("Left", "left"), ("Right", "right")]), get: |c| c.bar.position.clone(), set: |c, v| c.bar.position = v.to_string(), fonts: false } },
-        Row { tab: 5, title: "Style", subtitle: "Edge to edge, one floating panel, or a separate island for each section.", visible: always,
-            control: Combo { options: |_| opts(&[("Full Width", "full"), ("Floating", "floating"), ("Islands", "islands")]), get: |c| c.bar.style.clone(), set: |c, v| c.bar.style = v.to_string(), fonts: false } },
         Row { tab: 5, title: "Thickness", subtitle: "How tall the bar is, or how wide on a side edge.", visible: always,
             control: Slider { min: 28.0, max: 64.0, step: 1.0, get: |c| c.bar.thickness as f64, set: |c, v| c.bar.thickness = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 5, title: "Screen Gap", subtitle: "Space between the bar and the screen edges.", visible: |c| c.bar.style != "full",
+        Row { tab: 5, title: "Screen Gap", subtitle: "Space between the bar and the screen edges.", visible: |c| !c.bar.edge_to_edge(),
             control: Slider { min: 0.0, max: 32.0, step: 1.0, get: |c| c.bar.gap as f64, set: |c, v| c.bar.gap = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 5, title: "Corner Radius", subtitle: "Roundness of the floating panel or islands.", visible: |c| c.bar.style != "full",
+        Row { tab: 5, title: "Corner Radius", subtitle: "Roundness of the bar's corners.", visible: |c| !c.bar.edge_to_edge(),
             control: Slider { min: 0.0, max: 32.0, step: 1.0, get: |c| c.bar.radius as f64, set: |c, v| c.bar.radius = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 5, title: "Opacity", subtitle: "How solid the bar's background is.", visible: always,
+        Row { tab: 5, title: "Opacity", subtitle: "How solid the bar's background is.", visible: |c| c.bar.style_id() != "halftone",
             control: Slider { min: 0.0, max: 1.0, step: 0.05, get: |c| c.bar.opacity as f64, set: |c, v| c.bar.opacity = v as f32, fmt: |v| format!("{:.0}%", v * 100.0) } },
-        Row { tab: 5, title: "Reserve Space", subtitle: "Windows stay clear of the bar instead of going under it.", visible: always,
+        Row { tab: 5, title: "Auto-Hide", subtitle: "The bar slides away and comes back when the pointer reaches its screen edge. Windows use the whole screen.", visible: always,
+            control: Switch(|c| c.bar.autohide, |c, v| c.bar.autohide = v) },
+        Row { tab: 5, title: "Reserve Space", subtitle: "Windows stay clear of the bar instead of going under it.", visible: |c| !c.bar.autohide,
             control: Switch(|c| c.bar.reserve_space, |c, v| c.bar.reserve_space = v) },
-        heading(5, "Modules"),
-        Row { tab: 5, title: "Arrangement", subtitle: "Drag modules between sections to arrange them. Click one to turn it on or off.", visible: always, control: BarModules },
-        heading(5, "Workspaces"),
-        Row { tab: 5, title: "Workspace Style", subtitle: "How workspaces are drawn.", visible: always,
-            control: Combo { options: |_| opts(&[("Numbers", "numbers"), ("Dots", "dots"), ("Pills", "pills")]), get: |c| c.bar.workspace_style.clone(), set: |c, v| c.bar.workspace_style = v.to_string(), fonts: false } },
         Row { tab: 5, title: "Hide Empty Workspaces", subtitle: "Only show workspaces with windows, and the active one.", visible: always,
             control: Switch(|c| c.bar.workspace_hide_empty, |c, v| c.bar.workspace_hide_empty = v) },
+        heading(5, "On the Bar"),
+        Row { tab: 5, title: "Volume and Brightness", subtitle: "Changes show on the bar in its style instead of the on-screen display, while the bar is on that screen.", visible: |c| c.bar.style_id() != "classic",
+            control: Switch(|c| c.bar.show_osd, |c, v| c.bar.show_osd = v) },
+        Row { tab: 5, title: "Notifications", subtitle: "Simple: notifications without buttons show on the bar; critical ones, ones with buttons or a picture preview (screenshots), and everything while a fullscreen window may cover the bar stay popups. All: popups only for critical ones and ones with buttons. A side bar shows a marker and the popup.", visible: |c| c.bar.style_id() != "classic",
+            control: Combo { options: |_| opts(&[("Off", "off"), ("Simple Ones", "simple"), ("All", "all")]), get: |c| c.bar.notifications.clone(), set: |c, v| c.bar.notifications = v.to_string(), fonts: false } },
+        heading(5, "Modules"),
+        Row { tab: 5, title: "Arrangement", subtitle: "Drag modules between sections to arrange them. Click one to turn it on or off.", visible: always, control: BarModules },
         heading(5, "Clock"),
         Row { tab: 5, title: "Time Format", subtitle: "strftime format, such as %H:%M or %I:%M %p.", visible: always,
             control: Text { get: |c| c.bar.clock_format.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.bar.clock_format = v.to_string(); true }, placeholder: "%H:%M", browse: false } },
@@ -1341,6 +1396,8 @@ pub struct SettingsView {
     /// The time the style previews were drawn for (see `preview_clock`); None when no preview
     /// that shows the time is on screen.
     preview_drawn: Option<u64>,
+    /// Settings > Bar's previews, one per style (their caches and markers).
+    bar_previews: Vec<bar::BarState>,
     /// The bar's module arrangement, as last drawn.
     board: Board,
     /// Pills as drawn (row, option, rect) and the one being dragged.
@@ -1441,6 +1498,7 @@ impl SettingsView {
             drag_start: None,
             tab: 0,
             preview_drawn: None,
+            bar_previews: Vec::new(),
             scroll: crate::ui::Scroller::default(),
             hover_fade: crate::ui::Fades::default(),
             knobs: crate::ui::Fades::default(),
@@ -1813,12 +1871,13 @@ impl SettingsView {
                 continue;
             }
             let sub = row_subtitle(r);
-            let th = 20.0 + if sub.is_empty() { 0.0 } else { 4.0 + wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles) { list.w } else { text_w }, None) };
+            let th = 20.0 + if sub.is_empty() { 0.0 } else { 4.0 + wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles) { list.w } else { text_w }, None) };
             let ctl_h = match r.control {
                 Control::Buttons(_) | Control::Pills { .. } => th + 12.0 + flow_height(&flow(cr, &button_labels(r, &draft), &p.family, list.w)),
                 Control::BarModules => th + 12.0 + board_height(&self.config.bar),
                 Control::Calendars => th + 12.0 + calendars_height(&self.cals),
                 Control::WidgetStyles => th + 12.0 + widget_styles_height(list.w),
+                Control::BarStyles => th + 12.0 + bar_styles_height(list.w),
                 _ => th.max(36.0),
             };
             heights.push(ctl_h + 28.0 + if group_start[k] { GROUP_H } else { 0.0 });
@@ -1868,6 +1927,7 @@ impl SettingsView {
                 Control::Text { browse: true, .. } => self.focus_order.extend([Hit::Control(i), Hit::Browse(i)]),
                 Control::Calendars => self.focus_order.extend((0..self.cals.labels().len()).map(|b| Hit::Button(i, b))),
                 Control::WidgetStyles => self.focus_order.extend((0..styles::styles(selected_widget()).len()).map(|b| Hit::Button(i, b))),
+                Control::BarStyles => self.focus_order.extend((0..bar::STYLES.len()).map(|b| Hit::Button(i, b))),
                 Control::Heading | Control::Note | Control::BarModules => {}
                 _ => self.focus_order.push(Hit::Control(i)),
             }
@@ -1917,7 +1977,7 @@ impl SettingsView {
             }
             let sub = row_subtitle(r);
             if !sub.is_empty() {
-                let sw = if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles) { list.w } else { text_w };
+                let sw = if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles) { list.w } else { text_w };
                 wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, sw, Some((list.x, ry + 24.0)));
             }
             let cx = list.x + list.w - CONTROL_W;
@@ -2020,6 +2080,10 @@ impl SettingsView {
                 Control::BarModules => {
                     let area = Rect { x: list.x, y: y + h - 14.0 - board_height(&draft.bar), w: list.w, h: board_height(&draft.bar) };
                     draw_board(cr, area, &draft.bar, &mut self.board, &p);
+                }
+                Control::BarStyles => {
+                    let area = Rect { x: list.x, y: y + h - 14.0 - bar_styles_height(list.w), w: list.w, h: bar_styles_height(list.w) };
+                    self.draw_bar_styles(cr, area, i, &draft, style, theme, &p);
                 }
                 Control::WidgetStyles => {
                     let area = Rect { x: list.x, y: y + h - 14.0 - widget_styles_height(list.w), w: list.w, h: widget_styles_height(list.w) };
@@ -2328,6 +2392,10 @@ impl SettingsView {
                     self.pick_widget_style(b);
                     return Effect::Redraw;
                 }
+                if matches!(self.rows[i].control, Control::BarStyles) {
+                    self.pick_bar_style(b);
+                    return Effect::Redraw;
+                }
                 // Pills toggle on release, unless dragged to a new place.
                 if let Some(r) = self.pills.iter().find(|(row, k, _)| *row == i && *k == b).map(|(_, _, r)| *r) {
                     self.pill_drag = Some(PillDrag { row: i, b, start: (x, y), pos: (x, y), offset: (x - r.x, y - r.y), size: (r.w, r.h), moved: false });
@@ -2357,7 +2425,7 @@ impl SettingsView {
                     }
                 }
                 Control::Combo { .. } => self.combo = Some((i, Dropdown::default())),
-                Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::Heading | Control::Note => {}
+                Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles | Control::Heading | Control::Note => {}
             },
         }
         Effect::Redraw
@@ -2625,6 +2693,10 @@ impl SettingsView {
                     self.pick_widget_style(b);
                     return Effect::Redraw;
                 }
+                if matches!(self.rows[i].control, Control::BarStyles) {
+                    self.pick_bar_style(b);
+                    return Effect::Redraw;
+                }
                 self.toggle_pill(i, b);
             }
             Some(Hit::Control(i)) => match &self.rows[i].control {
@@ -2640,7 +2712,7 @@ impl SettingsView {
                     let dd = Dropdown { hover: options(&self.config).iter().position(|(_, v)| *v == cur), ..Dropdown::default() };
                     self.combo = Some((i, dd));
                 }
-                Control::Slider { .. } | Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::Heading | Control::Note => {}
+                Control::Slider { .. } | Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles | Control::Heading | Control::Note => {}
             },
             _ => {}
         }
@@ -2772,6 +2844,49 @@ impl SettingsView {
             }
             self.hits.push((hit, tile));
         }
+    }
+
+    /// Settings > Bar: one strip per bar style, drawn by the bar's own code with sample data
+    /// and scaled to the row's width; the current style is ringed.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bar_styles(&mut self, cr: *mut Cairo, area: Rect, row: usize, draft: &Config, style: &Style, theme: &Theme, p: &Palette) {
+        let current = draft.bar.style_id();
+        let look = crate::desktop::widgets::Look::new(style, theme);
+        let backdrop = hex_to_rgba(&theme.background, 0.55);
+        let tile_h = bar_tile_h(area.w);
+        self.bar_previews.resize_with(bar::STYLES.len(), Default::default);
+        for (k, (label, value)) in bar::STYLES.iter().enumerate() {
+            let tile = Rect { x: area.x, y: area.y + k as f64 * (tile_h + STYLE_GAP), w: area.w, h: tile_h };
+            let hit = Hit::Button(row, k);
+            let hov = self.hover_fade.level(hit, self.hover == Some(hit), style);
+            let on = *value == current;
+            fill_rounded_rect(cr, tile.x, tile.y, tile.w, tile.h, 14.0, (p.fg.0, p.fg.1, p.fg.2, 0.05 + 0.05 * hov));
+            let well = Rect { x: tile.x + 8.0, y: tile.y + 8.0, w: tile.w - 16.0, h: tile.h - 8.0 - STYLE_LABEL_H };
+            fill_rounded_rect(cr, well.x, well.y, well.w, well.h, 10.0, backdrop);
+            let scale = (well.w - 20.0) / BAR_PREVIEW_W;
+            unsafe {
+                cairo_save(cr);
+                cairo_translate(cr, well.x + 10.0, well.y + (well.h - BAR_PREVIEW_T * scale) / 2.0);
+                cairo_scale(cr, scale, scale);
+                bar::draw_preview(cr, BAR_PREVIEW_W, BAR_PREVIEW_T, &draft.bar, value, &look, style, &mut self.bar_previews[k]);
+                cairo_restore(cr);
+            }
+            let lc = if on { p.accent } else { (p.fg.0, p.fg.1, p.fg.2, 0.75 + 0.25 * hov) };
+            draw_in_box(cr, label, &TextStyle { family: &p.family, px: 13.0, bold: on, color: lc }, tile.x, tile.y + tile.h - STYLE_LABEL_H, tile.w, STYLE_LABEL_H - 4.0, Align::Center);
+            if on {
+                stroke_rounded_rect(cr, tile.x + 1.0, tile.y + 1.0, tile.w - 2.0, tile.h - 2.0, 13.0, p.accent, 2.0);
+            }
+            self.hits.push((hit, tile));
+        }
+    }
+
+    /// Settings > Bar: give the bar style `k` of the list.
+    fn pick_bar_style(&mut self, k: usize) {
+        let Some((_, v)) = bar::STYLES.get(k).copied() else { return };
+        let before = self.config.clone();
+        let mut after = before.clone();
+        after.bar.set_style(v);
+        self.change(before, after);
     }
 
     /// Settings > Widgets: give the chosen widget style `k` of its list.

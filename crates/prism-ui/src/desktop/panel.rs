@@ -2,8 +2,8 @@
 // desktop/panel.rs — the surfaces of the bar and the dock
 //
 // Both are Top-layer surfaces of the desktop component, so they share its
-// tray, media and pointer. The dock slides by its layer margin. While it can
-// hide, a clear strip along the screen edge brings it back on hover.
+// tray, media and pointer. Both slide by their layer margin. While one can
+// hide, a clear strip along its screen edge brings it back on hover.
 // ─────────────────────────────────────────────────────────────────────────
 
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(300);
 /// Thickness of the strip that brings a hidden dock back, and its shortest length.
 const STRIP: f64 = 4.0;
 const STRIP_MIN: f64 = 320.0;
+/// Time between frames of the bar's auto-hide slide (about 144 a second).
+const SLIDE_STEP: Duration = Duration::from_millis(7);
 /// Wheel movement per workspace.
 const WHEEL_STEP: f64 = 15.0;
 
@@ -129,8 +131,9 @@ impl Strip {
     }
 }
 
+/// Whose strip it is.
 #[derive(Clone, Copy)]
-pub struct StripTag;
+pub struct StripTag(pub PanelId);
 
 /// Panels' share of the desktop's state.
 #[derive(Default)]
@@ -138,6 +141,8 @@ pub struct Panels {
     pub bar: Option<Panel>,
     pub dock: Option<Panel>,
     pub strip: Option<Strip>,
+    /// The bar's strip while it auto-hides.
+    pub bar_strip: Option<Strip>,
     pub bar_state: bar::BarState,
     pub dock_state: dock::DockState,
     pub hover: Option<PanelHit>,
@@ -169,7 +174,7 @@ impl Desk {
             return None;
         }
         let t = c.thickness.clamp(24, 96);
-        let gap = if c.style == "full" { 0 } else { c.gap as i32 };
+        let gap = if c.edge_to_edge() { 0 } else { c.gap as i32 };
         let (sw, sh) = self.screen;
         let (g, tf) = (gap as f64, t as f64);
         let (anchor, size, margin, rect) = match c.position.as_str() {
@@ -179,8 +184,9 @@ impl Desk {
             _ => (Anchor::Top | Anchor::Left | Anchor::Right, (0, t), (gap, gap, 0, gap), Rect { x: g, y: g, w: sw - 2.0 * g, h: tf }),
         };
         // Islands leave gaps between their pills; Mango would blur the whole surface.
-        let namespace = if c.style == "islands" { "prism-bar-solid".to_string() } else { self.style.namespace("prism-bar") };
-        Some(Spec { namespace, anchor, size, margin, exclusive: if c.reserve_space { t as i32 } else { 0 }, rect })
+        let namespace = if c.style_id() == "classic" && c.layout_id() == "islands" { "prism-bar-solid".to_string() } else { self.style.namespace("prism-bar") };
+        let exclusive = if c.reserve_space && !c.autohide { t as i32 } else { 0 };
+        Some(Spec { namespace, anchor, size, margin, exclusive, rect })
     }
 
     fn dock_spec(&self) -> Option<Spec> {
@@ -266,6 +272,9 @@ impl Desk {
             *slot = Some(Panel { surface, layer, spec, size: (0, 0), configured: false, bufs: Vec::new(), frame_cb: None, frame_since: Instant::now(), dirty: true, animating: false, hits: Vec::new() });
             if id == PanelId::Dock {
                 self.settle_dock();
+            } else {
+                let h = &mut self.panels.bar_state.hide;
+                h.offset.snap(if self.config.bar.autohide && !h.hovered { 1.0 } else { 0.0 });
             }
         }
         self.mark_panel(id, qh);
@@ -286,51 +295,72 @@ impl Desk {
 
     fn sync_strip(&mut self, qh: &QueueHandle<Self>) {
         let c = &self.config.dock;
-        let want = self.panels.dock.as_ref().filter(|_| c.autohide != "off").map(|p| {
+        let dock = self.panels.dock.as_ref().filter(|_| c.autohide != "off").map(|p| {
             let length = if dock::is_vertical(c) { p.spec.size.1 } else { p.spec.size.0 };
             (c.position.clone(), (length as f64).max(STRIP_MIN) as u32)
         });
-        if let Some(s) = &self.panels.strip {
-            if want.as_ref().is_none_or(|(pos, len)| *pos != s.position || *len != s.length) {
-                if let Some(s) = self.panels.strip.take() {
-                    s.destroy();
-                }
+        // The bar's strip runs along its whole edge (length 0).
+        let bar = self.panels.bar.as_ref().filter(|_| self.config.bar.autohide).map(|_| (self.config.bar.position.clone(), 0));
+        self.sync_strip_of(PanelId::Dock, dock, qh);
+        self.sync_strip_of(PanelId::Bar, bar, qh);
+    }
+
+    fn strip_slot(&mut self, id: PanelId) -> &mut Option<Strip> {
+        match id {
+            PanelId::Bar => &mut self.panels.bar_strip,
+            PanelId::Dock => &mut self.panels.strip,
+        }
+    }
+
+    /// Make `id`'s strip match `want` (edge, length; 0: the whole edge), or remove it.
+    fn sync_strip_of(&mut self, id: PanelId, want: Option<(String, u32)>, qh: &QueueHandle<Self>) {
+        let slot = self.strip_slot(id);
+        if slot.as_ref().is_some_and(|s| want.as_ref().is_none_or(|(pos, len)| *pos != s.position || *len != s.length)) {
+            if let Some(s) = slot.take() {
+                s.destroy();
             }
         }
         let Some((position, length)) = want else { return };
-        if self.panels.strip.is_some() {
+        if slot.is_some() {
             return;
         }
         let (Some(comp), Some(ls)) = (self.compositor.clone(), self.layer_shell.clone()) else { return };
         let surface = comp.create_surface(qh, ());
         // Shares the scrim's namespace: never blurred or animated by the compositor.
-        let layer = ls.get_layer_surface(&surface, self.output.as_ref(), Layer::Top, "prism-scrim".to_string(), qh, StripTag);
+        let layer = ls.get_layer_surface(&surface, self.output.as_ref(), Layer::Top, "prism-scrim".to_string(), qh, StripTag(id));
         let thin = STRIP as u32;
-        match position.as_str() {
-            "left" => {
-                layer.set_anchor(Anchor::Left);
-                layer.set_size(thin, length);
-            }
-            "right" => {
-                layer.set_anchor(Anchor::Right);
-                layer.set_size(thin, length);
-            }
-            _ => {
-                layer.set_anchor(Anchor::Bottom);
-                layer.set_size(length, thin);
-            }
+        let whole = length == 0;
+        let (edge, across) = match position.as_str() {
+            "left" => (Anchor::Left, Anchor::Top | Anchor::Bottom),
+            "right" => (Anchor::Right, Anchor::Top | Anchor::Bottom),
+            "top" => (Anchor::Top, Anchor::Left | Anchor::Right),
+            _ => (Anchor::Bottom, Anchor::Left | Anchor::Right),
+        };
+        layer.set_anchor(if whole { edge | across } else { edge });
+        if matches!(position.as_str(), "left" | "right") {
+            layer.set_size(thin, length);
+        } else {
+            layer.set_size(length, thin);
         }
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         surface.commit();
-        self.panels.strip = Some(Strip { surface, layer, viewport: None, buffer: None, position, length });
+        *self.strip_slot(id) = Some(Strip { surface, layer, viewport: None, buffer: None, position, length });
     }
 
     // ── Drawing ───────────────────────────────────────────────────────
 
     pub(super) fn mark_panel(&mut self, id: PanelId, qh: &QueueHandle<Self>) {
+        // A bar settled off screen draws when it next slides in.
+        let off_screen = id == PanelId::Bar && {
+            let o = &self.panels.bar_state.hide.offset;
+            o.target() == 1.0 && o.settled(0.002)
+        };
         let Some(p) = self.panel_mut(id) else { return };
         p.dirty = true;
+        if off_screen {
+            return;
+        }
         if p.configured && p.frame_cb.is_none() {
             self.draw_panel(id, qh);
         }
@@ -376,8 +406,23 @@ impl Desk {
         };
         if id == PanelId::Dock {
             self.apply_dock_slide();
+        } else {
+            self.apply_bar_slide();
         }
-        let animating = crate::ui::take_anim_pending();
+        let mut animating = crate::ui::take_anim_pending();
+        // Sliding (auto-hide), the bar is partly or wholly off screen, where frame requests may
+        // go unanswered: pace the slide with a short timer instead. Settled off screen, nothing.
+        if id == PanelId::Bar {
+            let hide = &self.panels.bar_state.hide;
+            if !hide.offset.settled(0.002) {
+                animating = false;
+                self.panels.bar_state.wake_in(SLIDE_STEP);
+            } else if hide.offset.target() == 1.0 {
+                // Off screen: no blinking cursor or shooting star until it is back.
+                animating = false;
+                self.panels.bar_state.wake = None;
+            }
+        }
         unsafe {
             cairo_destroy(cr);
             cairo_surface_destroy(surf);
@@ -417,6 +462,22 @@ impl Desk {
         bar::draw(cr, w, h, &view, &mut self.panels.bar_state)
     }
 
+    /// Move the bar along its slide (auto-hide).
+    fn apply_bar_slide(&mut self) {
+        let c = &self.config.bar;
+        let Some(p) = &self.panels.bar else { return };
+        let hidden = self.panels.bar_state.hide.offset.animated(0.002);
+        let (top, right, bottom, left) = p.spec.margin;
+        let travel = c.thickness.clamp(24, 96) as f64 + c.gap as f64 + 2.0;
+        let shift = (travel * hidden).round() as i32;
+        match c.position.as_str() {
+            "left" => p.layer.set_margin(top, right, bottom, left - shift),
+            "right" => p.layer.set_margin(top, right - shift, bottom, left),
+            "bottom" => p.layer.set_margin(top, right, bottom - shift, left),
+            _ => p.layer.set_margin(top - shift, right, bottom, left),
+        }
+    }
+
     /// Move the dock along its slide.
     fn apply_dock_slide(&mut self) {
         let c = &self.config.dock;
@@ -429,6 +490,22 @@ impl Desk {
             "right" => p.layer.set_margin(0, edge, 0, 0),
             _ => p.layer.set_margin(0, 0, edge, 0),
         }
+    }
+
+    /// Auto-hide: head for shown or hidden now; returns ms until the next decision is due.
+    fn bar_visibility(&mut self, qh: &QueueHandle<Self>) -> Option<i32> {
+        let menu_open = self.menu.as_ref().is_some_and(|m| !m.key.starts_with(DOCK_MENU));
+        let before = self.panels.bar_state.hide.offset.target();
+        let wait = self.panels.bar_state.hide.update(self.config.bar.autohide, menu_open, &self.style);
+        if self.panels.bar_state.hide.offset.target() != before {
+            // Off screen, the bar's last frame request is never answered: do not wait for it,
+            // or the slide starts late and the bar pops in.
+            if let Some(p) = self.panels.bar.as_mut() {
+                p.frame_cb = None;
+            }
+            self.mark_panel(PanelId::Bar, qh);
+        }
+        wait.map(|w| w.as_millis() as i32 + 5)
     }
 
     // ── Time ──────────────────────────────────────────────────────────
@@ -453,6 +530,20 @@ impl Desk {
             }
             if bar::clock_ticks(&self.config.bar) {
                 next = Some(1000 - now.millis as i32 + 15);
+            }
+            if let Some(ms) = self.bar_visibility(qh) {
+                next = Some(next.map_or(ms, |n| n.min(ms)));
+            }
+            // Something timed in the bar's style: a blinking cursor, a shooting star.
+            if let Some(at) = self.panels.bar_state.wake {
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    self.panels.bar_state.wake = None;
+                    self.mark_panel(PanelId::Bar, qh);
+                } else {
+                    let ms = left.as_millis() as i32 + 1;
+                    next = Some(next.map_or(ms, |n| n.min(ms)));
+                }
             }
         }
         if self.panels.dock.is_some() {
@@ -488,10 +579,18 @@ impl Desk {
     // ── Input ─────────────────────────────────────────────────────────
 
     /// The pointer came onto a panel or the strip, or left them.
-    pub(super) fn panel_pointer(&mut self) {
-        let hovered = matches!(self.ptr_on, PointerOn::Panel(PanelId::Dock) | PointerOn::Strip);
+    pub(super) fn panel_pointer(&mut self, qh: &QueueHandle<Self>) {
+        let hovered = matches!(self.ptr_on, PointerOn::Panel(PanelId::Dock) | PointerOn::Strip(PanelId::Dock));
         if self.panels.dock_state.hovered != hovered {
             self.panels.dock_state.hovered = hovered;
+        }
+        let on_bar = matches!(self.ptr_on, PointerOn::Panel(PanelId::Bar) | PointerOn::Strip(PanelId::Bar));
+        if self.panels.bar_state.hide.hovered != on_bar {
+            self.panels.bar_state.hide.hovered = on_bar;
+            // Slide in at once rather than at the next tick.
+            if self.panels.bar.is_some() {
+                self.bar_visibility(qh);
+            }
         }
     }
 
@@ -735,16 +834,16 @@ impl Dispatch<wl_buffer::WlBuffer, PanelId> for Desk {
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, StripTag> for Desk {
-    fn event(d: &mut Self, ls: &ZwlrLayerSurfaceV1, ev: zwlr_layer_surface_v1::Event, _: &StripTag, _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(d: &mut Self, ls: &ZwlrLayerSurfaceV1, ev: zwlr_layer_surface_v1::Event, tag: &StripTag, _: &Connection, qh: &QueueHandle<Self>) {
         match ev {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 ls.ack_configure(serial);
                 let (Some(sp), Some(vp)) = (d.single_pixel.clone(), d.viewporter.clone()) else { return };
-                let Some(s) = d.panels.strip.as_mut() else { return };
+                let Some(s) = d.strip_slot(tag.0).as_mut() else { return };
                 let viewport = s.viewport.get_or_insert_with(|| vp.get_viewport(&s.surface, qh, ()));
                 viewport.set_destination(width.max(1) as i32, height.max(1) as i32);
                 if s.buffer.is_none() {
-                    let buffer = sp.create_u32_rgba_buffer(0, 0, 0, 0, qh, StripTag);
+                    let buffer = sp.create_u32_rgba_buffer(0, 0, 0, 0, qh, *tag);
                     s.surface.attach(Some(&buffer), 0, 0);
                     s.surface.damage_buffer(0, 0, 1, 1);
                     s.buffer = Some(buffer);
@@ -752,7 +851,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, StripTag> for Desk {
                 s.surface.commit();
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                if let Some(s) = d.panels.strip.take() {
+                if let Some(s) = d.strip_slot(tag.0).take() {
                     s.destroy();
                 }
             }

@@ -944,8 +944,12 @@ pub struct BarConfig {
     pub enabled: bool,
     /// top, bottom, left or right.
     pub position: String,
-    /// full (edge to edge), floating (one rounded panel) or islands (one pill per section).
+    /// classic, prism, halftone, terminal or constellation. Older configs kept the Classic
+    /// layout here (full, floating, islands): `style_id` and `layout_id` read both.
     pub style: String,
+    /// full (edge to edge), floating (one rounded panel) or, Classic only, islands (one pill
+    /// per section). The other styles show islands as floating.
+    pub layout: String,
     pub thickness: u32,
     /// Gap to the screen edges in the floating and islands styles.
     pub gap: u32,
@@ -953,6 +957,8 @@ pub struct BarConfig {
     pub opacity: f32,
     /// Windows stay clear of the bar.
     pub reserve_space: bool,
+    /// The bar slides off screen until the pointer reaches its screen edge.
+    pub autohide: bool,
     pub left: Vec<String>,
     pub center: Vec<String>,
     pub right: Vec<String>,
@@ -971,6 +977,30 @@ pub struct BarConfig {
     pub updates_command: String,
     /// Hours between update checks.
     pub updates_interval_hours: u32,
+    /// Volume and brightness changes show on the bar instead of the OSD while the bar is on
+    /// screen (styles other than Classic).
+    pub show_osd: bool,
+    /// Notifications on the bar (styles other than Classic): off, simple (no buttons, not
+    /// critical, no picture; the others stay popups) or all (popups only for critical ones and
+    /// ones with buttons).
+    pub notifications: String,
+    /// Prism: the spectrum line along the bar's edge.
+    pub prism_rainbow_edge: bool,
+    /// Halftone: cream paper or the palette's colour.
+    pub halftone_paper: String,
+    /// Halftone: comic sound effects (POW!, WHOOSH) for events.
+    pub halftone_effects: bool,
+    /// Terminal: the name in the prompt segment.
+    pub terminal_prompt: String,
+    /// Terminal: workspace names, comma separated, in workspace order; empty: the
+    /// compositor's names.
+    pub terminal_names: String,
+    /// Terminal: green, amber or palette.
+    pub terminal_color: String,
+    pub terminal_cursor_blink: bool,
+    /// Constellation: off, rare or often.
+    pub constellation_shooting_stars: String,
+    pub constellation_moon: bool,
 }
 
 impl Default for BarConfig {
@@ -979,12 +1009,14 @@ impl Default for BarConfig {
         BarConfig {
             enabled: false,
             position: "top".into(),
-            style: "floating".into(),
+            style: "classic".into(),
+            layout: "floating".into(),
             thickness: 40,
             gap: 8,
             radius: 14,
             opacity: 0.8,
             reserve_space: true,
+            autohide: false,
             left: list(&["launcher", "workspaces"]),
             center: list(&["clock"]),
             right: list(&["mpris", "sysmon", "updates", "tray", "notifications", "power"]),
@@ -998,11 +1030,52 @@ impl Default for BarConfig {
             media_title: true,
             updates_command: String::new(),
             updates_interval_hours: 3,
+            show_osd: true,
+            notifications: "simple".into(),
+            prism_rainbow_edge: true,
+            halftone_paper: "cream".into(),
+            halftone_effects: true,
+            terminal_prompt: "prism".into(),
+            terminal_names: String::new(),
+            terminal_color: "green".into(),
+            terminal_cursor_blink: true,
+            constellation_shooting_stars: "rare".into(),
+            constellation_moon: true,
         }
     }
 }
 
+/// The Classic bar's layouts, which older configs stored as the bar's style.
+const BAR_LAYOUTS: [&str; 3] = ["full", "floating", "islands"];
+
 impl BarConfig {
+    /// The bar's style; an older config's layout in `style` means Classic.
+    pub fn style_id(&self) -> &str {
+        if BAR_LAYOUTS.contains(&self.style.as_str()) || self.style.is_empty() { "classic" } else { &self.style }
+    }
+
+    /// Classic's layout, also from an older config that kept it in `style`.
+    pub fn layout_id(&self) -> &str {
+        if BAR_LAYOUTS.contains(&self.style.as_str()) { &self.style } else { &self.layout }
+    }
+
+    /// Edge to edge: the full (Fixed) layout.
+    pub fn edge_to_edge(&self) -> bool {
+        self.layout_id() == "full"
+    }
+
+    /// Choose a style, keeping an older config's layout.
+    pub fn set_style(&mut self, style: &str) {
+        self.layout = self.layout_id().to_string();
+        self.style = style.to_string();
+    }
+
+    /// Choose Classic's layout.
+    pub fn set_layout(&mut self, layout: &str) {
+        self.style = self.style_id().to_string();
+        self.layout = layout.to_string();
+    }
+
     /// The modules of a section: 0 left, 1 center, 2 right.
     pub fn section(&self, section: usize) -> &[String] {
         match section {
@@ -1372,6 +1445,22 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_older_bar_style_is_classic_with_that_layout() {
+        let mut b: BarConfig = serde_json::from_str(r#"{"style": "islands"}"#).unwrap();
+        assert_eq!((b.style_id(), b.layout_id()), ("classic", "islands"));
+        b.set_style("prism");
+        assert_eq!((b.style_id(), b.layout_id()), ("prism", "islands"));
+        b.set_style("classic");
+        b.set_layout("full");
+        assert_eq!((b.style_id(), b.layout_id()), ("classic", "full"));
+        assert!(b.edge_to_edge());
+        b.set_style("terminal");
+        assert!(b.edge_to_edge());
+        let fresh = BarConfig::default();
+        assert_eq!((fresh.style_id(), fresh.layout_id()), ("classic", "floating"));
+    }
 
     #[test]
     fn greeter_theme_mirrors_the_lock_screen_by_default() {

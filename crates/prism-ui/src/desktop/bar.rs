@@ -8,8 +8,13 @@
 
 use prism_common::config::BarConfig;
 
+use std::time::{Duration, Instant};
+
 use crate::cairo_backend::*;
 use crate::ui::{Fades, SpringValue, Style};
+
+use super::bar_events::{self, Mask};
+use super::bar_looks::{self, Kind};
 
 use super::dbus::{MediaState, TrayItem};
 use super::layout::Rect;
@@ -39,6 +44,9 @@ const TITLE_MAX: f64 = 220.0;
 /// The active workspace's marker gliding between workspaces.
 const SPRING_GLIDE: (f64, f64) = (0.32, 0.82);
 
+/// The bar's styles as (label, value), in Settings' order.
+pub const STYLES: [(&str, &str); 5] = [("Classic", "classic"), ("Prism", "prism"), ("Halftone", "halftone"), ("Terminal", "terminal"), ("Constellation", "constellation")];
+
 #[derive(Default)]
 pub struct BarState {
     pub fades: Fades<PanelHit>,
@@ -47,6 +55,66 @@ pub struct BarState {
     pub wheel: f64,
     /// The clock text last drawn, to redraw when it changes.
     pub clock: String,
+    pub looks: bar_looks::LooksState,
+    /// Volume, brightness and notifications shown on the bar.
+    pub events: bar_events::Events,
+    pub hide: Hide,
+    /// The bar's size and corner radius as last drawn.
+    shape: (f64, f64, f64),
+    /// When the bar must be drawn again for something timed (a blinking cursor, a shooting
+    /// star), set by each draw.
+    pub wake: Option<Instant>,
+}
+
+/// Auto-hide: where the bar is on its slide and why.
+pub struct Hide {
+    /// 0 on screen, 1 hidden.
+    pub offset: SpringValue,
+    /// The pointer is on the bar or on the strip along its screen edge.
+    pub hovered: bool,
+    hide_at: Option<Instant>,
+}
+
+impl Default for Hide {
+    fn default() -> Self {
+        Hide { offset: SpringValue::new(0.0), hovered: false, hide_at: None }
+    }
+}
+
+impl Hide {
+    /// Head for shown or hidden; returns how long until the next decision is due.
+    pub fn update(&mut self, autohide: bool, menu_open: bool, style: &Style) -> Option<Duration> {
+        if !autohide || self.hovered || menu_open {
+            self.hide_at = None;
+            if self.offset.target() != 0.0 {
+                self.offset.set(0.0, super::dock::SPRING_SLIDE, style);
+            }
+            return None;
+        }
+        if self.offset.target() == 1.0 {
+            return None;
+        }
+        let now = Instant::now();
+        let at = *self.hide_at.get_or_insert(now + super::dock::HIDE_DELAY);
+        if now >= at {
+            self.hide_at = None;
+            self.offset.set(1.0, super::dock::SPRING_SLIDE, style);
+            return None;
+        }
+        Some(at - now)
+    }
+
+    /// Off screen, or on its way there.
+    pub fn hidden(&self) -> bool {
+        self.offset.target() == 1.0 || self.offset.value() > 0.5
+    }
+}
+
+impl BarState {
+    pub fn wake_in(&mut self, d: Duration) {
+        let at = Instant::now() + d;
+        self.wake = Some(self.wake.map_or(at, |w| w.min(at)));
+    }
 }
 
 /// What the modules show.
@@ -96,8 +164,59 @@ fn cell(t: f64) -> f64 {
     (t * 0.76).round()
 }
 
-fn workspace_cell(cfg: &BarConfig, t: f64) -> f64 {
-    if cfg.workspace_style == "numbers" { cell(t) } else { (t * 0.52).round() }
+fn workspace_cell(cfg: &BarConfig, kind: Kind, t: f64) -> f64 {
+    match kind {
+        Kind::Classic if cfg.workspace_style != "numbers" => (t * 0.52).round(),
+        Kind::Constellation => (t * 0.9).round(),
+        _ => cell(t),
+    }
+}
+
+/// Length of each shown workspace's place along the bar.
+fn workspace_sizes(cr: *mut Cairo, v: &BarView, list: &[&WorkspaceView], vertical: bool, t: f64) -> Vec<f64> {
+    let kind = Kind::of(v.cfg);
+    match kind {
+        Kind::Terminal if !vertical => list
+            .iter()
+            .enumerate()
+            .map(|(i, w)| measure(cr, &bar_looks::terminal_label(v.cfg, i, &w.name, true, false), &font(v.look, 13.0, true, v.look.fg)).0.ceil() + 14.0)
+            .collect(),
+        _ => vec![workspace_cell(v.cfg, kind, t); list.len()],
+    }
+}
+
+/// The clock's text on a horizontal bar, as the style writes it.
+fn clock_label(v: &BarView) -> String {
+    let text = clock_text(v.cfg, v.now);
+    if Kind::of(v.cfg) == Kind::Halftone { text.to_uppercase() } else { text }
+}
+
+fn clock_px(kind: Kind) -> f64 {
+    match kind {
+        Kind::Halftone => 15.0,
+        Kind::Terminal => 13.0,
+        _ => 14.0,
+    }
+}
+
+/// Constellation's moon beside the clock.
+fn shows_moon(v: &BarView, vertical: bool) -> bool {
+    Kind::of(v.cfg) == Kind::Constellation && v.cfg.constellation_moon && !vertical
+}
+
+/// Terminal's system monitor as one line of text.
+fn terminal_sysmon(v: &BarView) -> String {
+    let mut parts = Vec::new();
+    if v.cfg.sysmon_cpu {
+        parts.push(format!("cpu {}%", v.stats.cpu));
+    }
+    if v.cfg.sysmon_memory {
+        parts.push(format!("mem {}%", v.stats.memory));
+    }
+    if v.cfg.sysmon_temperature {
+        parts.push(v.stats.temperature.map_or_else(|| "tmp \u{2014}".to_string(), |t| format!("tmp {t}\u{b0}")));
+    }
+    parts.join("  ")
 }
 
 fn font<'a>(look: &'a Look, px: f64, bold: bool, color: Rgba) -> TextStyle<'a> {
@@ -106,10 +225,17 @@ fn font<'a>(look: &'a Look, px: f64, bold: bool, color: Rgba) -> TextStyle<'a> {
 
 /// Length of a module along the bar; 0 when it has nothing to show.
 fn module_len(cr: *mut Cairo, id: &str, v: &BarView, vertical: bool, t: f64) -> f64 {
+    let kind = Kind::of(v.cfg);
     match id {
-        "workspaces" => shown_workspaces(v).len() as f64 * workspace_cell(v.cfg, t),
+        "workspaces" => workspace_sizes(cr, v, &shown_workspaces(v), vertical, t).iter().sum(),
         "clock" if vertical => 44.0,
-        "clock" => measure(cr, &clock_text(v.cfg, v.now), &font(v.look, 14.0, true, v.look.fg)).0.ceil() + 16.0,
+        "clock" => {
+            let moon = if shows_moon(v, vertical) { 24.0 } else { 0.0 };
+            measure(cr, &clock_label(v), &font(v.look, clock_px(kind), true, v.look.fg)).0.ceil() + 16.0 + moon
+        }
+        "launcher" if kind == Kind::Terminal && !vertical => bar_looks::terminal_prompt_len(cr, v.look, &v.cfg.terminal_prompt, t),
+        "sysmon" if stat_count(v.cfg) == 0 => 0.0,
+        "sysmon" if kind == Kind::Terminal && !vertical => measure(cr, &terminal_sysmon(v), &font(v.look, 13.0, false, v.look.fg)).0.ceil() + 12.0,
         "sysmon" if vertical => stat_count(v.cfg) as f64 * 38.0,
         "sysmon" => stat_count(v.cfg) as f64 * 62.0,
         "tray" => v.tray.len() as f64 * cell(t),
@@ -189,53 +315,159 @@ fn logo_button(cr: *mut Cairo, r: Rect, v: &BarView, st: &mut BarState, hits: &m
     hits.push((hit, b));
 }
 
+/// Place `len` long at `pos` along the bar, `cross` wide across it, centred.
+fn place_rect(vertical: bool, pos: f64, len: f64, cross: f64, t: f64) -> Rect {
+    if vertical {
+        Rect { x: (t - cross) / 2.0, y: pos, w: cross, h: len }
+    } else {
+        Rect { x: pos, y: (t - cross) / 2.0, w: len, h: cross }
+    }
+}
+
+fn lerp_rect(a: Rect, b: Rect, k: f64) -> Rect {
+    Rect { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, w: a.w + (b.w - a.w) * k, h: a.h + (b.h - a.h) * k }
+}
+
 fn draw_workspaces(cr: *mut Cairo, r: Rect, vertical: bool, t: f64, v: &BarView, st: &mut BarState, hits: &mut Vec<(PanelHit, Rect)>) {
+    let kind = Kind::of(v.cfg);
     let list = shown_workspaces(v);
-    let size = workspace_cell(v.cfg, t);
-    let start = if vertical { r.y } else { r.x };
-    let place = |i: f64| centered(along(vertical, start + i * size, size, t), size);
+    if list.is_empty() {
+        return;
+    }
+    let sizes = workspace_sizes(cr, v, &list, vertical, t);
+    let mut pos = if vertical { r.y } else { r.x };
+    let places: Vec<Rect> = sizes
+        .iter()
+        .map(|len| {
+            let cross = if kind == Kind::Classic { *len } else { cell(t) };
+            let p = place_rect(vertical, pos, *len, cross, t);
+            pos += len;
+            p
+        })
+        .collect();
     let active = list.iter().position(|w| w.active);
-    // The marker glides to the active workspace.
-    let marker = active.map(|a| {
-        let target = a as f64;
-        let glide = st.glide.get_or_insert_with(|| SpringValue::new(target));
-        if glide.target() != target {
-            glide.set(target, SPRING_GLIDE, v.style);
+    // The marker glides to the active workspace; `speed` in places per second.
+    let (marker, speed) = match active {
+        Some(a) => {
+            let target = a as f64;
+            let glide = st.glide.get_or_insert_with(|| SpringValue::new(target));
+            if glide.target() != target {
+                glide.set(target, SPRING_GLIDE, v.style);
+            }
+            (Some(glide.animated(0.002).clamp(0.0, (places.len() - 1) as f64)), glide.state().1)
         }
-        glide.animated(0.002)
+        None => (None, 0.0),
+    };
+    let marker_rect = marker.map(|m| {
+        let (i, k) = (m.floor() as usize, m.fract());
+        lerp_rect(places[i], places[(i + 1).min(places.len() - 1)], k)
     });
+    st.looks.marker = marker_rect;
     let opaque_card = (v.look.card.0, v.look.card.1, v.look.card.2, 1.0);
-    if let Some(m) = marker {
-        let p = place(m);
-        match v.cfg.workspace_style.as_str() {
-            "numbers" => fill_rounded_rect(cr, p.x + 3.0, p.y + 3.0, p.w - 6.0, p.h - 6.0, 8.0, v.look.fg),
-            _ => {
-                let (w, h) = if v.cfg.workspace_style == "pills" { if vertical { (8.0, p.h - 4.0) } else { (p.w - 4.0, 8.0) } } else { (10.0, 10.0) };
-                fill_rounded_rect(cr, p.x + (p.w - w) / 2.0, p.y + (p.h - h) / 2.0, w, h, w.min(h) / 2.0, v.look.fg);
+    // Under the labels: each style's marker.
+    match kind {
+        Kind::Classic => {
+            if let Some(p) = marker_rect {
+                match v.cfg.workspace_style.as_str() {
+                    "numbers" => fill_rounded_rect(cr, p.x + 3.0, p.y + 3.0, p.w - 6.0, p.h - 6.0, 8.0, v.look.fg),
+                    _ => {
+                        let (w, h) = if v.cfg.workspace_style == "pills" { if vertical { (8.0, p.h - 4.0) } else { (p.w - 4.0, 8.0) } } else { (10.0, 10.0) };
+                        fill_rounded_rect(cr, p.x + (p.w - w) / 2.0, p.y + (p.h - h) / 2.0, w, h, w.min(h) / 2.0, v.look.fg);
+                    }
+                }
+            }
+        }
+        Kind::Prism => {
+            if let Some(p) = marker_rect {
+                bar_looks::prism_beam(cr, p, vertical, speed);
+            }
+        }
+        Kind::Halftone => {
+            for (i, w) in list.iter().enumerate() {
+                bar_looks::halftone_panel(cr, places[i], w.occupied || w.active);
+            }
+            if let Some(p) = marker_rect {
+                bar_looks::halftone_marker(cr, p, v.look);
+            }
+        }
+        Kind::Terminal => {
+            if let Some(p) = marker_rect {
+                fill_rounded_rect(cr, p.x + 1.0, p.y + 2.0, p.w - 2.0, p.h - 4.0, 2.0, (v.look.fg.0, v.look.fg.1, v.look.fg.2, 0.16));
+            }
+        }
+        Kind::Constellation => {
+            let stars: Vec<(f64, f64)> = places.iter().enumerate().map(|(i, p)| bar_looks::star_point(*p, list[i].index, vertical, t)).collect();
+            let lit: Vec<usize> = (0..list.len()).filter(|i| list[*i].occupied || list[*i].active).collect();
+            for pair in lit.windows(2) {
+                bar_looks::constellation_line(cr, stars[pair[0]], stars[pair[1]]);
+            }
+            if let Some(m) = marker {
+                if active.is_some_and(|a| (m - a as f64).abs() > 0.02) {
+                    let at = |x: f64| {
+                        let x = x.clamp(0.0, (stars.len() - 1) as f64);
+                        let (i, k) = (x.floor() as usize, x.fract());
+                        let (a, b) = (stars[i], stars[(i + 1).min(stars.len() - 1)]);
+                        (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
+                    };
+                    let back = if speed >= 0.0 { -0.8 } else { 0.8 };
+                    bar_looks::constellation_travel(cr, at(m + back), at(m), 1.0);
+                }
             }
         }
     }
     for (i, w) in list.iter().enumerate() {
-        let p = place(i as f64);
+        let p = places[i];
         let hit = PanelHit::Workspace(w.index);
         let level = st.fades.level(hit, v.hover == Some(hit), v.style);
-        if !w.active {
-            draw_hover(cr, Rect { x: p.x + 3.0, y: p.y + 3.0, w: p.w - 6.0, h: p.h - 6.0 }, level, v.look);
-        }
         // How much of this place the gliding marker covers.
         let over = marker.map_or(0.0, |m| 1.0 - (m - i as f64).abs().min(1.0));
         let dim = if w.occupied || w.active { 1.0 } else { 0.5 };
         let base = if w.urgent { v.look.error } else { (v.look.fg.0, v.look.fg.1, v.look.fg.2, dim) };
-        match v.cfg.workspace_style.as_str() {
-            "numbers" => {
-                let color = crate::ui::mix(base, opaque_card, over);
-                draw_in_box(cr, &w.name, &font(v.look, 13.0, w.active, color), p.x, p.y, p.w, p.h, Align::Center);
+        match kind {
+            Kind::Classic => {
+                if !w.active {
+                    draw_hover(cr, Rect { x: p.x + 3.0, y: p.y + 3.0, w: p.w - 6.0, h: p.h - 6.0 }, level, v.look);
+                }
+                match v.cfg.workspace_style.as_str() {
+                    "numbers" => {
+                        let color = crate::ui::mix(base, opaque_card, over);
+                        draw_in_box(cr, &w.name, &font(v.look, 13.0, w.active, color), p.x, p.y, p.w, p.h, Align::Center);
+                    }
+                    "pills" => {
+                        let (bw, bh) = if vertical { (4.0, p.h - 8.0) } else { (p.w - 8.0, 4.0) };
+                        fill_rounded_rect(cr, p.x + (p.w - bw) / 2.0, p.y + (p.h - bh) / 2.0, bw, bh, 2.0, base);
+                    }
+                    _ => fill_circle(cr, p.x + p.w / 2.0, p.y + p.h / 2.0, if w.occupied { 3.5 } else { 2.5 }, base),
+                }
             }
-            "pills" => {
-                let (bw, bh) = if vertical { (4.0, p.h - 8.0) } else { (p.w - 8.0, 4.0) };
-                fill_rounded_rect(cr, p.x + (p.w - bw) / 2.0, p.y + (p.h - bh) / 2.0, bw, bh, 2.0, base);
+            Kind::Prism | Kind::Halftone => {
+                if !w.active {
+                    draw_hover(cr, Rect { x: p.x + 3.0, y: p.y + 3.0, w: p.w - 6.0, h: p.h - 6.0 }, level, v.look);
+                }
+                let on_marker = if kind == Kind::Prism { (0.12, 0.05, 0.08, 1.0) } else { opaque_card };
+                let color = crate::ui::mix(base, on_marker, over);
+                let px = if kind == Kind::Halftone { 14.0 } else { 13.0 };
+                draw_in_box(cr, &w.name, &font(v.look, px, w.active || kind == Kind::Halftone, color), p.x, p.y, p.w, p.h, Align::Center);
             }
-            _ => fill_circle(cr, p.x + p.w / 2.0, p.y + p.h / 2.0, if w.occupied { 3.5 } else { 2.5 }, base),
+            Kind::Terminal => {
+                draw_hover(cr, Rect { x: p.x + 1.0, y: p.y + 2.0, w: p.w - 2.0, h: p.h - 4.0 }, level * 0.6, v.look);
+                let label = bar_looks::terminal_label(v.cfg, i, &w.name, w.active, vertical);
+                let alpha = if w.active { 1.0 } else if w.occupied { 0.75 } else { 0.4 };
+                let color = if w.urgent { v.look.error } else { (v.look.fg.0, v.look.fg.1, v.look.fg.2, alpha) };
+                draw_in_box(cr, &label, &font(v.look, 13.0, w.active, color), p.x, p.y, p.w, p.h, Align::Center);
+            }
+            Kind::Constellation => {
+                let (sx, sy) = bar_looks::star_point(p, w.index, vertical, t);
+                let lit = w.occupied || w.active;
+                let core = if lit { 1.6 } else { 1.0 } + over;
+                let glow = (if lit { 6.0 } else { 0.0 } + 10.0 * over + 4.0 * level).max(if level > 0.0 { 5.0 } else { 0.0 });
+                bar_looks::star(cr, sx, sy, core, if lit { 1.0 } else { 0.5 }, glow);
+                // The number beside its star, on the roomier side.
+                let above = if vertical { sx > t / 2.0 } else { sy > t / 2.0 };
+                let label = &font(v.look, 8.0, w.active, (v.look.fg.0, v.look.fg.1, v.look.fg.2, if lit { 0.7 } else { 0.4 }));
+                let (lx, ly) = if vertical { (if above { sx - 16.0 } else { sx + 4.0 }, sy + 2.0) } else { (sx + 4.0, if above { sy - 13.0 } else { sy + 2.0 }) };
+                draw_in_box(cr, &w.name, label, lx, ly, 12.0, 11.0, Align::Start);
+            }
         }
         hits.push((hit, p));
     }
@@ -246,12 +478,21 @@ fn draw_clock(cr: *mut Cairo, r: Rect, vertical: bool, v: &BarView) {
         let (h, m) = (v.now.format("%H"), v.now.format("%M"));
         draw_in_box(cr, &h, &font(v.look, 15.0, true, v.look.fg), r.x, r.y + 2.0, r.w, 20.0, Align::Center);
         draw_in_box(cr, &m, &font(v.look, 15.0, false, v.look.fg), r.x, r.y + 22.0, r.w, 20.0, Align::Center);
-    } else {
-        draw_in_box(cr, &clock_text(v.cfg, v.now), &font(v.look, 14.0, true, v.look.fg), r.x, r.y, r.w, r.h, Align::Center);
+        return;
+    }
+    let kind = Kind::of(v.cfg);
+    let moon = if shows_moon(v, vertical) { 24.0 } else { 0.0 };
+    draw_in_box(cr, &clock_label(v), &font(v.look, clock_px(kind), true, v.look.fg), r.x, r.y, r.w - moon, r.h, Align::Center);
+    if moon > 0.0 {
+        bar_looks::moon(cr, r.x + r.w - 14.0, r.y + r.h / 2.0, 6.0, bar_looks::moon_phase());
     }
 }
 
 fn draw_sysmon(cr: *mut Cairo, r: Rect, vertical: bool, v: &BarView) {
+    if Kind::of(v.cfg) == Kind::Terminal && !vertical {
+        draw_in_box(cr, &terminal_sysmon(v), &font(v.look, 13.0, false, v.look.fg), r.x + 6.0, r.y, r.w - 6.0, r.h, Align::Start);
+        return;
+    }
     let mut entries: Vec<(&str, String)> = Vec::new();
     if v.cfg.sysmon_cpu {
         entries.push((ICON_CPU, format!("{}%", v.stats.cpu)));
@@ -353,6 +594,10 @@ fn draw_module(cr: *mut Cairo, id: &str, r: Rect, vertical: bool, t: f64, v: &Ba
         "sysmon" => draw_sysmon(cr, r, vertical, v),
         "tray" => draw_tray(cr, r, vertical, t, v, st, hits),
         "mpris" => draw_media(cr, r, vertical, t, v, st, hits),
+        "launcher" if Kind::of(v.cfg) == Kind::Terminal => {
+            bar_looks::terminal_prompt(cr, r, v.look, &v.cfg.terminal_prompt, vertical, st.shape);
+            hits.push((PanelHit::Launcher, r));
+        }
         "launcher" => logo_button(cr, r, v, st, hits),
         "notifications" => icon_button(cr, r, PanelHit::Notifications, ICON_BELL, false, v, st, hits),
         "power" => icon_button(cr, r, PanelHit::Power, ICON_POWER, false, v, st, hits),
@@ -370,46 +615,302 @@ fn section_len(modules: &[(String, f64)]) -> f64 {
     modules.iter().map(|(_, len)| *len).sum::<f64>() + modules.len().saturating_sub(1) as f64 * MODULE_GAP
 }
 
+/// Where an event shows along the bar, and whether it covers the center modules: around
+/// the center section, wider than it if there is room; Terminal types after its workspaces
+/// when there is room there.
+fn event_region(kind: Kind, vertical: bool, t: f64, total: f64, lens: [f64; 3], starts: (f64, f64, f64), workspaces_end: Option<f64>) -> (Rect, bool) {
+    let (a, b, c) = starts;
+    if kind == Kind::Terminal && !vertical {
+        if let Some(end) = workspaces_end {
+            let (from, to) = (end + 22.0, if lens[1] > 0.0 { b - 16.0 } else { c - 16.0 });
+            if to - from >= 240.0 {
+                return (along(false, from, (to - from).min(560.0), t), false);
+            }
+        }
+    }
+    let want = lens[1].max(if vertical { 170.0f64.min(total * 0.4) } else { 560.0f64.min(total * 0.45) });
+    let mid = if lens[1] > 0.0 { b + lens[1] / 2.0 } else { total / 2.0 };
+    let lo = if lens[0] > 0.0 { a + lens[0] + MODULE_GAP } else { END_PAD };
+    let hi = if lens[2] > 0.0 { c - MODULE_GAP } else { total - END_PAD };
+    let (start, len) = if hi - lo <= want { (lo, (hi - lo).max(0.0)) } else { ((mid - want / 2.0).clamp(lo, hi - want), want) };
+    (along(vertical, start, len, t), true)
+}
+
 /// Draw the bar on a surface of `w` by `h`.
 pub fn draw(cr: *mut Cairo, w: f64, h: f64, v: &BarView, st: &mut BarState) -> Vec<(PanelHit, Rect)> {
+    let kind = Kind::of(v.cfg);
+    let look = bar_looks::skin(kind, v.cfg, v.look);
+    let v = &BarView { look: &look, ..*v };
+    st.wake = None;
     let vertical = is_vertical(v.cfg);
     let (t, total) = if vertical { (w, h) } else { (h, w) };
     let card = (v.look.card.0, v.look.card.1, v.look.card.2, v.cfg.opacity as f64);
     let edge = (v.look.fg.0, v.look.fg.1, v.look.fg.2, 0.12);
-    let radius = (v.cfg.radius as f64).min(t / 2.0);
-    match v.cfg.style.as_str() {
-        "full" => fill_rounded_rect(cr, 0.0, 0.0, w, h, 0.0, card),
-        "islands" => {}
-        _ => {
-            fill_rounded_rect(cr, 0.0, 0.0, w, h, radius, card);
-            stroke_rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius, edge, 1.0);
+    let radius = if kind == Kind::Classic { (v.cfg.radius as f64).min(t / 2.0) } else { bar_looks::bar_radius(v.cfg, w, h) };
+    st.shape = (w, h, radius);
+    let islands = kind == Kind::Classic && v.cfg.layout_id() == "islands";
+    match kind {
+        Kind::Classic => match v.cfg.layout_id() {
+            "full" => fill_rounded_rect(cr, 0.0, 0.0, w, h, 0.0, card),
+            "islands" => {}
+            _ => {
+                fill_rounded_rect(cr, 0.0, 0.0, w, h, radius, card);
+                stroke_rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius, edge, 1.0);
+            }
+        },
+        _ => bar_looks::background(cr, kind, v.cfg, v.look, w, h, &mut st.looks),
+    }
+    if kind == Kind::Constellation {
+        if let Some(d) = bar_looks::shooting_star(cr, v.cfg, w, h, &mut st.looks, v.style.time_scale().is_some()) {
+            st.wake_in(d);
         }
     }
     let sections = [section_modules(cr, 0, v, vertical, t), section_modules(cr, 1, v, vertical, t), section_modules(cr, 2, v, vertical, t)];
     let lens = [section_len(&sections[0]), section_len(&sections[1]), section_len(&sections[2])];
     let (a, b, c) = arrange(lens[0], lens[1], lens[2], total);
     let mut hits = Vec::new();
+    st.looks.marker = None;
+    let workspaces_end = [a, b, c].into_iter().enumerate().find_map(|(k, start)| {
+        let mut pos = start;
+        sections[k].iter().find_map(|(id, len)| {
+            pos += len + MODULE_GAP;
+            (id == "workspaces").then_some(pos - MODULE_GAP)
+        })
+    });
+    // An event on the bar, and where: what it covers draws as the style lets it through.
+    let event = if kind == Kind::Classic { None } else { st.events.now(kind, v.style) };
+    let place = event.as_ref().map(|_| event_region(kind, vertical, t, total, lens, (a, b, c), workspaces_end));
+    let mask = match (&event, place) {
+        (Some((_, phase, _)), Some((region, covers))) => bar_events::mask(kind, *phase, region, vertical, covers),
+        _ => Mask::Full,
+    };
     for (k, start) in [a, b, c].into_iter().enumerate() {
         if sections[k].is_empty() {
             continue;
         }
-        if v.cfg.style == "islands" {
+        if islands {
             let pill = along(vertical, start - END_PAD / 2.0, lens[k] + END_PAD, t);
             fill_rounded_rect(cr, pill.x, pill.y, pill.w, pill.h, radius, card);
             stroke_rounded_rect(cr, pill.x + 0.5, pill.y + 0.5, pill.w - 1.0, pill.h - 1.0, radius, edge, 1.0);
+        }
+        let section_mask = if k == 1 { mask } else { Mask::Full };
+        if matches!(section_mask, Mask::Hidden) {
+            continue;
+        }
+        unsafe {
+            match section_mask {
+                Mask::Clip(r) => {
+                    cairo_save(cr);
+                    cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+                    cairo_clip(cr);
+                }
+                Mask::Alpha(_) => cairo_push_group(cr),
+                _ => {}
+            }
         }
         let mut pos = start;
         for (id, len) in &sections[k] {
             draw_module(cr, id, along(vertical, pos, *len, t), vertical, t, v, st, &mut hits);
             pos += len + MODULE_GAP;
         }
+        unsafe {
+            match section_mask {
+                Mask::Clip(_) => cairo_restore(cr),
+                Mask::Alpha(alpha) => {
+                    cairo_pop_group_to_source(cr);
+                    cairo_paint_with_alpha(cr, alpha);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let (Some((content, phase, wait)), Some((region, _))) = (&event, place) {
+        bar_events::draw(cr, kind, v.cfg, v.look, region, vertical, content, *phase);
+        if let Some(d) = wait {
+            st.wake_in(*d);
+        }
+        if matches!(content, bar_events::Content::Message { .. }) {
+            hits.insert(0, (PanelHit::Notifications, region));
+        }
+    }
+    match kind {
+        Kind::Prism if v.cfg.prism_rainbow_edge => bar_looks::prism_edge(cr, v.cfg, w, h, st.looks.marker),
+        Kind::Terminal if !vertical && event.is_none() => {
+            if let Some(end) = workspaces_end {
+                if let Some(d) = bar_looks::terminal_cursor(cr, end + 10.0, t / 2.0, v.look, v.cfg.terminal_cursor_blink && v.style.time_scale().is_some()) {
+                    st.wake_in(d);
+                }
+            }
+        }
+        _ => {}
     }
     hits
+}
+
+/// Sample workspaces for previews: five, the second active, the first, second and fourth with
+/// windows.
+fn sample_workspaces() -> Vec<WorkspaceView> {
+    (0..5).map(|i| WorkspaceView { index: i, name: (i + 1).to_string(), active: i == 1, urgent: false, occupied: matches!(i, 0 | 1 | 3) }).collect()
+}
+
+fn sample_media() -> MediaState {
+    MediaState {
+        bus_name: String::new(),
+        title: "Neon Rivers".into(),
+        artist: "The Glass Hours".into(),
+        album: String::new(),
+        url: String::new(),
+        art_path: None,
+        playing: true,
+        position_s: 5.0,
+        length_s: 214.0,
+        sampled_at: Instant::now(),
+    }
+}
+
+/// Settings' preview of `style`: a horizontal bar of `w` by `h` with the user's modules and
+/// sample workspaces, media and stats.
+pub fn draw_preview(cr: *mut Cairo, w: f64, h: f64, base: &BarConfig, style: &str, look: &Look, ui: &Style, st: &mut BarState) {
+    let mut cfg = base.clone();
+    cfg.set_style(style);
+    cfg.position = "top".into();
+    cfg.workspace_hide_empty = false;
+    let workspaces = sample_workspaces();
+    let media = sample_media();
+    let now = LocalTime::now();
+    let view = BarView {
+        cfg: &cfg,
+        look,
+        style: ui,
+        workspaces: &workspaces,
+        tray: &[],
+        tray_icons: &[],
+        media: Some(&media),
+        stats: Stats { cpu: 12, memory: 41, temperature: Some(48) },
+        updates: None,
+        now: &now,
+        hover: None,
+    };
+    draw(cr, w, h, &view, st);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Time to draw the bar once at 2560 by 40, per style, at rest, gliding and during an event:
+    /// `cargo test --release -p prism-ui bar_draw_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bar_draw_time() {
+        let cfg = prism_common::Config::load();
+        let theme = prism_common::Theme::load();
+        let ui = Style::new(&cfg, &theme);
+        let look = Look::new(&ui, &theme);
+        let workspaces = sample_workspaces();
+        let media = sample_media();
+        let now = LocalTime::now();
+        for (_, style) in STYLES {
+            let mut c = cfg.bar.clone();
+            c.set_style(style);
+            c.position = "top".into();
+            let view = BarView { cfg: &c, look: &look, style: &ui, workspaces: &workspaces, tray: &[], tray_icons: &[], media: Some(&media), stats: Stats { cpu: 12, memory: 41, temperature: Some(48) }, updates: None, now: &now, hover: None };
+            let mut line = format!("{style:>14}:");
+            for case in ["rest", "glide", "event"] {
+                let mut st = BarState::default();
+                if case == "event" && style != "classic" {
+                    st.events.fixed = Some((bar_events::Content::Message { summary: "Sam".into(), body: "dinner at 8?".into() }, bar_events::Phase::In(0.5)));
+                }
+                unsafe {
+                    let surf = cairo_image_surface_create(0, 2560, 40);
+                    let cr = cairo_create(surf);
+                    draw(cr, 2560.0, 40.0, &view, &mut st);
+                    let n = 200;
+                    let t0 = Instant::now();
+                    for _ in 0..n {
+                        if case == "glide" {
+                            let mut g = SpringValue::new(1.4);
+                            g.launch(1.0, 7.0, SPRING_GLIDE, Some(1.0));
+                            st.glide = Some(g);
+                        }
+                        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+                        cairo_paint(cr);
+                        cairo_set_operator(cr, 2);
+                        draw(cr, 2560.0, 40.0, &view, &mut st);
+                    }
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                    line += &format!("  {case} {ms:.2} ms");
+                    cairo_destroy(cr);
+                    cairo_surface_destroy(surf);
+                }
+            }
+            println!("{line}");
+        }
+    }
+
+    /// Every style as PNG, horizontal and vertical, at rest and with the marker gliding:
+    /// `PRISM_BAR_DIR=<dir> cargo test --release -p prism-ui bar_styles_png -- --ignored`.
+    #[test]
+    #[ignore]
+    fn bar_styles_png() {
+        let dir = std::env::var("PRISM_BAR_DIR").unwrap_or_else(|_| "/tmp".into());
+        let cfg = prism_common::Config::load();
+        let theme = prism_common::Theme::load();
+        let ui = Style::new(&cfg, &theme);
+        let look = Look::new(&ui, &theme);
+        let workspaces = sample_workspaces();
+        let media = sample_media();
+        let now = LocalTime::now();
+        for (_, style) in STYLES {
+            for (position, w, h) in [("top", 1400.0, 40.0), ("left", 40.0, 720.0)] {
+                let events: [(&str, Option<(bar_events::Content, bar_events::Phase)>); 7] = {
+                    use bar_events::{Content, Level, Phase};
+                    let m = Content::Message { summary: "Sam".into(), body: "dinner at 8? I booked the place".into() };
+                    [
+                        ("", None),
+                        ("-glide", None),
+                        ("-msg-in", Some((if position == "left" { Content::Marker } else { m.clone() }, Phase::In(0.45)))),
+                        ("-msg", Some((if position == "left" { Content::Marker } else { m.clone() }, Phase::Hold))),
+                        ("-msg-out", Some((if position == "left" { Content::Marker } else { m }, Phase::Out(0.5)))),
+                        ("-vol", Some((Content::Level(Level::Volume, 0.7), Phase::Hold))),
+                        ("-bri-in", Some((Content::Level(Level::Brightness, 0.45), Phase::In(0.5)))),
+                    ]
+                };
+                for (suffix, event) in events {
+                    if event.is_some() && style == "classic" {
+                        continue;
+                    }
+                    let gliding = suffix == "-glide";
+                    let mut c = cfg.bar.clone();
+                    c.set_style(style);
+                    c.position = position.into();
+                    c.workspace_hide_empty = false;
+                    let view = BarView { cfg: &c, look: &look, style: &ui, workspaces: &workspaces, tray: &[], tray_icons: &[], media: Some(&media), stats: Stats { cpu: 12, memory: 41, temperature: Some(48) }, updates: None, now: &now, hover: None };
+                    let mut st = BarState::default();
+                    st.events.fixed = event;
+                    if gliding {
+                        let mut g = SpringValue::new(1.4);
+                        g.launch(1.0, 7.0, SPRING_GLIDE, Some(1.0));
+                        st.glide = Some(g);
+                    }
+                    unsafe {
+                        let surf = cairo_image_surface_create(0, w as i32 + 40, h as i32 + 40);
+                        let cr = cairo_create(surf);
+                        let bg = hex_to_rgba(&theme.background, 1.0);
+                        cairo_set_source_rgba(cr, bg.0 + 0.25, bg.1 + 0.1, bg.2 + 0.18, 1.0);
+                        cairo_paint(cr);
+                        cairo_translate(cr, 20.0, 20.0);
+                        draw(cr, w, h, &view, &mut st);
+                        let name = format!("{dir}/bar-{style}-{position}{suffix}.png");
+                        let path = std::ffi::CString::new(name).unwrap();
+                        cairo_surface_write_to_png(surf, path.as_ptr());
+                        cairo_destroy(cr);
+                        cairo_surface_destroy(surf);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_center_section_stays_in_the_middle_when_there_is_room() {
