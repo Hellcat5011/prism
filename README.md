@@ -54,7 +54,7 @@ cairo/pango straight into Wayland layer surfaces, runs one resident UI process a
   A pill at the top of the screen shows the real progress in percent; a failed download says why, with Retry
   in its notification. The **Downloads card** (`prism-ctl download toggle`, or click the pill) lists Prism's
   downloads with their controls. See [Firefox extension](#firefox-extension-prism-downloads).
-- **Prism Downloads for Firefox** (`extension/`): hands browser downloads to Prism (a card confirms the name and
+- **[Prism Downloads for Firefox](https://addons.mozilla.org/en-US/firefox/addon/prism-downloads/)** (`extension/`): hands browser downloads to Prism (a card confirms the name and
   folder first), adds "Download with Prism" to the link menu and lists downloads in its popup. It finds the videos a
   page plays (HLS streams with their qualities, whole video files) and puts a "Download video" button over them,
   like Brisk; streams are saved as MP4, with the headers the page used so stream hosts do not refuse them. The
@@ -433,7 +433,8 @@ Add the template in `deploy/matugen/prism-colors.json` to `~/.config/matugen/con
 
 ### Firefox extension (Prism Downloads)
 
-Install **Prism Downloads** from addons.mozilla.org, or build it yourself: `deploy/package-extension.sh` writes
+Install **Prism Downloads** from addons.mozilla.org (https://addons.mozilla.org/en-US/firefox/addon/prism-downloads/), also linked from
+Settings > Downloads, or build it yourself: `deploy/package-extension.sh` writes
 `target/extension/prism-downloads-<version>.xpi` (signing steps in the script), and `about:debugging` > This
 Firefox > Load Temporary Add-on (`extension/manifest.json`) loads it until Firefox restarts. Nothing else to set
 up: `prismd` registers `prism-native-host` with Firefox and LibreWolf when they are installed

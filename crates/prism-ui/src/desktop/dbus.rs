@@ -40,6 +40,9 @@ pub struct MediaState {
     pub bus_name: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
+    /// xesam:url: the track's file (file://...) or stream address; may be empty.
+    pub url: String,
     /// Local file for the album art, once available.
     pub art_path: Option<PathBuf>,
     pub playing: bool,
@@ -396,6 +399,8 @@ impl Worker {
                 .and_then(|m| dict_get(m, "xesam:artist"))
                 .map(|v| val_strs(&v).join(", "))
                 .unwrap_or_default();
+            let album = meta.and_then(|m| dict_get(m, "xesam:album")).and_then(|v| val_str(&v)).unwrap_or_default();
+            let url = meta.and_then(|m| dict_get(m, "xesam:url")).and_then(|v| val_str(&v)).unwrap_or_default();
             let art_url = meta.and_then(|m| dict_get(m, "mpris:artUrl")).and_then(|v| val_str(&v)).unwrap_or_default();
             let length_us = meta.and_then(|m| dict_get(m, "mpris:length")).and_then(|v| val_i64(&v)).unwrap_or(0);
             let position_us = self
@@ -407,6 +412,8 @@ impl Worker {
                 bus_name: name.clone(),
                 title,
                 artist,
+                album,
+                url,
                 art_path,
                 playing: status == "Playing",
                 position_s: position_us as f64 / 1e6,

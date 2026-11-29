@@ -96,6 +96,56 @@ pub fn fit_px(cr: *mut Cairo, text: &str, st: &TextStyle, bw: f64, bh: f64, min_
     px.max(min_px)
 }
 
+/// Ink rectangle (x, y, w, h) of `text` relative to its layout origin: the pixels the glyphs
+/// cover, without the line's ascent and descent padding.
+pub fn ink_extents(cr: *mut Cairo, text: &str, st: &TextStyle) -> (f64, f64, f64, f64) {
+    unsafe {
+        let layout = make_layout(cr, text, st, None);
+        let mut ink = PangoRectangle::default();
+        pango_layout_get_pixel_extents(layout, &mut ink, std::ptr::null_mut());
+        g_object_unref(layout as *mut std::ffi::c_void);
+        (ink.x as f64, ink.y as f64, ink.width as f64, ink.height as f64)
+    }
+}
+
+/// Draw `text` with its ink's top-left corner at (x, y): filled, or outlined with a stroke of
+/// `outline` px when given.
+pub fn draw_ink(cr: *mut Cairo, text: &str, st: &TextStyle, x: f64, y: f64, outline: Option<f64>) {
+    unsafe {
+        let layout = make_layout(cr, text, st, None);
+        let mut ink = PangoRectangle::default();
+        pango_layout_get_pixel_extents(layout, &mut ink, std::ptr::null_mut());
+        cairo_set_source_rgba(cr, st.color.0, st.color.1, st.color.2, st.color.3);
+        cairo_move_to(cr, x - ink.x as f64, y - ink.y as f64);
+        match outline {
+            Some(lw) => {
+                cairo_new_path(cr);
+                cairo_move_to(cr, x - ink.x as f64, y - ink.y as f64);
+                pango_cairo_layout_path(cr, layout);
+                cairo_set_line_width(cr, lw);
+                cairo_set_line_join(cr, 1); // round
+                cairo_stroke(cr);
+            }
+            None => pango_cairo_show_layout(cr, layout),
+        }
+        g_object_unref(layout as *mut std::ffi::c_void);
+    }
+}
+
+/// Replace the current path with the outline of `text`, its ink's top-left corner at (x, y),
+/// to fill or stroke with any source.
+pub fn ink_path(cr: *mut Cairo, text: &str, st: &TextStyle, x: f64, y: f64) {
+    unsafe {
+        let layout = make_layout(cr, text, st, None);
+        let mut ink = PangoRectangle::default();
+        pango_layout_get_pixel_extents(layout, &mut ink, std::ptr::null_mut());
+        cairo_new_path(cr);
+        cairo_move_to(cr, x - ink.x as f64, y - ink.y as f64);
+        pango_cairo_layout_path(cr, layout);
+        g_object_unref(layout as *mut std::ffi::c_void);
+    }
+}
+
 impl<'a> Clone for TextStyle<'a> {
     fn clone(&self) -> Self {
         *self
@@ -162,4 +212,31 @@ pub fn has_bold_face(family: &str) -> bool {
         });
         map.get(&key).copied().unwrap_or(true)
     })
+}
+
+/// Like `wrapped`, for Pango markup (`<b>`, `<span foreground=...>`); the caller escapes the
+/// text it puts in with `escape`.
+pub fn wrapped_markup(cr: *mut Cairo, markup: &str, st: &TextStyle, width: f64, at: Option<(f64, f64)>) -> f64 {
+    unsafe {
+        let layout = make_layout(cr, "", st, None);
+        if let Ok(c) = CString::new(markup) {
+            pango_layout_set_markup(layout, c.as_ptr(), -1);
+        }
+        pango_layout_set_width(layout, (width.max(1.0) * PANGO_SCALE) as i32);
+        pango_layout_set_wrap(layout, 0); // PANGO_WRAP_WORD
+        let (mut w, mut h) = (0, 0);
+        pango_layout_get_pixel_size(layout, &mut w, &mut h);
+        if let Some((x, y)) = at {
+            cairo_set_source_rgba(cr, st.color.0, st.color.1, st.color.2, st.color.3);
+            cairo_move_to(cr, x, y);
+            pango_cairo_show_layout(cr, layout);
+        }
+        g_object_unref(layout as *mut std::ffi::c_void);
+        h as f64
+    }
+}
+
+/// Text made safe to put into Pango markup.
+pub fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }

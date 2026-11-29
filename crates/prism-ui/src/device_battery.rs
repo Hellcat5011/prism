@@ -272,3 +272,12 @@ mod tests {
         assert!(!at(1, 5.0));
     }
 }
+
+/// Made-up devices for Settings' style previews.
+pub fn samples() -> Vec<DeviceBattery> {
+    vec![
+        DeviceBattery { name: "Headphones".into(), icon: ICON_HEADPHONES, percent: 82, charging: true },
+        DeviceBattery { name: "Controller".into(), icon: ICON_CONTROLLER, percent: 46, charging: false },
+        DeviceBattery { name: "Mouse".into(), icon: ICON_MOUSE, percent: 12, charging: false },
+    ]
+}

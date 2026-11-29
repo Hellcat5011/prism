@@ -13,6 +13,7 @@ use std::f64::consts::PI;
 use prism_common::config::WidgetPosition;
 use prism_common::Theme;
 
+use super::clock_faces::{self, Face};
 use super::dbus::{MediaState, TrayItem};
 use super::layout::{tray_icon_size, tray_spacing, Rect};
 use super::text::{draw_in_box, fit_px, Align, TextStyle, ICON_FONT};
@@ -89,6 +90,12 @@ pub enum Hit {
     NoteOpen(u64),
     /// The Weather widget: fetch again.
     WeatherRefresh,
+    /// Calendar Agenda: an upcoming event (index into `cal_looks::agenda`).
+    CalAgendaEvent(usize),
+    /// Calendar Agenda: a new event today.
+    CalAgendaAdd,
+    /// Open the Calendar card.
+    CalOpenCard,
     /// Timer widget buttons.
     Timer(TimerButton),
 }
@@ -108,8 +115,18 @@ pub fn draw_background(cr: *mut Cairo, w: f64, h: f64, look: &Look, transparent:
 
 // ── Digital clock ─────────────────────────────────────────────────────────
 
+/// The digital clock in its `style` face.
 pub fn draw_clock(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, now: &LocalTime) {
     draw_background(cr, w, h, look, p.transparent_bg);
+    match Face::from_style(&p.style) {
+        Face::Classic => draw_classic_clock(cr, w, h, p, look, now),
+        Face::Stacked => clock_faces::draw_stacked(cr, w, h, p, look, now),
+        Face::Tiles => clock_faces::draw_tiles(cr, w, h, p, look, now),
+        Face::Outline => clock_faces::draw_outline(cr, w, h, p, look, now),
+    }
+}
+
+fn draw_classic_clock(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, now: &LocalTime) {
     let default_h = if p.hide_date { 120.0 } else { 180.0 };
     let sf = (w / 360.0).min(h / default_h).max(0.45);
     let m = (16.0 * sf).round();
@@ -145,6 +162,9 @@ pub struct ClockHands {
 }
 
 pub fn draw_analog_clock(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, hands: &ClockHands) {
+    if p.style == "orbit" {
+        return super::looks::draw_orbit_clock(cr, w, h, p, look, hands);
+    }
     let size = w.min(h).max(1.0);
     let r = size / 2.0;
     let (cx, cy) = (w / 2.0, h / 2.0);
@@ -211,6 +231,11 @@ const MONTHS_FULL: [&str; 12] =
 const MONTHS_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 pub fn draw_calendar(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, cal: &CalState, today: &LocalTime) -> Hits {
+    match p.style.as_str() {
+        "agenda" => return super::cal_looks::draw_agenda(cr, w, h, p, look, today),
+        "tearoff" => return super::cal_looks::draw_tearoff(cr, w, h, p, look, today),
+        _ => {}
+    }
     let mut hits = Hits::new();
     draw_background(cr, w, h, look, p.transparent_bg);
     let sf = (w / 360.0).min(h / 320.0).max(0.65);
@@ -728,30 +753,12 @@ pub fn draw_tray(
 
 // ── Shortcuts ─────────────────────────────────────────────────────────────
 
-pub const SHORTCUTS: [(&str, &str, &str); 5] = [
-    ("launcher", "App launcher", "\u{f003b}"),
-    ("phone", "Phone", "\u{f011c}"),
-    ("notifications", "Notifications", "\u{f009a}"),
-    ("settings", "Settings", "\u{f0493}"),
-    ("power", "Power", "\u{f0425}"),
-];
-
-/// Index of the Phone shortcut; it is only shown while phone sync is on.
-pub const SHORTCUT_PHONE: usize = 1;
-
 /// Phone sync is on (config `phone_enabled`), set by the desktop when it loads the config.
 pub static PHONE_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn shortcut_enabled(p: &WidgetPosition, idx: usize) -> bool {
-    match idx {
-        0 => p.shortcuts.launcher,
-        1 => p.shortcuts.phone,
-        2 => p.shortcuts.notifications,
-        3 => p.shortcuts.settings,
-        _ => p.shortcuts.power,
-    }
-}
-
+/// The Shortcuts widget: its buttons (`shortcuts::shown`) in a row or a column. `hovered` is a
+/// button's index among them.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_shortcuts(
     cr: *mut Cairo,
     w: f64,
@@ -763,45 +770,69 @@ pub fn draw_shortcuts(
     pressed: bool,
     edit_mode: bool,
 ) -> Hits {
+    use super::shortcuts::{icon_file, lit, Item, Kind, ICON_TERMINAL};
     let mut hits = Hits::new();
     draw_background(cr, w, h, look, p.transparent_bg);
-    let phone_sync = PHONE_SYNC.load(std::sync::atomic::Ordering::Relaxed);
-    let enabled: Vec<usize> = (0..SHORTCUTS.len()).filter(|i| shortcut_enabled(p, *i) && (*i != SHORTCUT_PHONE || phone_sync)).collect();
-    if enabled.is_empty() {
+    let items = super::shortcuts::shown(p);
+    if items.is_empty() {
         if edit_mode {
-            draw_in_box(cr, "Shortcuts: no icons enabled", &TextStyle { family: &look.family, px: 12.0, bold: true, color: look.fg }, 0.0, 0.0, w, h, Align::Center);
+            draw_in_box(cr, "Shortcuts: no buttons chosen", &TextStyle { family: &look.family, px: 12.0, bold: true, color: look.fg }, 0.0, 0.0, w, h, Align::Center);
         }
         return hits;
     }
     let (m, sp) = (6.0, 4.0);
-    let n = enabled.len() as f64;
+    let n = items.len() as f64;
     let (cell_w, cell_h) = if vertical {
         (w - 2.0 * m, (h - 2.0 * m - (n - 1.0) * sp) / n)
     } else {
         ((w - 2.0 * m - (n - 1.0) * sp) / n, h - 2.0 * m)
     };
-    for (k, &idx) in enabled.iter().enumerate() {
+    for (k, item) in items.iter().enumerate() {
         let (x, y) = if vertical { (m, m + k as f64 * (cell_h + sp)) } else { (m + k as f64 * (cell_w + sp), m) };
         let size = cell_w.min(cell_h);
         let (ccx, ccy) = (x + cell_w / 2.0, y + cell_h / 2.0);
-        if hovered == Some(idx) {
+        let on = matches!(item, Item::Builtin(b) if lit(b.kind) && b.kind != Kind::Record);
+        if on {
+            // A mode that is on: a lit disc behind its icon.
+            fill_circle(cr, ccx, ccy, size / 2.0, look.primary);
+        }
+        if hovered == Some(k) {
             let a = if pressed { 0.35 } else { 0.22 };
-            unsafe {
-                cairo_new_path(cr);
-                cairo_arc(cr, ccx, ccy, size / 2.0, 0.0, PI * 2.0);
-                cairo_set_source_rgba(cr, look.primary.0, look.primary.1, look.primary.2, a);
-                cairo_fill(cr);
+            let c = if on { look.background } else { look.primary };
+            fill_circle(cr, ccx, ccy, size / 2.0, (c.0, c.1, c.2, a));
+        }
+        let fg = if on { look.background } else { look.fg };
+        let i = (size * 0.5).round().max(12.0);
+        let (ix, iy) = (ccx - i / 2.0, ccy - i / 2.0);
+        match item {
+            Item::Builtin(b) if b.kind == Kind::Logo => {
+                let i = (size * 0.52).round().max(12.0);
+                crate::svg::draw_logo(cr, ccx - i / 2.0, ccy - i / 2.0, i);
+            }
+            Item::Builtin(b) if b.kind == Kind::Record => {
+                crate::svg::draw_path(cr, b.icon, ix, iy, i, fg, Some(2.0));
+                let red = lit(Kind::Record);
+                fill_circle(cr, ccx, ccy, i * if red { 0.26 } else { 0.18 }, if red { look.error } else { fg });
+            }
+            Item::Builtin(b) => crate::svg::draw_path(cr, b.icon, ix, iy, i, fg, Some(2.0)),
+            Item::Custom(c) => {
+                let image = icon_file(&c.icon).and_then(|f| cached_image(&f, i as i32, i as i32, true));
+                match image {
+                    Some(img) => unsafe {
+                        let iw = cairo_image_surface_get_width(img) as f64;
+                        let ih = cairo_image_surface_get_height(img) as f64;
+                        cairo_set_source_surface(cr, img, ccx - iw / 2.0, ccy - ih / 2.0);
+                        cairo_paint(cr);
+                    },
+                    None if c.app.is_empty() => crate::svg::draw_path(cr, ICON_TERMINAL, ix, iy, i, fg, Some(2.0)),
+                    None => {
+                        let letter: String = c.name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+                        draw_in_box(cr, &letter, &TextStyle { family: &look.family, px: i * 0.9, bold: true, color: fg }, x, y, cell_w, cell_h, Align::Center);
+                    }
+                }
             }
         }
-        if idx == 0 {
-            // The launcher shortcut is the Prism logo mark.
-            let i = (size * 0.52).round().max(12.0);
-            crate::svg::draw_logo(cr, ccx - i / 2.0, ccy - i / 2.0, i);
-        } else {
-            let st = TextStyle { family: ICON_FONT, px: (size * 0.5).round().max(12.0), bold: false, color: look.fg };
-            draw_in_box(cr, SHORTCUTS[idx].2, &st, x, y, cell_w, cell_h, Align::Center);
-        }
-        hits.push((Hit::Shortcut(idx), Rect { x, y, w: cell_w, h: cell_h }));
+        hits.push((Hit::Shortcut(k), Rect { x, y, w: cell_w, h: cell_h }));
     }
     hits
 }
@@ -1056,6 +1087,11 @@ mod tests {
 /// Phone widget: battery ring, name and status, what plays on the phone, and buttons for
 /// find-my-phone, play/pause and next, and one that opens the Phone card.
 pub fn draw_phone(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, state: Option<&prism_common::phone::PhoneState>, hovered: Option<Hit>) -> Hits {
+    match p.style.as_str() {
+        "orb" => return super::looks::draw_phone_orb(cr, w, h, p, look, state),
+        "ticker" => return super::looks::draw_phone_ticker(cr, w, h, p, look, state),
+        _ => {}
+    }
     use crate::phone::{draw_battery_ring, media_position, status_line, ICON_NEXT, ICON_OPEN, ICON_PAUSE, ICON_PLAY, ICON_RING};
     let mut hits = Hits::new();
     draw_background(cr, w, h, look, p.transparent_bg);
@@ -1174,6 +1210,11 @@ fn draw_battery_gauge(cr: *mut Cairo, x: f64, y: f64, w: f64, h: f64, look: &Loo
 /// Batteries widget: every connected device that reports a level, in as many columns and rows
 /// as the widget has room for. `devices` is None while UPower cannot be reached.
 pub fn draw_batteries(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, devices: Option<&[crate::device_battery::DeviceBattery]>) -> Hits {
+    match p.style.as_str() {
+        "pills" => return super::looks::draw_battery_pills(cr, w, h, p, look, devices),
+        "rings" => return super::looks::draw_battery_rings(cr, w, h, p, look, devices),
+        _ => {}
+    }
     const PAD: f64 = 12.0;
     const GAP: f64 = 8.0;
     const CELL_W: f64 = 180.0;
@@ -1220,6 +1261,12 @@ pub fn draw_batteries(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: 
 /// Weather widget: glyph, temperature and conditions, the place, and three days ahead when tall
 /// enough. Click to fetch again.
 pub fn draw_weather(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, data: &(Option<crate::weather::Weather>, Option<String>)) -> Hits {
+    match p.style.as_str() {
+        "forecast" => return super::weather_looks::draw_forecast(cr, w, h, p, look, data),
+        "sentence" => return super::weather_looks::draw_sentence(cr, w, h, p, look, data),
+        "scene" => return super::weather_looks::draw_scene(cr, w, h, p, look, data),
+        _ => {}
+    }
     const PAD: f64 = 16.0;
     draw_background(cr, w, h, look, p.transparent_bg);
     let family = look.family_for(&p.font_family);
@@ -1326,6 +1373,11 @@ impl TimerButton {
 /// Timer widget: the countdown in a ring that empties, its buttons (or presets when none is
 /// set), and the stopwatch underneath when there is room.
 pub fn draw_timer(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, t: &prism_common::ipc::TimerState, hovered: Option<Hit>) -> Hits {
+    match p.style.as_str() {
+        "ring" => return super::looks::draw_timer_ring(cr, w, h, p, look, t, hovered),
+        "bar" => return super::looks::draw_timer_bar(cr, w, h, p, look, t, hovered),
+        _ => {}
+    }
     const PAD: f64 = 14.0;
     draw_background(cr, w, h, look, p.transparent_bg);
     let family = look.family_for(&p.font_family);

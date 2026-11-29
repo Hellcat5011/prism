@@ -31,7 +31,13 @@ pub struct Weather {
     pub is_day: bool,
     /// "°C" or "°F".
     pub unit: String,
+    /// The days after today (up to six).
     pub days: Vec<Day>,
+    pub today_max: f64,
+    pub today_min: f64,
+    /// Today's sunrise and sunset, minutes after midnight at the place.
+    pub sunrise: u32,
+    pub sunset: u32,
 }
 
 /// (generation, last result, last error).
@@ -131,14 +137,21 @@ fn fetch(cfg: &prism_common::Config) -> Result<Weather, String> {
     let (lat, lon, place) = locate(cfg)?;
     let unit = if cfg.weather_fahrenheit { "&temperature_unit=fahrenheit" } else { "" };
     let v = curl(&format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=4{unit}"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=7{unit}"
     ))?;
     let cur = v.get("current").ok_or("no current weather")?;
     let num = |o: &Value, k: &str| o.get(k).and_then(Value::as_f64);
     let daily = v.get("daily").ok_or("no forecast")?;
     let arr = |k: &str| daily.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
     let (dates, codes, maxs, mins) = (arr("time"), arr("weather_code"), arr("temperature_2m_max"), arr("temperature_2m_min"));
-    let days = (1..dates.len().min(4))
+    // "2026-11-29T06:31" (local to the place) -> minutes after midnight.
+    let minutes = |k: &str| {
+        arr(k).first().and_then(Value::as_str).and_then(|t| t.split('T').nth(1)).and_then(|hm| {
+            let (h, m) = hm.split_once(':')?;
+            Some(h.parse::<u32>().ok()? * 60 + m.parse::<u32>().ok()?)
+        })
+    };
+    let days = (1..dates.len().min(7))
         .map(|i| Day {
             name: dates[i].as_str().map(weekday).unwrap_or_default(),
             code: codes.get(i).and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -152,6 +165,10 @@ fn fetch(cfg: &prism_common::Config) -> Result<Weather, String> {
         feels: num(cur, "apparent_temperature").unwrap_or(0.0),
         code: num(cur, "weather_code").unwrap_or(0.0) as u32,
         is_day: num(cur, "is_day").unwrap_or(1.0) > 0.5,
+        today_max: maxs.first().and_then(Value::as_f64).unwrap_or(0.0),
+        today_min: mins.first().and_then(Value::as_f64).unwrap_or(0.0),
+        sunrise: minutes("sunrise").unwrap_or(6 * 60),
+        sunset: minutes("sunset").unwrap_or(18 * 60),
         unit: if cfg.weather_fahrenheit { "\u{b0}F".into() } else { "\u{b0}C".into() },
         days,
     })

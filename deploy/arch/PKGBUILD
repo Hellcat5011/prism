@@ -94,8 +94,12 @@ package() {
     install -Dm644 man/prism-ctl.1 "$pkgdir/usr/share/man/man1/prism-ctl.1"
     install -Dm644 deploy/pam.d/prism "$pkgdir/etc/pam.d/prism"
     install -Dm644 deploy/fonts/PixelifySans.ttf "$pkgdir/usr/share/fonts/prism/PixelifySans.ttf"
+    install -Dm644 deploy/fonts/WaterBrush.ttf "$pkgdir/usr/share/fonts/prism/WaterBrush.ttf"
+    install -Dm644 deploy/fonts/Baloo2.ttf "$pkgdir/usr/share/fonts/prism/Baloo2.ttf"
 
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 deploy/fonts/PixelifySans-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/PixelifySans-OFL.txt"
+    install -Dm644 deploy/fonts/WaterBrush-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/WaterBrush-OFL.txt"
+    install -Dm644 deploy/fonts/Baloo2-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/Baloo2-OFL.txt"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

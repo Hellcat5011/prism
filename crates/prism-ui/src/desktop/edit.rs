@@ -28,6 +28,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::layout::{shortcuts_vertical, store_rect, tray_length, tray_rect, widget_rect, Rect, WidgetId};
+use super::clock_faces::Face;
 use super::text::{draw_in_box, Align, TextStyle};
 use super::widgets::*;
 use super::ShmBuf;
@@ -48,6 +49,8 @@ enum Action {
     Toggle(WidgetId, Opt),
     /// Open the font dropdown for a widget.
     Font(WidgetId),
+    /// Pick the widget's style (index into `styles::styles`).
+    Style(WidgetId, usize),
     Add,
     AddWidget(WidgetId),
     Save,
@@ -60,7 +63,6 @@ enum Opt {
     Background,
     HideDate,
     Vertical,
-    Shortcut(usize),
 }
 
 struct Drag {
@@ -478,15 +480,19 @@ impl Edit {
             ("Transparent background", "Hide widget container fill", Some(Opt::Transparent)),
             ("Send to background", "Pass behind wallpaper scenery", Some(Opt::Background)),
         ];
-        if id == WidgetId::Clock {
+        let face = Face::from_style(&p.style);
+        if id == WidgetId::Clock && face.has_date() {
             rows.push(("Hide date", "Show only the time", Some(Opt::HideDate)));
         }
+        let styles = super::styles::styles(id);
+        let face_row = if styles.len() > 1 { ROW_H } else { 0.0 };
         if id == WidgetId::Tray || id == WidgetId::Shortcuts {
             rows.push(("Vertical", "Stack icons top to bottom", Some(Opt::Vertical)));
         }
-        let has_font = id != WidgetId::AnalogClock && id != WidgetId::Shortcuts;
-        let shortcut_rows = if id == WidgetId::Shortcuts { SHORTCUTS.len() } else { 0 };
-        let h = 16.0 + rows.len() as f64 * ROW_H + shortcut_rows as f64 * 30.0 + if has_font { ROW_H } else { 0.0 } + 8.0;
+        let has_font = id != WidgetId::AnalogClock && id != WidgetId::Shortcuts && (id != WidgetId::Clock || face.custom_font());
+        // The Shortcuts buttons are chosen in Settings (a list too long for this popover).
+        let shortcut_hint = if id == WidgetId::Shortcuts { 30.0 } else { 0.0 };
+        let h = 16.0 + face_row + rows.len() as f64 * ROW_H + shortcut_hint + if has_font { ROW_H } else { 0.0 } + 8.0;
         let x = if r.x + 6.0 + POP_W > sw { (r.x + r.w - POP_W - 6.0).max(0.0) } else { r.x + 6.0 };
         let y = if r.y + 36.0 + h > sh { (r.y - h - 6.0).max(0.0) } else { r.y + 36.0 };
         let pop = Rect { x, y, w: POP_W, h };
@@ -496,6 +502,26 @@ impl Edit {
         self.actions.push((Action::Gear(id), pop));
 
         let mut cy = y + 8.0;
+        if face_row > 0.0 {
+            // Segmented picker: one segment per style.
+            let track = Rect { x: x + 10.0, y: cy + 4.0, w: POP_W - 20.0, h: ROW_H - 8.0 };
+            fill_rounded_rect(cr, track.x, track.y, track.w, track.h, track.h / 2.0, (look.fg.0, look.fg.1, look.fg.2, 0.10));
+            let seg_w = track.w / styles.len() as f64;
+            let current = styles.iter().position(|(_, v)| *v == p.style).unwrap_or(0);
+            for (k, (label, _)) in styles.iter().enumerate() {
+                let seg = Rect { x: track.x + k as f64 * seg_w, y: track.y, w: seg_w, h: track.h };
+                let on = k == current;
+                let hover = self.hover == Some(Action::Style(id, k));
+                if on || hover {
+                    let c = if on { look.primary } else { (look.fg.0, look.fg.1, look.fg.2, 0.14) };
+                    fill_rounded_rect(cr, seg.x + 2.0, seg.y + 2.0, seg.w - 4.0, seg.h - 4.0, (seg.h - 4.0) / 2.0, c);
+                }
+                let fg = if on { look.background } else { look.fg };
+                draw_in_box(cr, label, &TextStyle { family: &look.family, px: 11.5, bold: on, color: fg }, seg.x, seg.y, seg.w, seg.h, Align::Center);
+                self.actions.push((Action::Style(id, k), seg));
+            }
+            cy += ROW_H;
+        }
         for (title, sub, opt) in rows {
             let on = match opt {
                 Some(Opt::Transparent) => p.transparent_bg,
@@ -519,16 +545,10 @@ impl Edit {
             }
             cy += ROW_H;
         }
-        #[allow(clippy::needless_range_loop)] // k is also the shortcut's option index
-        for k in 0..shortcut_rows {
-            let on = shortcut_enabled(&p, k);
-            let row = Rect { x: x + 8.0, y: cy, w: POP_W - 16.0, h: 30.0 };
-            let check = if on { "\u{f012c}" } else { "" };
-            fill_rounded_rect(cr, row.x + 6.0, row.y + 6.0, 18.0, 18.0, 4.0, if on { look.primary } else { (look.fg.0, look.fg.1, look.fg.2, 0.18) });
-            draw_in_box(cr, check, &TextStyle { family: super::text::ICON_FONT, px: 13.0, bold: false, color: look.background }, row.x + 6.0, row.y + 6.0, 18.0, 18.0, Align::Center);
-            draw_in_box(cr, SHORTCUTS[k].1, &TextStyle { family: &look.family, px: 12.0, bold: false, color: look.fg }, row.x + 34.0, row.y, row.w - 40.0, row.h, Align::Start);
-            self.actions.push((Action::Toggle(id, Opt::Shortcut(k)), row));
-            cy += 30.0;
+        if shortcut_hint > 0.0 {
+            let st = TextStyle { family: &look.family, px: 11.0, bold: false, color: (look.fg.0, look.fg.1, look.fg.2, 0.6) };
+            draw_in_box(cr, "Buttons: Settings \u{203a} Widgets \u{203a} Shortcuts", &st, x + 14.0, cy, POP_W - 28.0, shortcut_hint, Align::Start);
+            cy += shortcut_hint;
         }
         if has_font {
             let name = if p.font_family.is_empty() { "Default".to_string() } else { p.font_family.clone() };
@@ -611,7 +631,7 @@ impl Edit {
         }
         let action = self.action_at(x, y);
         // Clicking anywhere else closes popover / dropdown.
-        if !matches!(action, Some(Action::Toggle(..) | Action::Font(_) | Action::Gear(_))) {
+        if !matches!(action, Some(Action::Toggle(..) | Action::Font(_) | Action::Gear(_) | Action::Style(..))) {
             self.popover = None;
         }
         if !matches!(action, Some(Action::Add | Action::AddWidget(_))) {
@@ -641,6 +661,11 @@ impl Edit {
             }
             Some(Action::Toggle(id, opt)) => self.toggle(id, opt),
             Some(Action::Font(id)) => self.font_dd = Some((id, crate::uikit::Dropdown::default())),
+            Some(Action::Style(id, k)) => {
+                if let Some((_, v)) = super::styles::styles(id).get(k) {
+                    id.cfg_mut(&mut self.layout).style = v.to_string();
+                }
+            }
             Some(Action::Add) => self.add_open = !self.add_open,
             Some(Action::AddWidget(id)) => {
                 if id == WidgetId::Cat {
@@ -669,16 +694,6 @@ impl Edit {
             Opt::Transparent => p.transparent_bg = !p.transparent_bg,
             Opt::Background => p.send_to_background = !p.send_to_background,
             Opt::HideDate => p.hide_date = !p.hide_date,
-            Opt::Shortcut(k) => {
-                let s = &mut p.shortcuts;
-                match k {
-                    0 => s.launcher = !s.launcher,
-                    1 => s.phone = !s.phone,
-                    2 => s.notifications = !s.notifications,
-                    3 => s.settings = !s.settings,
-                    _ => s.power = !s.power,
-                }
-            }
             Opt::Vertical => {
                 if id == WidgetId::Tray {
                     // updateTrayVertical: keep thickness, swap the axis.

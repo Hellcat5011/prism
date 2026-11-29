@@ -24,6 +24,7 @@ Targets & Commands:
   deps [--quiet]                    missing programs and services (exit 1: something needed)
   deps --packages                   every one, tab-separated: name, level, Arch packages, use
   notes [toggle|open|close]         the Notes card
+  calendar [toggle|open|close|refresh]   the Calendar card; refresh: read calendars and feeds again
   timer [start <5m|90s|1h30m>|add <1m>|pause|resume|cancel|status]
   stopwatch [toggle|reset]
   switcher [next|prev|show|close]   window switcher (bind next/prev to Alt+Tab / Alt+Shift+Tab)

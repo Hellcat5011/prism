@@ -24,9 +24,14 @@ use crate::desktop::layout::Rect;
 use crate::desktop::text::{draw_in_box, wrapped, Align, TextStyle};
 use crate::ui::Style;
 use crate::uikit::{self, ButtonKind, Dropdown, Palette};
+use crate::desktop::clock_faces::Face;
+use crate::desktop::layout::WidgetId;
+use crate::desktop::styles;
 use crate::waker::Waker;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-pub const TABS: [&str; 18] = prism_common::ipc::SETTINGS_TABS;
+pub const TABS: [&str; 19] = prism_common::ipc::SETTINGS_TABS;
 /// Undo steps kept per Settings session.
 const UNDO_LIMIT: usize = 100;
 
@@ -59,7 +64,11 @@ pub enum Action {
     ChooseVideoWallpaper,
     CalendarAccounts,
     CalendarList,
+    FirefoxExtension,
 }
+
+/// The Prism Downloads extension on addons.mozilla.org.
+const FIREFOX_EXTENSION_URL: &str = "https://addons.mozilla.org/en-US/firefox/addon/prism-downloads/";
 
 /// Title of the row whose subtitle is the live depth-runtime status.
 const DEPTH_STATUS_ROW: &str = "Status & Device";
@@ -150,11 +159,13 @@ enum Control {
     Combo { options: fn(&Config) -> Vec<(String, String)>, get: fn(&Config) -> String, set: fn(&mut Config, &str), fonts: bool },
     Buttons(&'static [(&'static str, Action, ButtonKind)]),
     /// Toggle pills: (label, value) options, any number on.
-    Pills { options: &'static [(&'static str, &'static str)], get: fn(&Config) -> Vec<String>, set: fn(&mut Config, Vec<String>) },
+    Pills { options: fn(&Config) -> Vec<(String, String)>, get: fn(&Config) -> Vec<String>, set: fn(&mut Config, Vec<String>) },
     /// The bar's modules: drag them between left, center, right and off.
     BarModules,
     /// Calendar feeds in the keyring (`settings_calendars.rs`): hidden until unlocked.
     Calendars,
+    /// Settings > Widgets: a preview of each style of the chosen widget; a click picks it.
+    WidgetStyles,
     /// Small print at the end of a tab (the row subtitle); not focusable, hidden in search results.
     Note,
     /// Section heading (the row title) grouping the rows after it; not focusable, hidden
@@ -183,6 +194,105 @@ fn shown_theme(c: &Config, id: &str) -> String {
 
 const LOCK_THEMES: &[(&str, &str)] = &[("Classic", "classic"), ("Stencil", "stencil"), ("Sentence", "sentence"), ("Aperture", "aperture"), ("Tide", "tide"), ("Ink", "ink"), ("Fireflies", "fireflies"), ("Halftone", "halftone"), ("Rings", "rings")];
 const THEME_FILTER_NOTE: &str = "Every theme shows your current wallpaper, including any wallpaper filter applied to it.";
+/// Settings > Widgets.
+const WIDGETS_TAB: usize = 3;
+
+/// The widgets in Settings > Widgets' list, in the order shown.
+const WIDGET_ORDER: [WidgetId; 12] = [
+    WidgetId::Clock,
+    WidgetId::AnalogClock,
+    WidgetId::Calendar,
+    WidgetId::Weather,
+    WidgetId::Mpris,
+    WidgetId::Timer,
+    WidgetId::Batteries,
+    WidgetId::Phone,
+    WidgetId::Shortcuts,
+    WidgetId::Notes,
+    WidgetId::Tray,
+    WidgetId::Cat,
+];
+/// The widget chosen in Settings > Widgets (index into WIDGET_ORDER). It is not a setting, so it
+/// lives here and the rows' fn pointers read it.
+static WIDGET_SEL: AtomicUsize = AtomicUsize::new(0);
+/// Settings is searching: every widget's rows are matched, not only the chosen widget's.
+static WIDGET_SEARCH: AtomicBool = AtomicBool::new(false);
+
+fn selected_widget() -> WidgetId {
+    WIDGET_ORDER[WIDGET_SEL.load(Relaxed).min(WIDGET_ORDER.len() - 1)]
+}
+
+fn widget_searching() -> bool {
+    WIDGET_SEARCH.load(Relaxed)
+}
+
+/// A row about widget `id`: shown while it is the chosen widget, and in search results.
+fn widget_shown(id: WidgetId) -> bool {
+    widget_searching() || selected_widget() == id
+}
+
+/// Widgets whose text can take their own font (as in edit mode, less the ones without text).
+fn widget_has_font(id: WidgetId, c: &Config) -> bool {
+    match id {
+        WidgetId::AnalogClock | WidgetId::Shortcuts | WidgetId::Cat | WidgetId::Tray => false,
+        WidgetId::Clock => Face::from_style(&c.desktop_layout.clock.style).custom_font(),
+        _ => true,
+    }
+}
+
+/// The Shortcuts widget's buttons as pills: every built-in one, then the user's own.
+fn shortcut_pills(c: &Config) -> Vec<(String, String)> {
+    let sc = &c.desktop_layout.shortcuts.shortcuts;
+    crate::desktop::shortcuts::BUILTINS
+        .iter()
+        .map(|b| (b.label.to_string(), b.id.to_string()))
+        .chain(sc.custom.iter().map(|c| (c.name.clone(), format!("custom:{}", c.id))))
+        .collect()
+}
+
+fn shortcut_pills_get(c: &Config) -> Vec<String> {
+    c.desktop_layout.shortcuts.shortcuts.order()
+}
+
+/// The buttons shown, in order; a custom button turned off is deleted.
+fn shortcut_pills_set(c: &mut Config, on: Vec<String>) {
+    let sc = &mut c.desktop_layout.shortcuts.shortcuts;
+    sc.custom.retain(|cu| on.iter().any(|v| *v == format!("custom:{}", cu.id)));
+    sc.items = Some(on);
+}
+
+/// Installed applications (name, desktop id) for "Add Application", read once off the UI
+/// thread; empty until then.
+static APPS: std::sync::Mutex<Option<Vec<(String, String, String)>>> = std::sync::Mutex::new(None);
+
+fn app_choices() -> Vec<(String, String)> {
+    let mut apps = APPS.lock().unwrap();
+    let Some(list) = apps.as_ref() else {
+        *apps = Some(Vec::new());
+        std::thread::spawn(|| {
+            let mut v: Vec<(String, String, String)> = prism_common::apps::load_all_desktop_apps()
+                .into_iter()
+                .filter(|a| !a.no_display)
+                .map(|a| (a.name, a.id, a.icon.unwrap_or_default()))
+                .collect();
+            v.sort_by_key(|a| a.0.to_lowercase());
+            v.dedup_by(|a, b| a.1 == b.1);
+            *APPS.lock().unwrap() = Some(v);
+        });
+        return vec![("Loading\u{2026}".into(), String::new())];
+    };
+    std::iter::once(("Choose\u{2026}".to_string(), String::new())).chain(list.iter().map(|(n, id, _)| (n.clone(), id.clone()))).collect()
+}
+
+/// "Add Application": a new button for the app with this desktop id.
+fn add_app_shortcut(c: &mut Config, id: &str) {
+    let found = APPS.lock().unwrap().as_ref().and_then(|l| l.iter().find(|a| a.1 == id).cloned());
+    if let Some((name, id, icon)) = found {
+        let cu = prism_common::config::CustomShortcut { name, app: id, icon, ..Default::default() };
+        c.desktop_layout.shortcuts.shortcuts.add_custom(cu);
+    }
+}
+
 struct Row {
     tab: usize,
     title: &'static str,
@@ -219,7 +329,9 @@ pub(crate) fn guide_rows(want: &[(usize, &str)]) -> Vec<GuideRow> {
                     Control::Text { get, set, browse: true, .. } => GuideControl::Folder(*get, *set),
                     _ => return None,
                 };
-                Some(GuideRow { title: r.title, control, visible: r.visible })
+                // Widgets rows follow the widget chosen on that tab; the guide shows them all.
+                let visible = if r.tab == WIDGETS_TAB { always } else { r.visible };
+                Some(GuideRow { title: r.title, control, visible })
             })
         })
         .collect()
@@ -235,19 +347,46 @@ fn calendars_height(c: &crate::settings_calendars::Calendars) -> f64 {
     lines + 34.0
 }
 
+const STYLE_COLS: usize = 2;
+const STYLE_TILE_H: f64 = 168.0;
+const STYLE_GAP: f64 = 12.0;
+/// Height of a style tile's name under its preview.
+const STYLE_LABEL_H: f64 = 30.0;
+
+/// The time a widget's previews show, at the step they change: seconds for the analog clock
+/// and the timer, minutes for the digital clock; None for previews that do not move.
+fn preview_clock(id: WidgetId) -> Option<u64> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    match id {
+        WidgetId::AnalogClock | WidgetId::Timer => Some(secs),
+        WidgetId::Clock => Some(secs / 60),
+        _ => None,
+    }
+}
+
+/// Height of the chosen widget's style previews.
+fn widget_styles_height(_w: f64) -> f64 {
+    let n = styles::styles(selected_widget()).len();
+    let rows = n.div_ceil(STYLE_COLS) as f64;
+    rows * STYLE_TILE_H + (rows - 1.0).max(0.0) * STYLE_GAP
+}
+
 /// Labels and minimum widths of a Buttons / Pills row.
-fn button_labels(r: &Row, c: &Config) -> Vec<(&'static str, f64)> {
+fn button_labels(r: &Row, c: &Config) -> Vec<(String, f64)> {
     match &r.control {
-        Control::Buttons(btns) => btns.iter().map(|(l, _, _)| (*l, 120.0)).collect(),
-        Control::Pills { options, get, .. } => pill_order(options, &get(c)).into_iter().map(|b| (options[b].0, 100.0)).collect(),
+        Control::Buttons(btns) => btns.iter().map(|(l, _, _)| (l.to_string(), 120.0)).collect(),
+        Control::Pills { options, get, .. } => {
+            let options = options(c);
+            pill_order(&options, &get(c)).into_iter().map(|b| (options[b].0.clone(), 100.0)).collect()
+        }
         _ => Vec::new(),
     }
 }
 
 /// Pills as shown: the ones that are on in their configured order, then the others as listed.
-fn pill_order(options: &[(&str, &str)], on: &[String]) -> Vec<usize> {
+fn pill_order<S: AsRef<str>>(options: &[(S, S)], on: &[String]) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::new();
-    for b in on.iter().filter_map(|v| options.iter().position(|(_, o)| o == v)) {
+    for b in on.iter().filter_map(|v| options.iter().position(|(_, o)| o.as_ref() == v)) {
         if !order.contains(&b) {
             order.push(b);
         }
@@ -264,15 +403,15 @@ fn pill_slot(others: &[Rect], pos: (f64, f64)) -> usize {
 
 /// The on list after moving pill `b` to `slot` among the others: dropping an off pill before
 /// the last pill that is on turns it on.
-fn pills_after_move(options: &[(&str, &str)], on: &[String], b: usize, slot: usize) -> Vec<String> {
+fn pills_after_move<S: AsRef<str>>(options: &[(S, S)], on: &[String], b: usize, slot: usize) -> Vec<String> {
     let order = pill_order(options, on);
-    let is_on = |k: usize| on.iter().any(|v| v == options[k].1);
+    let is_on = |k: usize| on.iter().any(|v| v == options[k].1.as_ref());
     let mut rest: Vec<usize> = order.into_iter().filter(|&k| k != b).collect();
     let on_count = rest.iter().filter(|&&k| is_on(k)).count();
     let slot = slot.min(rest.len());
     let turn_on = is_on(b) || slot < on_count;
     rest.insert(slot, b);
-    rest.into_iter().filter(|&k| is_on(k) || (k == b && turn_on)).map(|k| options[k].1.to_string()).collect()
+    rest.into_iter().filter(|&k| is_on(k) || (k == b && turn_on)).map(|k| options[k].1.as_ref().to_string()).collect()
 }
 
 /// Text style of the sidebar search field.
@@ -300,7 +439,7 @@ struct Place {
 }
 
 /// Lay buttons out left to right, starting a new line when the next one would pass `max_w`.
-fn flow(cr: *mut Cairo, labels: &[(&str, f64)], family: &str, max_w: f64) -> Vec<Place> {
+fn flow(cr: *mut Cairo, labels: &[(String, f64)], family: &str, max_w: f64) -> Vec<Place> {
     const GAP: f64 = 10.0;
     let (mut x, mut y) = (0.0, 0.0);
     labels
@@ -385,6 +524,7 @@ impl Control {
             Control::Text { get, .. } | Control::Combo { get, .. } => Some(get(c)),
             Control::Pills { get, .. } => Some(get(c).join(",")),
             Control::BarModules => Some(format!("{:?}", (&c.bar.left, &c.bar.center, &c.bar.right))),
+            Control::WidgetStyles => Some(selected_widget().cfg(&c.desktop_layout).style.clone()),
             Control::Buttons(_) | Control::Heading | Control::Note | Control::Calendars => None,
         }
     }
@@ -403,6 +543,10 @@ impl Control {
                 to.bar.left = from.bar.left.clone();
                 to.bar.center = from.bar.center.clone();
                 to.bar.right = from.bar.right.clone();
+            }
+            Control::WidgetStyles => {
+                let id = selected_widget();
+                id.cfg_mut(&mut to.desktop_layout).style = id.cfg(&from.desktop_layout).style.clone();
             }
             Control::Buttons(_) | Control::Heading | Control::Note | Control::Calendars => {}
         }
@@ -582,42 +726,78 @@ fn rows() -> Vec<Row> {
         heading(2, "Layout"),
         Row { tab: 2, title: "Desktop Edit Mode", subtitle: "Reposition, resize, remove and re-add desktop widgets.", visible: always,
             control: Buttons(&[("Enter desktop edit mode", Action::EditMode, ButtonKind::Primary), ("Reset layout", Action::ResetLayout, ButtonKind::Danger)]) },
-        heading(2, "Widgets"),
-        Row { tab: 2, title: "Media Player", subtitle: "Album art, track info and controls.", visible: always,
+        // ── Widgets: the widget chosen at the top, its looks, and its options ──
+        Row { tab: WIDGETS_TAB, title: "Widget", subtitle: "Choose a widget to see its styles and options.", visible: |_| !widget_searching(),
+            control: Combo { options: |_| WIDGET_ORDER.iter().enumerate().map(|(k, id)| (id.label().to_string(), k.to_string())).collect(), get: |_| WIDGET_SEL.load(Relaxed).to_string(), set: |_, v| WIDGET_SEL.store(v.parse().unwrap_or(0), Relaxed), fonts: false } },
+        Row { tab: WIDGETS_TAB, title: "Style", subtitle: "", visible: |_| !widget_searching() && styles::has_styles(selected_widget()),
+            control: WidgetStyles },
+        Row { tab: WIDGETS_TAB, title: "Media Player", subtitle: "Album art, track info and controls.", visible: |_| widget_shown(WidgetId::Mpris),
             control: Switch(|c| c.desktop_layout.mpris.visible, |c, v| c.desktop_layout.mpris.visible = v) },
-        Row { tab: 2, title: "System Tray", subtitle: "Status icons of running applications.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "System Tray", subtitle: "Status icons of running applications.", visible: |_| widget_shown(WidgetId::Tray),
             control: Switch(|c| c.desktop_layout.tray.visible, |c, v| c.desktop_layout.tray.visible = v) },
-        Row { tab: 2, title: "Digital Clock", subtitle: "Time and date.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Digital Clock", subtitle: "Time and date.", visible: |_| widget_shown(WidgetId::Clock),
             control: Switch(|c| c.desktop_layout.clock.visible, |c, v| c.desktop_layout.clock.visible = v) },
-        Row { tab: 2, title: "Calendar", subtitle: "Month view with today highlighted.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Calendar", subtitle: "Month view with today highlighted.", visible: |_| widget_shown(WidgetId::Calendar),
             control: Switch(|c| c.desktop_layout.calendar.visible, |c, v| c.desktop_layout.calendar.visible = v) },
-        Row { tab: 2, title: "Analog Clock", subtitle: "Scalloped clock face with a ticking second dot.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Analog Clock", subtitle: "Scalloped clock face with a ticking second dot.", visible: |_| widget_shown(WidgetId::AnalogClock),
             control: Switch(|c| c.desktop_layout.analogclock.visible, |c, v| c.desktop_layout.analogclock.visible = v) },
-        Row { tab: 2, title: "Shortcuts", subtitle: "Launcher, notifications, settings and power buttons.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Shortcuts", subtitle: "Buttons that open Prism's cards.", visible: |_| widget_shown(WidgetId::Shortcuts),
             control: Switch(|c| c.desktop_layout.shortcuts.visible, |c, v| c.desktop_layout.shortcuts.visible = v) },
-        Row { tab: 2, title: "Phone", subtitle: "Battery, status and media of the paired phone, with find my phone.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Phone", subtitle: "Battery, status and media of the paired phone, with find my phone.", visible: |_| widget_shown(WidgetId::Phone),
             control: Switch(|c| c.desktop_layout.phone.visible, |c, v| c.desktop_layout.phone.visible = v) },
-        Row { tab: 2, title: "Batteries", subtitle: "Battery levels of connected headphones, speakers, controllers and other devices.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Batteries", subtitle: "Battery levels of connected headphones, speakers, controllers and other devices.", visible: |_| widget_shown(WidgetId::Batteries),
             control: Switch(|c| c.desktop_layout.batteries.visible, |c, v| c.desktop_layout.batteries.visible = v) },
-        Row { tab: 2, title: "Weather", subtitle: "Current weather and three days ahead (Open-Meteo, no account needed). Click it to refresh.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Weather", subtitle: "Current weather and three days ahead (Open-Meteo, no account needed). Click it to refresh.", visible: |_| widget_shown(WidgetId::Weather),
             control: Switch(|c| c.desktop_layout.weather.visible, |c, v| c.desktop_layout.weather.visible = v) },
-        Row { tab: 2, title: "Weather Place", subtitle: "A town or city. Empty: the blue light filter's location if set, else found from your IP address.", visible: |c| c.desktop_layout.weather.visible,
-            control: Text { get: |c| c.weather_location.clone(), set: |c, v| { c.weather_location = v.trim().to_string(); true }, placeholder: "e.g. Berlin", browse: false } },
-        Row { tab: 2, title: "Fahrenheit", subtitle: "Show temperatures in \u{b0}F.", visible: |c| c.desktop_layout.weather.visible,
-            control: Switch(|c| c.weather_fahrenheit, |c, v| c.weather_fahrenheit = v) },
-        Row { tab: 2, title: "Timer", subtitle: "The Control Centre's timer and stopwatch on the desktop, with their buttons.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Timer", subtitle: "The Control Centre's timer and stopwatch on the desktop, with their buttons.", visible: |_| widget_shown(WidgetId::Timer),
             control: Switch(|c| c.desktop_layout.timer.visible, |c, v| c.desktop_layout.timer.visible = v) },
-        Row { tab: 2, title: "Notes", subtitle: "A sticky note on the desktop; click it to write (saved in ~/.config/prism/notes.txt).", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Notes", subtitle: "Your pinned and latest notes on the desktop; click one to open it.", visible: |_| widget_shown(WidgetId::Notes),
             control: Switch(|c| c.desktop_layout.notes.visible, |c, v| c.desktop_layout.notes.visible = v) },
-        Row { tab: 2, title: "Cat", subtitle: "A black cat that sleeps on your desktop. Hover over it to wake it up and watch it play.", visible: always,
+        Row { tab: WIDGETS_TAB, title: "Cat", subtitle: "A black cat that sleeps on your desktop. Hover over it to wake it up and watch it play.", visible: |_| widget_shown(WidgetId::Cat),
             control: Switch(|c| c.desktop_layout.cat.visible, |c, v| c.desktop_layout.set_cat_visible(v)) },
+        Row { tab: WIDGETS_TAB, title: "Weather Place", subtitle: "A town or city. Empty: the blue light filter's location if set, else found from your IP address.", visible: |_| widget_shown(WidgetId::Weather),
+            control: Text { get: |c| c.weather_location.clone(), set: |c, v| { c.weather_location = v.trim().to_string(); true }, placeholder: "e.g. Berlin", browse: false } },
+        Row { tab: WIDGETS_TAB, title: "Lyrics", subtitle: "Karaoke and Ambient show the song's words in time with it, from a .lrc file beside the track or lyrics stored in the file.", visible: |c| widget_shown(WidgetId::Mpris) && matches!(c.desktop_layout.mpris.style.as_str(), "karaoke" | "ambient"),
+            control: Switch(|c| c.lyrics_enabled, |c, v| c.lyrics_enabled = v) },
+        Row { tab: WIDGETS_TAB, title: "Look Up Lyrics Online", subtitle: "Ask lrclib.net for lyrics the files do not have. This sends the title, artist, album and length of each song played; what it finds is kept in ~/.cache/prism/lyrics.", visible: |c| widget_shown(WidgetId::Mpris) && c.lyrics_enabled && matches!(c.desktop_layout.mpris.style.as_str(), "karaoke" | "ambient"),
+            control: Switch(|c| c.lyrics_online, |c, v| c.lyrics_online = v) },
+        Row { tab: WIDGETS_TAB, title: "Animated Scene", subtitle: "Clouds drift, rain and snow fall and stars twinkle, about 12 times a second and only while the desktop is uncovered. Off: a still picture.", visible: |c| widget_shown(WidgetId::Weather) && c.desktop_layout.weather.style == "scene",
+            control: Switch(|c| c.weather_scene_animated, |c, v| c.weather_scene_animated = v) },
+        Row { tab: WIDGETS_TAB, title: "Fahrenheit", subtitle: "Show temperatures in \u{b0}F.", visible: |_| widget_shown(WidgetId::Weather),
+            control: Switch(|c| c.weather_fahrenheit, |c, v| c.weather_fahrenheit = v) },
+        Row { tab: WIDGETS_TAB, title: "Shortcut Buttons", subtitle: "Lit buttons are on the widget, in this order: click to add or remove one, drag to reorder. Removing one of your own deletes it. Phone shows only while phone sync is on.", visible: |_| !widget_searching() && selected_widget() == WidgetId::Shortcuts,
+            control: Pills { options: shortcut_pills, get: shortcut_pills_get, set: shortcut_pills_set } },
+        Row { tab: WIDGETS_TAB, title: "Add Application", subtitle: "A button that starts an installed application.", visible: |_| !widget_searching() && selected_widget() == WidgetId::Shortcuts,
+            control: Combo { options: |_| app_choices(), get: |_| String::new(), set: add_app_shortcut, fonts: false } },
+        Row { tab: WIDGETS_TAB, title: "Add Command", subtitle: "A button that runs a command: type a name, a colon and the command, then press Enter.", visible: |_| !widget_searching() && selected_widget() == WidgetId::Shortcuts,
+            control: Text { get: |_| String::new(), set: |c, v| match crate::desktop::shortcuts::parse_command(v) {
+                Some(cu) => { c.desktop_layout.shortcuts.shortcuts.add_custom(cu); true }
+                None => v.trim().is_empty(),
+            }, placeholder: "Files: nautilus", browse: false } },
+        Row { tab: WIDGETS_TAB, title: "Hide Date", subtitle: "Show only the time.", visible: |c| !widget_searching() && selected_widget() == WidgetId::Clock && Face::from_style(&c.desktop_layout.clock.style).has_date(),
+            control: Switch(|c| c.desktop_layout.clock.hide_date, |c, v| c.desktop_layout.clock.hide_date = v) },
+        Row { tab: WIDGETS_TAB, title: "Widget Font", subtitle: "Default: the font chosen under Appearance.", visible: |c| !widget_searching() && widget_has_font(selected_widget(), c),
+            control: Combo {
+                options: |_| {
+                    let mut v = vec![("Default".to_string(), String::new())];
+                    v.extend(uikit::font_families().into_iter().map(|f| (f.clone(), f)));
+                    v
+                },
+                get: |c| selected_widget().cfg(&c.desktop_layout).font_family.clone(),
+                set: |c, v| selected_widget().cfg_mut(&mut c.desktop_layout).font_family = v.to_string(),
+                fonts: true,
+            } },
+        Row { tab: WIDGETS_TAB, title: "Transparent Background", subtitle: "No card behind the widget.", visible: |_| !widget_searching(),
+            control: Switch(|c| selected_widget().cfg(&c.desktop_layout).transparent_bg, |c, v| selected_widget().cfg_mut(&mut c.desktop_layout).transparent_bg = v) },
+        Row { tab: WIDGETS_TAB, title: "Behind Wallpaper Scenery", subtitle: "With Wallpaper Depth on, the wallpaper's foreground covers the widget.", visible: |c| !widget_searching() && c.depth_enabled,
+            control: Switch(|c| selected_widget().cfg(&c.desktop_layout).send_to_background, |c, v| selected_widget().cfg_mut(&mut c.desktop_layout).send_to_background = v) },
         // ── Bar ──
-        heading(3, "Accounts and Feeds"),
-        Row { tab: 3, title: "Calendars", subtitle: "iCalendar (.ics) links: Google Calendar's secret address in iCal format, a Nextcloud or iCloud share link, Outlook's ICS link, or a .ics file. Their addresses are kept in your keyring, not in Prism's settings; your password shows the list. Events show on the Calendar widget and in the notification centre.", visible: always,
+        heading(4, "Accounts and Feeds"),
+        Row { tab: 4, title: "Calendars", subtitle: "iCalendar (.ics) links: Google Calendar's secret address in iCal format, a Nextcloud or iCloud share link, Outlook's ICS link, or a .ics file. Their addresses are kept in your keyring, not in Prism's settings; your password shows the list. Events show on the Calendar widget and in the notification centre.", visible: always,
             control: Calendars },
-        Row { tab: 3, title: "Calendar Accounts", subtitle: "Google, Microsoft and CalDAV accounts (iCloud, Fastmail, Nextcloud) whose calendars sync both ways: add, change and delete events from the Calendar widget's day page. Kept by GNOME Online Accounts and evolution-data-server; there is also a local calendar on this computer.", visible: always,
+        Row { tab: 4, title: "Calendar Accounts", subtitle: "Google, Microsoft and CalDAV accounts (iCloud, Fastmail, Nextcloud) whose calendars sync both ways: add, change and delete events from the Calendar widget's day page. Kept by GNOME Online Accounts and evolution-data-server; there is also a local calendar on this computer.", visible: always,
             control: Buttons(&[("Accounts\u{2026}", Action::CalendarAccounts, ButtonKind::Primary), ("Calendars\u{2026}", Action::CalendarList, ButtonKind::Outline)]) },
-        Row { tab: 3, title: "Event Reminders", subtitle: "A notification before each event with a start time.", visible: always,
+        Row { tab: 4, title: "Event Reminders", subtitle: "A notification before each event with a start time.", visible: always,
             control: Combo { options: |_| opts(&[("Off", "0"), ("5 minutes before", "5"), ("10 minutes before", "10"), ("15 minutes before", "15"), ("30 minutes before", "30"), ("1 hour before", "60")]), get: |c| c.calendar_reminder_minutes.to_string(), set: |c, v| c.calendar_reminder_minutes = v.parse().unwrap_or(10), fonts: false } },
         heading(2, "Hot Corners"),
         Row { tab: 2, title: "Top Left Corner", subtitle: "Push the pointer into this corner of the screen to run an action. Fullscreen windows cover the corners.", visible: always,
@@ -630,96 +810,96 @@ fn rows() -> Vec<Row> {
             control: Combo { options: |_| corner_actions(), get: |c| c.hot_corners.bottom_right.clone(), set: |c, v| c.hot_corners.bottom_right = v.to_string(), fonts: false } },
         Row { tab: 2, title: "Corner Delay", subtitle: "How long the pointer rests in a corner before its action runs.", visible: |c| c.hot_corners.actions().iter().any(|a| *a != "none"),
             control: Combo { options: |_| opts(&[("Instant", "0"), ("Short", "150"), ("Medium", "300"), ("Long", "600")]), get: |c| c.hot_corners.delay_ms.to_string(), set: |c, v| c.hot_corners.delay_ms = v.parse().unwrap_or(150), fonts: false } },
-        heading(4, "Bar"),
-        Row { tab: 4, title: "Show Bar", subtitle: "A panel along one edge of the screen.", visible: always,
+        heading(5, "Bar"),
+        Row { tab: 5, title: "Show Bar", subtitle: "A panel along one edge of the screen.", visible: always,
             control: Switch(|c| c.bar.enabled, |c, v| c.bar.enabled = v) },
-        Row { tab: 4, title: "Position", subtitle: "The screen edge the bar sits on.", visible: always,
+        Row { tab: 5, title: "Position", subtitle: "The screen edge the bar sits on.", visible: always,
             control: Combo { options: |_| opts(&[("Top", "top"), ("Bottom", "bottom"), ("Left", "left"), ("Right", "right")]), get: |c| c.bar.position.clone(), set: |c, v| c.bar.position = v.to_string(), fonts: false } },
-        Row { tab: 4, title: "Style", subtitle: "Edge to edge, one floating panel, or a separate island for each section.", visible: always,
+        Row { tab: 5, title: "Style", subtitle: "Edge to edge, one floating panel, or a separate island for each section.", visible: always,
             control: Combo { options: |_| opts(&[("Full Width", "full"), ("Floating", "floating"), ("Islands", "islands")]), get: |c| c.bar.style.clone(), set: |c, v| c.bar.style = v.to_string(), fonts: false } },
-        Row { tab: 4, title: "Thickness", subtitle: "How tall the bar is, or how wide on a side edge.", visible: always,
+        Row { tab: 5, title: "Thickness", subtitle: "How tall the bar is, or how wide on a side edge.", visible: always,
             control: Slider { min: 28.0, max: 64.0, step: 1.0, get: |c| c.bar.thickness as f64, set: |c, v| c.bar.thickness = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 4, title: "Screen Gap", subtitle: "Space between the bar and the screen edges.", visible: |c| c.bar.style != "full",
+        Row { tab: 5, title: "Screen Gap", subtitle: "Space between the bar and the screen edges.", visible: |c| c.bar.style != "full",
             control: Slider { min: 0.0, max: 32.0, step: 1.0, get: |c| c.bar.gap as f64, set: |c, v| c.bar.gap = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 4, title: "Corner Radius", subtitle: "Roundness of the floating panel or islands.", visible: |c| c.bar.style != "full",
+        Row { tab: 5, title: "Corner Radius", subtitle: "Roundness of the floating panel or islands.", visible: |c| c.bar.style != "full",
             control: Slider { min: 0.0, max: 32.0, step: 1.0, get: |c| c.bar.radius as f64, set: |c, v| c.bar.radius = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 4, title: "Opacity", subtitle: "How solid the bar's background is.", visible: always,
+        Row { tab: 5, title: "Opacity", subtitle: "How solid the bar's background is.", visible: always,
             control: Slider { min: 0.0, max: 1.0, step: 0.05, get: |c| c.bar.opacity as f64, set: |c, v| c.bar.opacity = v as f32, fmt: |v| format!("{:.0}%", v * 100.0) } },
-        Row { tab: 4, title: "Reserve Space", subtitle: "Windows stay clear of the bar instead of going under it.", visible: always,
+        Row { tab: 5, title: "Reserve Space", subtitle: "Windows stay clear of the bar instead of going under it.", visible: always,
             control: Switch(|c| c.bar.reserve_space, |c, v| c.bar.reserve_space = v) },
-        heading(4, "Modules"),
-        Row { tab: 4, title: "Arrangement", subtitle: "Drag modules between sections to arrange them. Click one to turn it on or off.", visible: always, control: BarModules },
-        heading(4, "Workspaces"),
-        Row { tab: 4, title: "Workspace Style", subtitle: "How workspaces are drawn.", visible: always,
+        heading(5, "Modules"),
+        Row { tab: 5, title: "Arrangement", subtitle: "Drag modules between sections to arrange them. Click one to turn it on or off.", visible: always, control: BarModules },
+        heading(5, "Workspaces"),
+        Row { tab: 5, title: "Workspace Style", subtitle: "How workspaces are drawn.", visible: always,
             control: Combo { options: |_| opts(&[("Numbers", "numbers"), ("Dots", "dots"), ("Pills", "pills")]), get: |c| c.bar.workspace_style.clone(), set: |c, v| c.bar.workspace_style = v.to_string(), fonts: false } },
-        Row { tab: 4, title: "Hide Empty Workspaces", subtitle: "Only show workspaces with windows, and the active one.", visible: always,
+        Row { tab: 5, title: "Hide Empty Workspaces", subtitle: "Only show workspaces with windows, and the active one.", visible: always,
             control: Switch(|c| c.bar.workspace_hide_empty, |c, v| c.bar.workspace_hide_empty = v) },
-        heading(4, "Clock"),
-        Row { tab: 4, title: "Time Format", subtitle: "strftime format, such as %H:%M or %I:%M %p.", visible: always,
+        heading(5, "Clock"),
+        Row { tab: 5, title: "Time Format", subtitle: "strftime format, such as %H:%M or %I:%M %p.", visible: always,
             control: Text { get: |c| c.bar.clock_format.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.bar.clock_format = v.to_string(); true }, placeholder: "%H:%M", browse: false } },
-        Row { tab: 4, title: "Show Date", subtitle: "The date next to the time on a horizontal bar.", visible: always,
+        Row { tab: 5, title: "Show Date", subtitle: "The date next to the time on a horizontal bar.", visible: always,
             control: Switch(|c| c.bar.clock_date, |c, v| c.bar.clock_date = v) },
-        heading(4, "System Monitor"),
-        Row { tab: 4, title: "CPU Usage", subtitle: "", visible: always, control: Switch(|c| c.bar.sysmon_cpu, |c, v| c.bar.sysmon_cpu = v) },
-        Row { tab: 4, title: "Memory Usage", subtitle: "", visible: always, control: Switch(|c| c.bar.sysmon_memory, |c, v| c.bar.sysmon_memory = v) },
-        Row { tab: 4, title: "CPU Temperature", subtitle: "", visible: always, control: Switch(|c| c.bar.sysmon_temperature, |c, v| c.bar.sysmon_temperature = v) },
-        heading(4, "Media Player"),
-        Row { tab: 4, title: "Show Title", subtitle: "The playing track next to the controls.", visible: always,
+        heading(5, "System Monitor"),
+        Row { tab: 5, title: "CPU Usage", subtitle: "", visible: always, control: Switch(|c| c.bar.sysmon_cpu, |c, v| c.bar.sysmon_cpu = v) },
+        Row { tab: 5, title: "Memory Usage", subtitle: "", visible: always, control: Switch(|c| c.bar.sysmon_memory, |c, v| c.bar.sysmon_memory = v) },
+        Row { tab: 5, title: "CPU Temperature", subtitle: "", visible: always, control: Switch(|c| c.bar.sysmon_temperature, |c, v| c.bar.sysmon_temperature = v) },
+        heading(5, "Media Player"),
+        Row { tab: 5, title: "Show Title", subtitle: "The playing track next to the controls.", visible: always,
             control: Switch(|c| c.bar.media_title, |c, v| c.bar.media_title = v) },
         // ── Dock ──
-        heading(5, "Dock"),
-        Row { tab: 5, title: "Show Dock", subtitle: "Starts with your terminal, files and browser pinned. Right-click an app to pin or remove it.", visible: always,
+        heading(6, "Dock"),
+        Row { tab: 6, title: "Show Dock", subtitle: "Starts with your terminal, files and browser pinned. Right-click an app to pin or remove it.", visible: always,
             control: Switch(|c| c.dock.enabled, |c, v| c.dock.enabled = v) },
-        Row { tab: 5, title: "Position", subtitle: "The screen edge the dock sits on.", visible: always,
+        Row { tab: 6, title: "Position", subtitle: "The screen edge the dock sits on.", visible: always,
             control: Combo { options: |_| opts(&[("Bottom", "bottom"), ("Left", "left"), ("Right", "right")]), get: |c| c.dock.position.clone(), set: |c, v| c.dock.position = v.to_string(), fonts: false } },
-        Row { tab: 5, title: "Icon Size", subtitle: "", visible: always,
+        Row { tab: 6, title: "Icon Size", subtitle: "", visible: always,
             control: Slider { min: 32.0, max: 72.0, step: 2.0, get: |c| c.dock.icon_size as f64, set: |c, v| c.dock.icon_size = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 5, title: "Screen Gap", subtitle: "Space between the dock and the screen edge.", visible: always,
+        Row { tab: 6, title: "Screen Gap", subtitle: "Space between the dock and the screen edge.", visible: always,
             control: Slider { min: 0.0, max: 32.0, step: 1.0, get: |c| c.dock.gap as f64, set: |c, v| c.dock.gap = v.round() as u32, fmt: |v| format!("{v:.0} px") } },
-        Row { tab: 5, title: "Opacity", subtitle: "How solid the dock's background is.", visible: always,
+        Row { tab: 6, title: "Opacity", subtitle: "How solid the dock's background is.", visible: always,
             control: Slider { min: 0.0, max: 1.0, step: 0.05, get: |c| c.dock.opacity as f64, set: |c, v| c.dock.opacity = v as f32, fmt: |v| format!("{:.0}%", v * 100.0) } },
-        heading(5, "Behaviour"),
-        Row { tab: 5, title: "Auto-Hide", subtitle: "Smart keeps the dock up until windows are on screen. A hidden dock returns when you hover the screen edge.", visible: always,
+        heading(6, "Behaviour"),
+        Row { tab: 6, title: "Auto-Hide", subtitle: "Smart keeps the dock up until windows are on screen. A hidden dock returns when you hover the screen edge.", visible: always,
             control: Combo { options: |_| opts(&[("Never", "off"), ("Always", "always"), ("Smart", "smart")]), get: |c| c.dock.autohide.clone(), set: |c, v| c.dock.autohide = v.to_string(), fonts: false } },
-        Row { tab: 5, title: "Windows Behind Dock", subtitle: "Windows use the full screen and pass behind the dock.", visible: |c| c.dock.autohide == "off",
+        Row { tab: 6, title: "Windows Behind Dock", subtitle: "Windows use the full screen and pass behind the dock.", visible: |c| c.dock.autohide == "off",
             control: Switch(|c| c.dock.windows_behind, |c, v| c.dock.windows_behind = v) },
         // ── Launcher ──
-        Row { tab: 6, title: "Launcher Theme", subtitle: "The design of the app launcher.", visible: always,
+        Row { tab: 7, title: "Launcher Theme", subtitle: "The design of the app launcher.", visible: always,
             control: Combo { options: |_| opts(crate::launcher_themes::THEMES), get: |c| c.launcher_theme.clone(), set: |c, v| c.launcher_theme = v.to_string(), fonts: false } },
         // ── Search ──
-        heading(7, "Sources"),
-        Row { tab: 7, title: "Search Section Order", subtitle: "Order of the result sections in Spotlight.", visible: always,
+        heading(8, "Sources"),
+        Row { tab: 8, title: "Search Section Order", subtitle: "Order of the result sections in Spotlight.", visible: always,
             control: Combo {
                 options: |_| {
                     let perms = ["apps,folders,files", "apps,files,folders", "folders,apps,files", "folders,files,apps", "files,apps,folders", "files,folders,apps"];
                     perms.iter().map(|p| (p.split(',').map(|s| { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(", "), p.to_string())).collect()
                 },
                 get: |c| c.search_section_order.clone(), set: |c, v| c.search_section_order = v.to_string(), fonts: false } },
-        Row { tab: 7, title: "Quick Answers", subtitle: "Calculator (2*(3+4), 20% of 340), unit conversion (5 km in mi, 70 f to c) and \u{201c}> command\u{201d} in the launcher and search. Enter copies the result.", visible: always,
+        Row { tab: 8, title: "Quick Answers", subtitle: "Calculator (2*(3+4), 20% of 340), unit conversion (5 km in mi, 70 f to c) and \u{201c}> command\u{201d} in the launcher and search. Enter copies the result.", visible: always,
             control: Switch(|c| c.quick_answers, |c, v| c.quick_answers = v) },
-        Row { tab: 7, title: "Web Search", subtitle: "Offered for anything typed in search (in the launcher only when no app matches); {} is the query. Empty turns it off.", visible: |c| c.quick_answers,
+        Row { tab: 8, title: "Web Search", subtitle: "Offered for anything typed in search (in the launcher only when no app matches); {} is the query. Empty turns it off.", visible: |c| c.quick_answers,
             control: Text { get: |c| c.web_search_url.clone(), set: |c, v| { c.web_search_url = v.trim().to_string(); true }, placeholder: "https://duckduckgo.com/?q={}", browse: false } },
-        Row { tab: 7, title: "Search Applications", subtitle: "Include installed applications.", visible: always,
+        Row { tab: 8, title: "Search Applications", subtitle: "Include installed applications.", visible: always,
             control: Switch(|c| c.search_enable_apps, |c, v| c.search_enable_apps = v) },
-        Row { tab: 7, title: "Search Folders", subtitle: "Include folders from the file index.", visible: always,
+        Row { tab: 8, title: "Search Folders", subtitle: "Include folders from the file index.", visible: always,
             control: Switch(|c| c.search_enable_folders, |c, v| c.search_enable_folders = v) },
-        Row { tab: 7, title: "Search Files", subtitle: "Include files from the file index.", visible: always,
+        Row { tab: 8, title: "Search Files", subtitle: "Include files from the file index.", visible: always,
             control: Switch(|c| c.search_enable_files, |c, v| c.search_enable_files = v) },
-        heading(7, "Results"),
-        Row { tab: 7, title: "Max Folder Results", subtitle: "", visible: |c| c.search_enable_folders,
+        heading(8, "Results"),
+        Row { tab: 8, title: "Max Folder Results", subtitle: "", visible: |c| c.search_enable_folders,
             control: Combo { options: |_| ["5", "10", "15", "20", "30"].iter().map(|s| (s.to_string(), s.to_string())).collect(),
                 get: |c| c.search_max_folder_results.to_string(), set: |c, v| c.search_max_folder_results = v.parse().unwrap_or(10), fonts: false } },
-        Row { tab: 7, title: "Max File Results", subtitle: "", visible: |c| c.search_enable_files,
+        Row { tab: 8, title: "Max File Results", subtitle: "", visible: |c| c.search_enable_files,
             control: Combo { options: |_| ["10", "15", "20", "30", "50"].iter().map(|s| (s.to_string(), s.to_string())).collect(),
                 get: |c| c.search_max_file_results.to_string(), set: |c, v| c.search_max_file_results = v.parse().unwrap_or(20), fonts: false } },
-        Row { tab: 7, title: "Include Hidden Files & Folders", subtitle: "Show dot-files and dot-folders in results.", visible: always,
+        Row { tab: 8, title: "Include Hidden Files & Folders", subtitle: "Show dot-files and dot-folders in results.", visible: always,
             control: Switch(|c| c.search_include_hidden, |c, v| c.search_include_hidden = v) },
-        heading(7, "File Index"),
-        Row { tab: 7, title: "Rebuild File Index", subtitle: "Indexes files system-wide for search (pkexec updatedb). Can take a few minutes.", visible: always,
+        heading(8, "File Index"),
+        Row { tab: 8, title: "Rebuild File Index", subtitle: "Indexes files system-wide for search (pkexec updatedb). Can take a few minutes.", visible: always,
             control: Buttons(&[("Rebuild index", Action::RebuildIndex, ButtonKind::Primary)]) },
         // ── Notifications ──
-        heading(8, "Popups"),
-        Row { tab: 8, title: "Popup Position", subtitle: "Where notification popups appear on screen.", visible: always,
+        heading(9, "Popups"),
+        Row { tab: 9, title: "Popup Position", subtitle: "Where notification popups appear on screen.", visible: always,
             control: Combo {
                 options: |_| opts(&[("Top Left", "top-left"), ("Top Center", "top-center"), ("Top Right", "top-right"),
                     ("Bottom Left", "bottom-left"), ("Bottom Center", "bottom-center"), ("Bottom Right", "bottom-right")]),
@@ -727,274 +907,276 @@ fn rows() -> Vec<Row> {
                 set: |c, v| c.notification_popup_position = v.to_string(),
                 fonts: false,
             } },
-        heading(8, "Sound"),
-        Row { tab: 8, title: "Notification Sound", subtitle: "Play a sound when a notification arrives. Silent mode keeps it quiet, except for critical notifications.", visible: always,
+        heading(9, "Sound"),
+        Row { tab: 9, title: "Notification Sound", subtitle: "Play a sound when a notification arrives. Silent mode keeps it quiet, except for critical notifications.", visible: always,
             control: Switch(|c| c.notification_sound, |c, v| c.notification_sound = v) },
-        Row { tab: 8, title: NOTIFICATION_SOUND_ROW, subtitle: "The sound notifications play. Choose Add New Sound to put your own in the list.", visible: |c| c.notification_sound,
+        Row { tab: 9, title: NOTIFICATION_SOUND_ROW, subtitle: "The sound notifications play. Choose Add New Sound to put your own in the list.", visible: |c| c.notification_sound,
             control: Combo { options: |_| sound_options(), get: |c| c.notification_sound_file.clone(), set: |c, v| c.notification_sound_file = v.to_string(), fonts: false } },
-        Row { tab: 8, title: "Preview", subtitle: "Hear the sound that is selected.", visible: |c| c.notification_sound,
+        Row { tab: 9, title: "Preview", subtitle: "Hear the sound that is selected.", visible: |c| c.notification_sound,
             control: Buttons(&[("Play Sound", Action::PlayNotificationSound, ButtonKind::Outline)]) },
-        heading(8, "Notification Centre"),
-        Row { tab: 8, title: "Notification Centre Position", subtitle: "Which side of the screen the notification center opens on.", visible: always,
+        heading(9, "Notification Centre"),
+        Row { tab: 9, title: "Notification Centre Position", subtitle: "Which side of the screen the notification center opens on.", visible: always,
             control: Combo {
                 options: |_| opts(&[("Left", "left"), ("Center", "center"), ("Right", "right")]),
                 get: |c| c.notification_center_position.clone(),
                 set: |c, v| c.notification_center_position = v.to_string(),
                 fonts: false,
             } },
-        Row { tab: 8, title: "Control Centre Tiles", subtitle: "Tiles shown in the Control Centre; the others close up the gap. Drag a tile to change the order.", visible: always,
-            control: Pills { options: &[("Network", "network"), ("Bluetooth", "bluetooth"), ("VPN", "vpn"), ("Notifications", "notifications"), ("Caffeine", "caffeine"), ("Game Mode", "game"), ("Timer", "timer"), ("Sound", "audio")], get: |c| c.nc_tiles.clone(), set: |c, v| c.nc_tiles = v } },
-        Row { tab: 8, title: "Silent on a Schedule", subtitle: "Turn silent mode on and off at set times every day (critical notifications still pop up). Switching it by hand in between sticks until the next change.", visible: always,
+        Row { tab: 9, title: "Control Centre Tiles", subtitle: "Tiles shown in the Control Centre; the others close up the gap. Drag a tile to change the order.", visible: always,
+            control: Pills { options: |_| opts(&[("Network", "network"), ("Bluetooth", "bluetooth"), ("VPN", "vpn"), ("Notifications", "notifications"), ("Caffeine", "caffeine"), ("Game Mode", "game"), ("Timer", "timer"), ("Sound", "audio")]), get: |c| c.nc_tiles.clone(), set: |c, v| c.nc_tiles = v } },
+        Row { tab: 9, title: "Silent on a Schedule", subtitle: "Turn silent mode on and off at set times every day (critical notifications still pop up). Switching it by hand in between sticks until the next change.", visible: always,
             control: Switch(|c| c.silent_schedule_enabled, |c, v| c.silent_schedule_enabled = v) },
-        Row { tab: 8, title: "Silent From", subtitle: "24-hour time, HH:MM.", visible: |c| c.silent_schedule_enabled,
+        Row { tab: 9, title: "Silent From", subtitle: "24-hour time, HH:MM.", visible: |c| c.silent_schedule_enabled,
             control: Text { get: |c| c.silent_schedule_start.clone(), set: |c, v| { if !valid_hhmm(v) { return false; } c.silent_schedule_start = v.trim().to_string(); true }, placeholder: "23:00", browse: false } },
-        Row { tab: 8, title: "Silent Until", subtitle: "24-hour time, HH:MM; may be the next morning.", visible: |c| c.silent_schedule_enabled,
+        Row { tab: 9, title: "Silent Until", subtitle: "24-hour time, HH:MM; may be the next morning.", visible: |c| c.silent_schedule_enabled,
             control: Text { get: |c| c.silent_schedule_end.clone(), set: |c, v| { if !valid_hhmm(v) { return false; } c.silent_schedule_end = v.trim().to_string(); true }, placeholder: "07:00", browse: false } },
         // ── Lock Screen ──
-        heading(9, "Design"),
-        Row { tab: 9, title: "Lock Screen Theme", subtitle: "The design of the lock screen.", visible: always,
+        heading(10, "Design"),
+        Row { tab: 10, title: "Lock Screen Theme", subtitle: "The design of the lock screen.", visible: always,
             control: Combo { options: lock_theme_options, get: |c| shown_theme(c, &c.lockscreen_theme), set: |c, v| c.lockscreen_theme = v.to_string(), fonts: false } },
-        Row { tab: 9, title: "Alignment", subtitle: "Align the lock screen elements to the left or right edge (Classic theme).", visible: |c| c.lockscreen_theme == "classic" || c.greeter_theme == "classic",
+        Row { tab: 10, title: "Alignment", subtitle: "Align the lock screen elements to the left or right edge (Classic theme).", visible: |c| c.lockscreen_theme == "classic" || c.greeter_theme == "classic",
             control: Combo { options: |_| opts(&[("Left", "left"), ("Right", "right")]), get: |c| c.lockscreen_alignment.clone(), set: |c, v| c.lockscreen_alignment = v.to_string(), fonts: false } },
-        Row { tab: 9, title: "Power Menu", subtitle: "Allow Suspend, Reboot and Shutdown directly from the lock screen.", visible: always,
+        Row { tab: 10, title: "Power Menu", subtitle: "Allow Suspend, Reboot and Shutdown directly from the lock screen.", visible: always,
             control: Switch(|c| c.show_lockscreen_session_controls, |c, v| c.show_lockscreen_session_controls = v) },
-        note(9, THEME_FILTER_NOTE),
-        heading(9, "Idle & Lock"),
-        Row { tab: 9, title: "Unlock Keyring Too", subtitle: "When the lock screen accepts your password, it also unlocks your keyring with it, so calendars and apps that keep passwords there need no second password. Works when the keyring's password is your login password (gnome-keyring).", visible: always,
+        note(10, THEME_FILTER_NOTE),
+        heading(10, "Idle & Lock"),
+        Row { tab: 10, title: "Unlock Keyring Too", subtitle: "When the lock screen accepts your password, it also unlocks your keyring with it, so calendars and apps that keep passwords there need no second password. Works when the keyring's password is your login password (gnome-keyring).", visible: always,
             control: Switch(|c| c.keyring_unlock_with_lock, |c, v| c.keyring_unlock_with_lock = v) },
-        Row { tab: 9, title: "Lock When Idle", subtitle: "Lock the screen automatically when the system is idle.", visible: always,
+        Row { tab: 10, title: "Lock When Idle", subtitle: "Lock the screen automatically when the system is idle.", visible: always,
             control: Switch(|c| c.manage_idle, |c, v| c.manage_idle = v) },
-        Row { tab: 9, title: "Lock After (Minutes)", subtitle: "Minutes of inactivity before the screen locks.", visible: |c| c.manage_idle,
+        Row { tab: 10, title: "Lock After (Minutes)", subtitle: "Minutes of inactivity before the screen locks.", visible: |c| c.manage_idle,
             control: Text { get: |c| c.idle_timeout.to_string(), set: |c, v| match v.trim().parse::<u32>() { Ok(n) if n >= 1 => { c.idle_timeout = n; true } _ => false }, placeholder: "5", browse: false } },
         // ── Greeter ──
-        Row { tab: 10, title: "Unlock Keyring at Login", subtitle: "Logging in through the greeter also unlocks your keyring (gnome-keyring), so calendars and apps that keep passwords there need no second password. Needs your keyring to be the \u{201c}login\u{201d} keyring with your login password: Prism renames your default keyring to it (after a backup in ~/.local/share) and adds pam_gnome_keyring to /etc/pam.d/greetd (asks for your password).", visible: always,
+        Row { tab: 11, title: "Unlock Keyring at Login", subtitle: "Logging in through the greeter also unlocks your keyring (gnome-keyring), so calendars and apps that keep passwords there need no second password. Needs your keyring to be the \u{201c}login\u{201d} keyring with your login password: Prism renames your default keyring to it (after a backup in ~/.local/share) and adds pam_gnome_keyring to /etc/pam.d/greetd (asks for your password).", visible: always,
             control: Switch(|c| c.keyring_unlock_at_login, |c, v| c.keyring_unlock_at_login = v) },
-        Row { tab: 10, title: "Greeter Theme", subtitle: "The design of the login screen.", visible: always,
+        Row { tab: 11, title: "Greeter Theme", subtitle: "The design of the login screen.", visible: always,
             control: Combo { options: |c| { let mut o = opts(&[("Mirror the Lock Screen", "mirror")]); o.extend(lock_theme_options(c)); o }, get: |c| shown_theme(c, &c.greeter_theme), set: |c, v| c.greeter_theme = v.to_string(), fonts: false } },
-        Row { tab: 10, title: "Remember Last User", subtitle: "Pre-select the last user and session on the next boot (applies after logout).", visible: always,
+        Row { tab: 11, title: "Remember Last User", subtitle: "Pre-select the last user and session on the next boot (applies after logout).", visible: always,
             control: Switch(|c| c.remember_last_user, |c, v| c.remember_last_user = v) },
-        note(10, THEME_FILTER_NOTE),
+        note(11, THEME_FILTER_NOTE),
         // ── Power ──
-        heading(11, "Design"),
-        Row { tab: 11, title: "Power Menu Theme", subtitle: "The design of the power menu.", visible: always,
+        heading(12, "Design"),
+        Row { tab: 12, title: "Power Menu Theme", subtitle: "The design of the power menu.", visible: always,
             control: Combo { options: |_| opts(crate::power::THEMES), get: |c| crate::power::theme_id(&c.power_theme), set: |c, v| c.power_theme = v.to_string(), fonts: false } },
-        Row { tab: 11, title: "Hold to Confirm", subtitle: "Logout, Reboot and Shutdown run only after being held for a second.", visible: always,
+        Row { tab: 12, title: "Hold to Confirm", subtitle: "Logout, Reboot and Shutdown run only after being held for a second.", visible: always,
             control: Switch(|c| c.power_hold_to_confirm, |c, v| c.power_hold_to_confirm = v) },
-        heading(11, "Actions"),
-        Row { tab: 11, title: "Lock", subtitle: "Keep everything open behind the lock screen.", visible: always,
+        heading(12, "Actions"),
+        Row { tab: 12, title: "Lock", subtitle: "Keep everything open behind the lock screen.", visible: always,
             control: Switch(|c| c.power_lock, |c, v| c.power_lock = v) },
-        Row { tab: 11, title: "Logout", subtitle: "Close your apps and end this session.", visible: always,
+        Row { tab: 12, title: "Logout", subtitle: "Close your apps and end this session.", visible: always,
             control: Switch(|c| c.power_logout, |c, v| c.power_logout = v) },
-        Row { tab: 11, title: "Suspend", subtitle: "Pause in memory and wake up quickly.", visible: |_| prism_common::power::support().suspend,
+        Row { tab: 12, title: "Suspend", subtitle: "Pause in memory and wake up quickly.", visible: |_| prism_common::power::support().suspend,
             control: Switch(|c| c.power_suspend, |c, v| c.power_suspend = v) },
-        Row { tab: 11, title: "Sleep", subtitle: "Pause in memory with a safe copy on disk (hybrid sleep).", visible: |_| prism_common::power::support().sleep,
+        Row { tab: 12, title: "Sleep", subtitle: "Pause in memory with a safe copy on disk (hybrid sleep).", visible: |_| prism_common::power::support().sleep,
             control: Switch(|c| c.power_sleep, |c, v| c.power_sleep = v) },
-        Row { tab: 11, title: "Hibernate", subtitle: "Save everything to disk and power off.", visible: |_| prism_common::power::support().hibernate,
+        Row { tab: 12, title: "Hibernate", subtitle: "Save everything to disk and power off.", visible: |_| prism_common::power::support().hibernate,
             control: Switch(|c| c.power_hibernate, |c, v| c.power_hibernate = v) },
-        Row { tab: 11, title: "Reboot", subtitle: "Close your apps and restart the computer.", visible: always,
+        Row { tab: 12, title: "Reboot", subtitle: "Close your apps and restart the computer.", visible: always,
             control: Switch(|c| c.power_reboot, |c, v| c.power_reboot = v) },
-        Row { tab: 11, title: "Shutdown", subtitle: "Close your apps and power off.", visible: always,
+        Row { tab: 12, title: "Shutdown", subtitle: "Close your apps and power off.", visible: always,
             control: Switch(|c| c.power_shutdown, |c, v| c.power_shutdown = v) },
-        Row { tab: 11, title: "", subtitle: "Sleep and Hibernate appear here when this computer supports them. Both need swap space on disk that is at least as large as your memory.", control: Control::Note,
+        Row { tab: 12, title: "", subtitle: "Sleep and Hibernate appear here when this computer supports them. Both need swap space on disk that is at least as large as your memory.", control: Control::Note,
             visible: |_| { let s = prism_common::power::support(); !s.sleep || !s.hibernate } },
         // ── Display ──
-        heading(12, "Monitor"),
-        Row { tab: 12, title: "Monitor", subtitle: "Which monitor the settings below change.", visible: |_| crate::displays::count() > 1,
+        heading(13, "Monitor"),
+        Row { tab: 13, title: "Monitor", subtitle: "Which monitor the settings below change.", visible: |_| crate::displays::count() > 1,
             control: Combo { options: |_| crate::displays::monitor_options(), get: |c| crate::displays::selected(c).map(|o| o.name).unwrap_or_default(), set: |c, v| c.display_output = v.to_string(), fonts: false } },
-        Row { tab: 12, title: "Enabled", subtitle: "Turn this monitor off or on.", visible: |_| crate::displays::count() > 1,
+        Row { tab: 13, title: "Enabled", subtitle: "Turn this monitor off or on.", visible: |_| crate::displays::count() > 1,
             control: Switch(|c| crate::displays::entry(c).map(|e| e.enabled).unwrap_or(true), |c, v| crate::displays::update(c, |e| e.enabled = v)) },
-        Row { tab: 12, title: "Resolution", subtitle: "Size and refresh rate. A change is undone after 15 seconds unless you keep it.", visible: |_| crate::displays::count() > 0,
+        Row { tab: 13, title: "Resolution", subtitle: "Size and refresh rate. A change is undone after 15 seconds unless you keep it.", visible: |_| crate::displays::count() > 0,
             control: Combo { options: |_| crate::displays::mode_options(), get: |c| crate::displays::entry(c).map(|e| e.mode).unwrap_or_default(), set: |c, v| crate::displays::update(c, |e| e.mode = v.to_string()), fonts: false } },
-        Row { tab: 12, title: "Display Scale", subtitle: "How large everything is drawn on this monitor (compositor scale).", visible: |_| crate::displays::count() > 0,
+        Row { tab: 13, title: "Display Scale", subtitle: "How large everything is drawn on this monitor (compositor scale).", visible: |_| crate::displays::count() > 0,
             control: Combo { options: |_| crate::displays::scale_options(), get: |c| crate::displays::entry(c).map(|e| format!("{:.2}", e.scale)).unwrap_or_default(), set: |c, v| { if let Ok(s) = v.parse::<f64>() { crate::displays::update(c, |e| e.scale = s) } }, fonts: false } },
-        Row { tab: 12, title: "Rotation", subtitle: "", visible: |_| crate::displays::count() > 0,
+        Row { tab: 13, title: "Rotation", subtitle: "", visible: |_| crate::displays::count() > 0,
             control: Combo { options: |_| opts(&[("Normal", "normal"), ("90\u{00B0}", "90"), ("180\u{00B0}", "180"), ("270\u{00B0}", "270"), ("Flipped", "flipped")]), get: |c| crate::displays::entry(c).map(|e| e.transform).unwrap_or_default(), set: |c, v| crate::displays::update(c, |e| e.transform = v.to_string()), fonts: false } },
-        Row { tab: 12, title: "Adaptive Sync", subtitle: "Variable refresh rate (FreeSync / G-Sync Compatible).", visible: |c| crate::displays::selected(c).is_some_and(|o| o.adaptive_sync.is_some()),
+        Row { tab: 13, title: "Adaptive Sync", subtitle: "Variable refresh rate (FreeSync / G-Sync Compatible).", visible: |c| crate::displays::selected(c).is_some_and(|o| o.adaptive_sync.is_some()),
             control: Switch(|c| crate::displays::entry(c).and_then(|e| e.adaptive_sync).unwrap_or(false), |c, v| crate::displays::update(c, |e| e.adaptive_sync = Some(v))) },
-        Row { tab: 12, title: "Position", subtitle: "Top-left corner in the layout, as X,Y in logical pixels.", visible: |_| crate::displays::count() > 1,
+        Row { tab: 13, title: "Position", subtitle: "Top-left corner in the layout, as X,Y in logical pixels.", visible: |_| crate::displays::count() > 1,
             control: Text { get: |c| crate::displays::entry(c).and_then(|e| e.position).map(|(x, y)| format!("{x},{y}")).unwrap_or_default(), set: |c, v| match v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))) { Some(p) => { crate::displays::update(c, |e| e.position = Some(p)); true } None => false }, placeholder: "0,0", browse: false } },
-        heading(12, "Blue Light Filter"),
-        Row { tab: 12, title: "Blue Light Filter", subtitle: "Adjust display colour temperature based on time or location.", visible: always,
+        heading(13, "Blue Light Filter"),
+        Row { tab: 13, title: "Blue Light Filter", subtitle: "Adjust display colour temperature based on time or location.", visible: always,
             control: Switch(|c| c.blue_light_enabled, |c, v| c.blue_light_enabled = v) },
-        Row { tab: 12, title: "Turn On Now", subtitle: "Force the blue light filter on.", visible: |c| c.blue_light_enabled,
+        Row { tab: 13, title: "Turn On Now", subtitle: "Force the blue light filter on.", visible: |c| c.blue_light_enabled,
             control: Switch(|c| c.blue_light_manual_on, |c, v| c.blue_light_manual_on = v) },
-        Row { tab: 12, title: "Mode", subtitle: "How day and night are determined.", visible: |c| c.blue_light_enabled,
+        Row { tab: 13, title: "Mode", subtitle: "How day and night are determined.", visible: |c| c.blue_light_enabled,
             control: Combo { options: |_| opts(&[("Fixed Time", "fixed_time"), ("Sunset/Sunrise", "sunset_sunrise")]),
                 get: |c| if c.blue_light_mode == "time" { "fixed_time".into() } else { c.blue_light_mode.clone() }, set: |c, v| c.blue_light_mode = v.to_string(), fonts: false } },
-        heading(12, "Schedule"),
-        Row { tab: 12, title: "Night Starts (HH:MM)", subtitle: "Overnight windows like 22:00 to 06:00 are supported.", visible: |c| c.blue_light_enabled && c.blue_light_mode != "sunset_sunrise",
+        heading(13, "Schedule"),
+        Row { tab: 13, title: "Night Starts (HH:MM)", subtitle: "Overnight windows like 22:00 to 06:00 are supported.", visible: |c| c.blue_light_enabled && c.blue_light_mode != "sunset_sunrise",
             control: Text { get: |c| c.blue_light_night_start.clone(), set: |c, v| { let v = v.trim(); if !valid_time(v) { return false; } c.blue_light_night_start = v.to_string(); true }, placeholder: "22:00", browse: false } },
-        Row { tab: 12, title: "Night Ends (HH:MM)", subtitle: "", visible: |c| c.blue_light_enabled && c.blue_light_mode != "sunset_sunrise",
+        Row { tab: 13, title: "Night Ends (HH:MM)", subtitle: "", visible: |c| c.blue_light_enabled && c.blue_light_mode != "sunset_sunrise",
             control: Text { get: |c| c.blue_light_night_end.clone(), set: |c, v| { let v = v.trim(); if !valid_time(v) { return false; } c.blue_light_night_end = v.to_string(); true }, placeholder: "06:00", browse: false } },
-        Row { tab: 12, title: "Use Location From IP", subtitle: "Look up coordinates automatically instead of entering them.", visible: |c| c.blue_light_enabled && c.blue_light_mode == "sunset_sunrise",
+        Row { tab: 13, title: "Use Location From IP", subtitle: "Look up coordinates automatically instead of entering them.", visible: |c| c.blue_light_enabled && c.blue_light_mode == "sunset_sunrise",
             control: Switch(|c| c.blue_light_use_ip_location, |c, v| c.blue_light_use_ip_location = v) },
-        Row { tab: 12, title: "Latitude", subtitle: "Used to calculate sunrise and sunset.", visible: |c| c.blue_light_enabled && c.blue_light_mode == "sunset_sunrise" && !c.blue_light_use_ip_location,
+        Row { tab: 13, title: "Latitude", subtitle: "Used to calculate sunrise and sunset.", visible: |c| c.blue_light_enabled && c.blue_light_mode == "sunset_sunrise" && !c.blue_light_use_ip_location,
             control: Text { get: |c| c.blue_light_latitude.clone(), set: |c, v| match v.trim().parse::<f64>() { Ok(x) if (-90.0..=90.0).contains(&x) => { c.blue_light_latitude = v.trim().to_string(); true } _ => v.trim().is_empty() && { c.blue_light_latitude.clear(); true } }, placeholder: "e.g. 12.97", browse: false } },
-        Row { tab: 12, title: "Longitude", subtitle: "", visible: |c| c.blue_light_enabled && c.blue_light_mode == "sunset_sunrise" && !c.blue_light_use_ip_location,
+        Row { tab: 13, title: "Longitude", subtitle: "", visible: |c| c.blue_light_enabled && c.blue_light_mode == "sunset_sunrise" && !c.blue_light_use_ip_location,
             control: Text { get: |c| c.blue_light_longitude.clone(), set: |c, v| match v.trim().parse::<f64>() { Ok(x) if (-180.0..=180.0).contains(&x) => { c.blue_light_longitude = v.trim().to_string(); true } _ => v.trim().is_empty() && { c.blue_light_longitude.clear(); true } }, placeholder: "e.g. 77.59", browse: false } },
-        heading(12, "Colour Temperature"),
-        Row { tab: 12, title: "Transition Duration (Minutes)", subtitle: "The transition completes by the scheduled time.", visible: |c| c.blue_light_enabled,
+        heading(13, "Colour Temperature"),
+        Row { tab: 13, title: "Transition Duration (Minutes)", subtitle: "The transition completes by the scheduled time.", visible: |c| c.blue_light_enabled,
             control: Text { get: |c| c.blue_light_transition_minutes.to_string(), set: |c, v| match v.trim().parse::<u32>() { Ok(n) if n <= 240 => { c.blue_light_transition_minutes = n; true } _ => false }, placeholder: "30", browse: false } },
-        Row { tab: 12, title: "Day Temperature", subtitle: "Colour temperature during the day.", visible: |c| c.blue_light_enabled,
+        Row { tab: 13, title: "Day Temperature", subtitle: "Colour temperature during the day.", visible: |c| c.blue_light_enabled,
             control: Slider { min: 4500.0, max: 6500.0, step: 100.0, get: |c| c.blue_light_day_temp as f64, set: |c, v| c.blue_light_day_temp = v as u32, fmt: |v| format!("{:.0} K", v) } },
-        Row { tab: 12, title: "Night Temperature", subtitle: "Colour temperature at night.", visible: |c| c.blue_light_enabled,
+        Row { tab: 13, title: "Night Temperature", subtitle: "Colour temperature at night.", visible: |c| c.blue_light_enabled,
             control: Slider { min: 1500.0, max: 6500.0, step: 100.0, get: |c| c.blue_light_night_temp as f64, set: |c, v| c.blue_light_night_temp = v as u32, fmt: |v| format!("{:.0} K", v) } },
         // ── Connections ──
-        heading(13, "Network"),
-        Row { tab: 13, title: "Network Tray Icon", subtitle: "Network status in the tray; its menu connects VPNs. Replaces nm-applet's icon.", visible: always,
+        heading(14, "Network"),
+        Row { tab: 14, title: "Network Tray Icon", subtitle: "Network status in the tray; its menu connects VPNs. Replaces nm-applet's icon.", visible: always,
             control: Switch(|c| c.network_tray, |c, v| c.network_tray = v) },
-        Row { tab: 13, title: "Network Passwords", subtitle: "Ask for Wi-Fi, VPN and 802.1X secrets when NetworkManager needs them. Replaces nm-applet.", visible: always,
+        Row { tab: 14, title: "Network Passwords", subtitle: "Ask for Wi-Fi, VPN and 802.1X secrets when NetworkManager needs them. Replaces nm-applet.", visible: always,
             control: Switch(|c| c.network_agent_enabled, |c, v| c.network_agent_enabled = v) },
-        Row { tab: 13, title: "Save VPN User Names", subtitle: "Store the user name typed in the VPN prompt in the connection.", visible: |c| c.network_agent_enabled,
+        Row { tab: 14, title: "Save VPN User Names", subtitle: "Store the user name typed in the VPN prompt in the connection.", visible: |c| c.network_agent_enabled,
             control: Switch(|c| c.vpn_save_username, |c, v| c.vpn_save_username = v) },
-        Row { tab: 13, title: "Save VPN Passwords", subtitle: "Store VPN passwords with NetworkManager (system-owned secrets, like nm-applet's \u{201C}store for all users\u{201D}).", visible: |c| c.network_agent_enabled,
+        Row { tab: 14, title: "Save VPN Passwords", subtitle: "Store VPN passwords with NetworkManager (system-owned secrets, like nm-applet's \u{201C}store for all users\u{201D}).", visible: |c| c.network_agent_enabled,
             control: Switch(|c| c.vpn_save_password, |c, v| c.vpn_save_password = v) },
-        heading(13, "Bluetooth"),
-        Row { tab: 13, title: "Bluetooth Tray Icon", subtitle: "Bluetooth status in the tray; its menu connects devices and sends files. Replaces blueman's icon.", visible: always,
+        heading(14, "Bluetooth"),
+        Row { tab: 14, title: "Bluetooth Tray Icon", subtitle: "Bluetooth status in the tray; its menu connects devices and sends files. Replaces blueman's icon.", visible: always,
             control: Switch(|c| c.bluetooth_tray, |c, v| c.bluetooth_tray = v) },
-        Row { tab: 13, title: "Receive Files", subtitle: "Accept files sent from phones and computers over Bluetooth (asks each time; needs bluez-obex). Replaces blueman's file receiving.", visible: always,
+        Row { tab: 14, title: "Receive Files", subtitle: "Accept files sent from phones and computers over Bluetooth (asks each time; needs bluez-obex). Replaces blueman's file receiving.", visible: always,
             control: Switch(|c| c.bluetooth_receive_files, |c, v| c.bluetooth_receive_files = v) },
-        Row { tab: 13, title: "Bluetooth Download Folder", subtitle: "Where received files are saved (~ is expanded).", visible: |c| c.bluetooth_receive_files,
+        Row { tab: 14, title: "Bluetooth Download Folder", subtitle: "Where received files are saved (~ is expanded).", visible: |c| c.bluetooth_receive_files,
             control: Text { get: |c| c.bluetooth_download_dir.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.bluetooth_download_dir = v.to_string(); true }, placeholder: "~/Downloads", browse: true } },
         // ── Phone ──
-        heading(14, "Connection"),
-        Row { tab: 14, title: "Phone Sync", subtitle: "Connect an Android phone running KDE Connect (same Wi-Fi). Needs the ports open: sudo ufw allow KDEConnect.", visible: always,
+        heading(15, "Connection"),
+        Row { tab: 15, title: "Phone Sync", subtitle: "Connect an Android phone running KDE Connect (same Wi-Fi). Needs the ports open: sudo ufw allow KDEConnect.", visible: always,
             control: Switch(|c| c.phone_enabled, |c, v| c.phone_enabled = v) },
-        Row { tab: 14, title: "Device Name", subtitle: "How this computer appears on the phone. Empty = the host name.", visible: |c| c.phone_enabled,
+        Row { tab: 15, title: "Device Name", subtitle: "How this computer appears on the phone. Empty = the host name.", visible: |c| c.phone_enabled,
             control: Text { get: |c| c.phone_device_name.clone(), set: |c, v| { c.phone_device_name = v.trim().chars().take(32).collect(); true }, placeholder: "host name", browse: false } },
-        Row { tab: 14, title: "Pairing & Status", subtitle: "Pair a phone, see battery, media, notifications and transfers.", visible: |c| c.phone_enabled,
+        Row { tab: 15, title: "Pairing & Status", subtitle: "Pair a phone, see battery, media, notifications and transfers.", visible: |c| c.phone_enabled,
             control: Buttons(&[("Open the Phone card", Action::OpenPhone, ButtonKind::Primary)]) },
-        heading(14, "Phone Card Access"),
-        Row { tab: 14, title: "Shortcuts Button", subtitle: "A phone button in the desktop Shortcuts widget (when that widget is shown).", visible: |c| c.phone_enabled,
+        heading(15, "Phone Card Access"),
+        Row { tab: 15, title: "Shortcuts Button", subtitle: "A phone button in the desktop Shortcuts widget (when that widget is shown).", visible: |c| c.phone_enabled,
             control: Switch(|c| c.desktop_layout.shortcuts.shortcuts.phone, |c, v| c.desktop_layout.shortcuts.shortcuts.phone = v) },
-        Row { tab: 14, title: "Tray Icon", subtitle: "A phone icon in the system tray (Prism's tray widget or any other tray).", visible: |c| c.phone_enabled,
+        Row { tab: 15, title: "Tray Icon", subtitle: "A phone icon in the system tray (Prism's tray widget or any other tray).", visible: |c| c.phone_enabled,
             control: Switch(|c| c.phone_tray, |c, v| c.phone_tray = v) },
-        heading(14, "Remote Input"),
-        Row { tab: 14, title: "Allow Remote Input", subtitle: "The phone can move the pointer and type (KDE Connect \u{201c}Remote input\u{201d} and presenter).", visible: |c| c.phone_enabled,
+        heading(15, "Remote Input"),
+        Row { tab: 15, title: "Allow Remote Input", subtitle: "The phone can move the pointer and type (KDE Connect \u{201c}Remote input\u{201d} and presenter).", visible: |c| c.phone_enabled,
             control: Switch(|c| c.phone_allow_input, |c, v| c.phone_allow_input = v) },
-        Row { tab: 14, title: "Also While Locked", subtitle: "Accept remote input while the screen is locked.", visible: |c| c.phone_enabled && c.phone_allow_input,
+        Row { tab: 15, title: "Also While Locked", subtitle: "Accept remote input while the screen is locked.", visible: |c| c.phone_enabled && c.phone_allow_input,
             control: Switch(|c| c.phone_input_when_locked, |c, v| c.phone_input_when_locked = v) },
-        heading(14, "Sync"),
-        Row { tab: 14, title: "Clipboard", subtitle: "Copies go to the phone. From the phone, use Send clipboard in KDE Connect (Android blocks automatic reading).", visible: |c| c.phone_enabled,
+        heading(15, "Sync"),
+        Row { tab: 15, title: "Clipboard", subtitle: "Copies go to the phone. From the phone, use Send clipboard in KDE Connect (Android blocks automatic reading).", visible: |c| c.phone_enabled,
             control: Switch(|c| c.phone_clipboard_sync, |c, v| c.phone_clipboard_sync = v) },
-        Row { tab: 14, title: "Media Control", subtitle: "The phone shows what plays here and controls it (KDE Connect \u{201c}Multimedia control\u{201d}).", visible: |c| c.phone_enabled,
+        Row { tab: 15, title: "Media Control", subtitle: "The phone shows what plays here and controls it (KDE Connect \u{201c}Multimedia control\u{201d}).", visible: |c| c.phone_enabled,
             control: Switch(|c| c.phone_media_control, |c, v| c.phone_media_control = v) },
-        Row { tab: 14, title: "Phone Notifications", subtitle: "Show the phone's notifications here, with reply and actions. Allow notification access for KDE Connect on the phone.", visible: |c| c.phone_enabled,
+        Row { tab: 15, title: "Phone Notifications", subtitle: "Show the phone's notifications here, with reply and actions. Allow notification access for KDE Connect on the phone.", visible: |c| c.phone_enabled,
             control: Switch(|c| c.phone_notifications, |c, v| c.phone_notifications = v) },
-        Row { tab: 14, title: "Notification Popups", subtitle: "Pop up phone notifications (they are always listed in the Phone card).", visible: |c| c.phone_enabled && c.phone_notifications,
+        Row { tab: 15, title: "Notification Popups", subtitle: "Pop up phone notifications (they are always listed in the Phone card).", visible: |c| c.phone_enabled && c.phone_notifications,
             control: Switch(|c| c.phone_notification_popups, |c, v| c.phone_notification_popups = v) },
-        heading(14, "Files"),
-        Row { tab: 14, title: "Download Folder", subtitle: "Where files from the phone are saved (~ is expanded).", visible: |c| c.phone_enabled,
+        heading(15, "Files"),
+        Row { tab: 15, title: "Download Folder", subtitle: "Where files from the phone are saved (~ is expanded).", visible: |c| c.phone_enabled,
             control: Text { get: |c| c.phone_download_dir.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.phone_download_dir = v.to_string(); true }, placeholder: "~/Downloads", browse: true } },
-        Row { tab: 14, title: "Open Received Files", subtitle: "Open each file with its default app when it arrives.", visible: |c| c.phone_enabled,
+        Row { tab: 15, title: "Open Received Files", subtitle: "Open each file with its default app when it arrives.", visible: |c| c.phone_enabled,
             control: Switch(|c| c.phone_open_received, |c, v| c.phone_open_received = v) },
         // ── Capture ──
-        heading(15, "Screenshots"),
-        Row { tab: 15, title: "Screenshot Folder", subtitle: "Where screenshots are saved (~ is expanded).", visible: always,
+        heading(16, "Screenshots"),
+        Row { tab: 16, title: "Screenshot Folder", subtitle: "Where screenshots are saved (~ is expanded).", visible: always,
             control: Text { get: |c| c.capture_screenshot_dir.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.capture_screenshot_dir = v.to_string(); true }, placeholder: "~/Pictures/Screenshots", browse: true } },
-        Row { tab: 15, title: "Copy to Clipboard", subtitle: "Put every screenshot on the clipboard as an image.", visible: always,
+        Row { tab: 16, title: "Copy to Clipboard", subtitle: "Put every screenshot on the clipboard as an image.", visible: always,
             control: Switch(|c| c.capture_copy_to_clipboard, |c, v| c.capture_copy_to_clipboard = v) },
-        Row { tab: 15, title: "Show the Pointer", subtitle: "Include the mouse pointer in screenshots and recordings.", visible: always,
+        Row { tab: 16, title: "Show the Pointer", subtitle: "Include the mouse pointer in screenshots and recordings.", visible: always,
             control: Switch(|c| c.capture_cursor, |c, v| c.capture_cursor = v) },
-        heading(15, "Recording"),
-        Row { tab: 15, title: "Recording Folder", subtitle: "Where recordings are saved (~ is expanded).", visible: always,
+        heading(16, "Recording"),
+        Row { tab: 16, title: "Recording Folder", subtitle: "Where recordings are saved (~ is expanded).", visible: always,
             control: Text { get: |c| c.capture_recording_dir.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.capture_recording_dir = v.to_string(); true }, placeholder: "~/Videos/Recordings", browse: true } },
-        Row { tab: 15, title: "File Format", subtitle: "MKV and MP4 are both written as they record, so a crash still leaves a playable file.", visible: always,
+        Row { tab: 16, title: "File Format", subtitle: "MKV and MP4 are both written as they record, so a crash still leaves a playable file.", visible: always,
             control: Combo { options: |_| opts(&[("MKV", "mkv"), ("MP4", "mp4")]), get: |c| c.capture_container.clone(), set: |c, v| c.capture_container = v.to_string(), fonts: false } },
-        Row { tab: 15, title: "Video Codec", subtitle: "Auto uses H.264 on the GPU (NVENC) when available, else x264.", visible: always,
+        Row { tab: 16, title: "Video Codec", subtitle: "Auto uses H.264 on the GPU (NVENC) when available, else x264.", visible: always,
             control: Combo { options: |_| opts(&[("Auto (H.264)", "auto"), ("HEVC", "hevc"), ("AV1", "av1")]), get: |c| c.capture_codec.clone(), set: |c, v| c.capture_codec = v.to_string(), fonts: false } },
-        Row { tab: 15, title: "Quality", subtitle: "Higher quality means larger files.", visible: always,
+        Row { tab: 16, title: "Quality", subtitle: "Higher quality means larger files.", visible: always,
             control: Combo { options: |_| opts(&[("Low", "low"), ("Medium", "medium"), ("High", "high"), ("Near lossless", "lossless")]), get: |c| c.capture_quality.clone(), set: |c, v| c.capture_quality = v.to_string(), fonts: false } },
-        Row { tab: 15, title: "Copy Text Language", subtitle: "Languages for Copy text in the screenshot overlay (tesseract codes, e.g. eng or eng+deu; each needs its tesseract-data package).", visible: always,
+        Row { tab: 16, title: "Copy Text Language", subtitle: "Languages for Copy text in the screenshot overlay (tesseract codes, e.g. eng or eng+deu; each needs its tesseract-data package).", visible: always,
             control: Text { get: |c| c.ocr_language.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.ocr_language = v.to_string(); true }, placeholder: "eng", browse: false } },
-        Row { tab: 15, title: "Frame Rate", subtitle: "Most frames per second; still screens use none.", visible: always,
+        Row { tab: 16, title: "Frame Rate", subtitle: "Most frames per second; still screens use none.", visible: always,
             control: Combo { options: |_| opts(&[("30 fps", "30"), ("60 fps", "60")]), get: |c| c.capture_fps.to_string(), set: |c, v| c.capture_fps = v.parse().unwrap_or(60), fonts: false } },
-        Row { tab: 15, title: "Desktop Audio", subtitle: "Record what the speakers play. Also switchable in the capture overlay.", visible: always,
+        Row { tab: 16, title: "Desktop Audio", subtitle: "Record what the speakers play. Also switchable in the capture overlay.", visible: always,
             control: Switch(|c| c.capture_audio_desktop, |c, v| c.capture_audio_desktop = v) },
-        Row { tab: 15, title: "Microphone", subtitle: "Record the default microphone. Also switchable in the capture overlay.", visible: always,
+        Row { tab: 16, title: "Microphone", subtitle: "Record the default microphone. Also switchable in the capture overlay.", visible: always,
             control: Switch(|c| c.capture_audio_mic, |c, v| c.capture_audio_mic = v) },
         // ── System ──
-        heading(15, "Replay Buffer"),
-        Row { tab: 15, title: "Replay Buffer", subtitle: "Keeps the last seconds of the screen in memory (encoded on the GPU when it can) so you can save something that just happened: bind prism-ctl screenshot replay to a key. Uses the recording folder, format, codec and quality above; desktop audio when that is on.", visible: always,
+        heading(16, "Replay Buffer"),
+        Row { tab: 16, title: "Replay Buffer", subtitle: "Keeps the last seconds of the screen in memory (encoded on the GPU when it can) so you can save something that just happened: bind prism-ctl screenshot replay to a key. Uses the recording folder, format, codec and quality above; desktop audio when that is on.", visible: always,
             control: Switch(|c| c.replay_enabled, |c, v| c.replay_enabled = v) },
-        Row { tab: 15, title: "Replay Length", subtitle: "How much a saved replay holds.", visible: |c| c.replay_enabled,
+        Row { tab: 16, title: "Replay Length", subtitle: "How much a saved replay holds.", visible: |c| c.replay_enabled,
             control: Combo { options: |_| opts(&[("15 seconds", "15"), ("30 seconds", "30"), ("1 minute", "60"), ("2 minutes", "120"), ("5 minutes", "300")]), get: |c| c.replay_seconds.to_string(), set: |c, v| c.replay_seconds = v.parse().unwrap_or(30), fonts: false } },
-        heading(16, "Prism Downloads"),
-        Row { tab: 16, title: "Download Folder", subtitle: "Where Prism's own downloads go (prism-ctl download and the Prism Downloads Firefox extension). Empty: your Downloads folder.", visible: always,
+        heading(17, "Prism Downloads"),
+        Row { tab: 17, title: "Firefox Extension", subtitle: "Prism Downloads hands Firefox's downloads to Prism, adds Download with Prism to the link menu and finds videos on pages. Free on addons.mozilla.org.", visible: always,
+            control: Buttons(&[("Get Prism Downloads", Action::FirefoxExtension, ButtonKind::Primary)]) },
+        Row { tab: 17, title: "Download Folder", subtitle: "Where Prism's own downloads go (prism-ctl download and the Prism Downloads Firefox extension). Empty: your Downloads folder.", visible: always,
             control: Text { get: |c| c.download_dir.clone(), set: |c, v| { c.download_dir = v.trim().to_string(); true }, placeholder: "~/Downloads", browse: true } },
-        Row { tab: 16, title: "Confirm Browser Downloads", subtitle: "A download Firefox hands to Prism opens a card first: change its name or folder, then Download (or Cancel).", visible: always,
+        Row { tab: 17, title: "Confirm Browser Downloads", subtitle: "A download Firefox hands to Prism opens a card first: change its name or folder, then Download (or Cancel).", visible: always,
             control: Switch(|c| c.download_confirm, |c, v| c.download_confirm = v) },
-        Row { tab: 16, title: "Connections per Download", subtitle: "A download starts on one connection and adds more while they help, up to this many. Servers that allow fewer get fewer.", visible: always,
+        Row { tab: 17, title: "Connections per Download", subtitle: "A download starts on one connection and adds more while they help, up to this many. Servers that allow fewer get fewer.", visible: always,
             control: Slider { min: 1.0, max: 16.0, step: 1.0, get: |c| c.download_connections as f64, set: |c, v| c.download_connections = v.round() as u32, fmt: |v| format!("{v:.0}") } },
-        Row { tab: 16, title: "Downloads at Once", subtitle: "More wait in the queue and start as others finish.", visible: always,
+        Row { tab: 17, title: "Downloads at Once", subtitle: "More wait in the queue and start as others finish.", visible: always,
             control: Slider { min: 1.0, max: 8.0, step: 1.0, get: |c| c.download_max_active as f64, set: |c, v| c.download_max_active = v.round() as u32, fmt: |v| format!("{v:.0}") } },
-        Row { tab: 16, title: "Speed Limit", subtitle: "Shared by all running downloads.", visible: always,
+        Row { tab: 17, title: "Speed Limit", subtitle: "Shared by all running downloads.", visible: always,
             control: Slider { min: 0.0, max: 100.0, step: 1.0, get: |c| (c.download_speed_limit_kb / 1024) as f64, set: |c, v| c.download_speed_limit_kb = v.round() as u32 * 1024, fmt: |v| if v < 0.5 { "No limit".into() } else { format!("{v:.0} MB/s") } } },
-        heading(16, "Browser Downloads"),
-        Row { tab: 16, title: "Download Progress", subtitle: "A pill at the top of the screen while browsers or brisk download into your Downloads folder, and a notification with Open and Show in Folder when a download finishes.", visible: always,
+        heading(17, "Browser Downloads"),
+        Row { tab: 17, title: "Download Progress", subtitle: "A pill at the top of the screen while browsers or brisk download into your Downloads folder, and a notification with Open and Show in Folder when a download finishes.", visible: always,
             control: Switch(|c| c.downloads_watch, |c, v| c.downloads_watch = v) },
-        Row { tab: 16, title: "More Download Folders", subtitle: "Prism follows your Downloads folder and the folders Firefox, Chromium-based browsers and brisk save to. Add other folders here, separated by spaces.", visible: |c| c.downloads_watch,
+        Row { tab: 17, title: "More Download Folders", subtitle: "Prism follows your Downloads folder and the folders Firefox, Chromium-based browsers and brisk save to. Add other folders here, separated by spaces.", visible: |c| c.downloads_watch,
             control: Text { get: |c| c.downloads_extra_dirs.join(" "), set: |c, v| { c.downloads_extra_dirs = v.split_whitespace().map(str::to_string).collect(); true }, placeholder: "~/Videos/Incoming", browse: false } },
-        heading(17, "Authentication"),
-        Row { tab: 17, title: "Polkit Agent", subtitle: "Ask for your password when an app needs administrator rights. Replaces polkit-gnome (stop it first: only one agent per session).", visible: always,
+        heading(18, "Authentication"),
+        Row { tab: 18, title: "Polkit Agent", subtitle: "Ask for your password when an app needs administrator rights. Replaces polkit-gnome (stop it first: only one agent per session).", visible: always,
             control: Switch(|c| c.polkit_agent_enabled, |c, v| c.polkit_agent_enabled = v) },
-        Row { tab: 17, title: "Keyring Prompts", subtitle: "Ask for the keyring password (gnome-keyring) in a Prism card. Replaces gcr-prompter; restart Prism after turning it off.", visible: always,
+        Row { tab: 18, title: "Keyring Prompts", subtitle: "Ask for the keyring password (gnome-keyring) in a Prism card. Replaces gcr-prompter; restart Prism after turning it off.", visible: always,
             control: Switch(|c| c.keyring_prompter_enabled, |c, v| c.keyring_prompter_enabled = v) },
-        heading(17, "Updates"),
-        Row { tab: 17, title: "Update Notifications", subtitle: "Checks for package updates when Prism starts (checkupdates, and yay or paru for the AUR). Without updates it keeps checking now and then; once it has told you, it waits until the updates are installed or Prism restarts. The bar's Updates module shows the count.", visible: always,
+        heading(18, "Updates"),
+        Row { tab: 18, title: "Update Notifications", subtitle: "Checks for package updates when Prism starts (checkupdates, and yay or paru for the AUR). Without updates it keeps checking now and then; once it has told you, it waits until the updates are installed or Prism restarts. The bar's Updates module shows the count.", visible: always,
             control: Switch(|c| c.update_notifications, |c, v| c.update_notifications = v) },
-        Row { tab: 17, title: "Updates Tray Icon", subtitle: "A tray icon while updates are available: Update Now and Check Again.", visible: always,
+        Row { tab: 18, title: "Updates Tray Icon", subtitle: "A tray icon while updates are available: Update Now and Check Again.", visible: always,
             control: Switch(|c| c.updates_tray, |c, v| c.updates_tray = v) },
-        Row { tab: 17, title: "Check Every", subtitle: "Hours between checks while no updates are waiting.", visible: always,
+        Row { tab: 18, title: "Check Every", subtitle: "Hours between checks while no updates are waiting.", visible: always,
             control: Combo { options: |_| opts(&[("Hour", "1"), ("3 hours", "3"), ("6 hours", "6"), ("12 hours", "12"), ("Day", "24")]), get: |c| c.bar.updates_interval_hours.to_string(), set: |c, v| c.bar.updates_interval_hours = v.parse().unwrap_or(3), fonts: false } },
-        Row { tab: 17, title: "Update Command", subtitle: "Run in a terminal by Update (empty: yay, paru or sudo pacman -Syu).", visible: always,
+        Row { tab: 18, title: "Update Command", subtitle: "Run in a terminal by Update (empty: yay, paru or sudo pacman -Syu).", visible: always,
             control: Text { get: |c| c.bar.updates_command.clone(), set: |c, v| { c.bar.updates_command = v.trim().to_string(); true }, placeholder: "yay", browse: false } },
-        heading(17, "Window Switcher"),
-        Row { tab: 17, title: "Window Switcher", subtitle: "Alt+Tab shows your windows with previews, most recent first; let go of Alt to switch. Turning it on checks whether your compositor already uses Alt+Tab.", visible: always,
+        heading(18, "Window Switcher"),
+        Row { tab: 18, title: "Window Switcher", subtitle: "Alt+Tab shows your windows with previews, most recent first; let go of Alt to switch. Turning it on checks whether your compositor already uses Alt+Tab.", visible: always,
             control: Switch(|c| c.window_switcher, |c, v| { c.window_switcher = v; switcher_check(v); }) },
-        Row { tab: 17, title: SWITCHER_ROW, subtitle: "", visible: |c| c.window_switcher && !SWITCHER_STATUS.lock().unwrap().is_empty(),
+        Row { tab: 18, title: SWITCHER_ROW, subtitle: "", visible: |c| c.window_switcher && !SWITCHER_STATUS.lock().unwrap().is_empty(),
             control: Note },
-        heading(17, "Battery"),
-        Row { tab: 17, title: "Low Battery Warnings", subtitle: "On a laptop: a notification at 20 %, 10 % and 5 % while running on battery.", visible: always,
+        heading(18, "Battery"),
+        Row { tab: 18, title: "Low Battery Warnings", subtitle: "On a laptop: a notification at 20 %, 10 % and 5 % while running on battery.", visible: always,
             control: Switch(|c| c.battery_warnings, |c, v| c.battery_warnings = v) },
-        Row { tab: 17, title: "Power Saver When Low", subtitle: "Switch to the power-saver profile at the first warning; the previous profile comes back when you plug in.", visible: |c| c.battery_warnings,
+        Row { tab: 18, title: "Power Saver When Low", subtitle: "Switch to the power-saver profile at the first warning; the previous profile comes back when you plug in.", visible: |c| c.battery_warnings,
             control: Switch(|c| c.battery_auto_saver, |c, v| c.battery_auto_saver = v) },
-        Row { tab: 17, title: "Charge Limit", subtitle: "Stop charging before the battery is full, so it wears out more slowly when the laptop stays plugged in. Changing it may ask for your password.", visible: |_| *CHARGE_LIMIT,
+        Row { tab: 18, title: "Charge Limit", subtitle: "Stop charging before the battery is full, so it wears out more slowly when the laptop stays plugged in. Changing it may ask for your password.", visible: |_| *CHARGE_LIMIT,
             control: Combo { options: |_| opts(&[("Off", "0"), ("60 %", "60"), ("70 %", "70"), ("80 %", "80"), ("90 %", "90")]), get: |c| c.battery_charge_limit.to_string(), set: |c, v| c.battery_charge_limit = v.parse().unwrap_or(0), fonts: false } },
-        heading(17, "Setup Guide"),
-        Row { tab: 17, title: "Setup Guide", subtitle: "The tour shown after installing: the main features with an option to turn each on.", visible: always,
+        heading(18, "Setup Guide"),
+        Row { tab: 18, title: "Setup Guide", subtitle: "The tour shown after installing: the main features with an option to turn each on.", visible: always,
             control: Buttons(&[("Open Setup Guide", Action::RunGuide, ButtonKind::Outline)]) },
-        heading(17, "Compositor"),
-        Row { tab: 17, title: "Shortcuts and Window Rules", subtitle: "Change your compositor's key bindings and window rules (MangoWM, niri or Hyprland). Prism edits the config files in place and keeps a .prism-bak copy of each.", visible: always,
+        heading(18, "Compositor"),
+        Row { tab: 18, title: "Shortcuts and Window Rules", subtitle: "Change your compositor's key bindings and window rules (MangoWM, niri or Hyprland). Prism edits the config files in place and keeps a .prism-bak copy of each.", visible: always,
             control: Buttons(&[("Shortcuts\u{2026}", Action::EditShortcuts, ButtonKind::Outline), ("Window Rules\u{2026}", Action::EditRules, ButtonKind::Outline)]) },
-        heading(17, "Backup"),
-        Row { tab: 17, title: "Earlier Settings", subtitle: "Before the first change each time Settings is used, Prism keeps a copy of your settings (the last 20). Pick one to go back to it; Undo brings the present ones back.", visible: always,
+        heading(18, "Backup"),
+        Row { tab: 18, title: "Earlier Settings", subtitle: "Before the first change each time Settings is used, Prism keeps a copy of your settings (the last 20). Pick one to go back to it; Undo brings the present ones back.", visible: always,
             control: Combo { options: |_| history_options(), get: |_| String::new(), set: |c, v| {
                 if let Some(old) = (!v.is_empty()).then(|| prism_common::config_history::load(std::path::Path::new(v))).flatten() {
                     *c = old;
                 }
             }, fonts: false } },
-        Row { tab: 17, title: "Backup File", subtitle: "Export saves all of ~/.config/prism (settings, dock, notes, colours) as one file; Import puts such a file back.", visible: always,
+        Row { tab: 18, title: "Backup File", subtitle: "Export saves all of ~/.config/prism (settings, dock, notes, colours) as one file; Import puts such a file back.", visible: always,
             control: Buttons(&[("Export\u{2026}", Action::ExportConfig, ButtonKind::Outline), ("Import\u{2026}", Action::ImportConfig, ButtonKind::Outline)]) },
-        heading(17, "Removable Drives"),
-        Row { tab: 17, title: "Drive Notifications", subtitle: "Announce USB drives and SD cards as they are plugged in, with Open and Eject. Replaces udiskie.", visible: always,
+        heading(18, "Removable Drives"),
+        Row { tab: 18, title: "Drive Notifications", subtitle: "Announce USB drives and SD cards as they are plugged in, with Open and Eject. Replaces udiskie.", visible: always,
             control: Switch(|c| c.drives_enabled, |c, v| c.drives_enabled = v) },
-        Row { tab: 17, title: "Drives Tray Icon", subtitle: "A tray icon while a removable drive is plugged in: open or eject each one.", visible: always,
+        Row { tab: 18, title: "Drives Tray Icon", subtitle: "A tray icon while a removable drive is plugged in: open or eject each one.", visible: always,
             control: Switch(|c| c.drives_tray, |c, v| c.drives_tray = v) },
-        Row { tab: 17, title: "Mount Automatically", subtitle: "Mount a plugged-in drive right away (under /run/media).", visible: |c| c.drives_enabled,
+        Row { tab: 18, title: "Mount Automatically", subtitle: "Mount a plugged-in drive right away (under /run/media).", visible: |c| c.drives_enabled,
             control: Switch(|c| c.drives_automount, |c, v| c.drives_automount = v) },
-        heading(17, "Privacy"),
-        Row { tab: 17, title: "Privacy Indicator", subtitle: "A pill in the top-right corner while an app uses the microphone or camera, or your screen is shared. Hover to see which apps; Stop ends screen sharing.", visible: always,
+        heading(18, "Privacy"),
+        Row { tab: 18, title: "Privacy Indicator", subtitle: "A pill in the top-right corner while an app uses the microphone or camera, or your screen is shared. Hover to see which apps; Stop ends screen sharing.", visible: always,
             control: Switch(|c| c.privacy_indicator, |c, v| c.privacy_indicator = v) },
-        heading(17, "Desktop Portal"),
-        Row { tab: 17, title: "Screenshots and Screen Sharing", subtitle: "Apps take screenshots, pick colours and share your screen through Prism (xdg-desktop-portal). Replaces xdg-desktop-portal-wlr; restart Prism after turning it off.", visible: always,
+        heading(18, "Desktop Portal"),
+        Row { tab: 18, title: "Screenshots and Screen Sharing", subtitle: "Apps take screenshots, pick colours and share your screen through Prism (xdg-desktop-portal). Replaces xdg-desktop-portal-wlr; restart Prism after turning it off.", visible: always,
             control: Switch(|c| c.portal_enabled, |c, v| c.portal_enabled = v) },
-        heading(17, "Music Player Daemon"),
-        Row { tab: 17, title: "MPD Media Controls", subtitle: "Show MPD as a media player (MPRIS) for media keys, the media widget and the phone. Replaces mpd-mpris.", visible: always,
+        heading(18, "Music Player Daemon"),
+        Row { tab: 18, title: "MPD Media Controls", subtitle: "Show MPD as a media player (MPRIS) for media keys, the media widget and the phone. Replaces mpd-mpris.", visible: always,
             control: Switch(|c| c.mpd_mpris_enabled, |c, v| c.mpd_mpris_enabled = v) },
-        Row { tab: 17, title: "MPD Host", subtitle: "Host name, or the path of MPD's socket.", visible: |c| c.mpd_mpris_enabled,
+        Row { tab: 18, title: "MPD Host", subtitle: "Host name, or the path of MPD's socket.", visible: |c| c.mpd_mpris_enabled,
             control: Text { get: |c| c.mpd_host.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.mpd_host = v.to_string(); true }, placeholder: "127.0.0.1", browse: false } },
-        Row { tab: 17, title: "MPD Port", subtitle: "TCP port (not used with a socket path).", visible: |c| c.mpd_mpris_enabled && !c.mpd_host.starts_with('/'),
+        Row { tab: 18, title: "MPD Port", subtitle: "TCP port (not used with a socket path).", visible: |c| c.mpd_mpris_enabled && !c.mpd_host.starts_with('/'),
             control: Text { get: |c| c.mpd_port.to_string(), set: |c, v| match v.trim().parse::<u16>() { Ok(n) if n > 0 => { c.mpd_port = n; true } _ => false }, placeholder: "6600", browse: false } },
     ]
 }
@@ -1156,6 +1338,9 @@ fn draw_dragged_chip(cr: *mut Cairo, board: &Board, p: &Palette) {
 
 pub struct SettingsView {
     rows: Vec<Row>,
+    /// The time the style previews were drawn for (see `preview_clock`); None when no preview
+    /// that shows the time is on screen.
+    preview_drawn: Option<u64>,
     /// The bar's module arrangement, as last drawn.
     board: Board,
     /// Pills as drawn (row, option, rect) and the one being dragged.
@@ -1255,6 +1440,7 @@ impl SettingsView {
             redo: Vec::new(),
             drag_start: None,
             tab: 0,
+            preview_drawn: None,
             scroll: crate::ui::Scroller::default(),
             hover_fade: crate::ui::Fades::default(),
             knobs: crate::ui::Fades::default(),
@@ -1305,6 +1491,15 @@ impl SettingsView {
     }
 
     /// Results of background jobs; true if a redraw is needed.
+    /// When the shown style previews need redrawing because time moved on.
+    pub fn wake_in(&self) -> Option<std::time::Duration> {
+        self.preview_drawn?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+        let period = if selected_widget() == WidgetId::Clock { 60_000 } else { 1_000 };
+        let ms = period - (now.as_millis() as u64 % period) + 5;
+        Some(std::time::Duration::from_millis(ms))
+    }
+
     pub fn poll(&mut self) -> bool {
         let mut changed = DEPTH_STATUS_NEW.swap(false, std::sync::atomic::Ordering::SeqCst);
         let tab = PENDING_TAB.swap(usize::MAX, std::sync::atomic::Ordering::SeqCst);
@@ -1326,6 +1521,9 @@ impl SettingsView {
                 self.layer_request = Some(hide);
                 changed = true;
             }
+        }
+        if self.preview_drawn.is_some_and(|t| Some(t) != preview_clock(selected_widget())) {
+            changed = true;
         }
         let (cal_redraw, cal_message) = self.cals.poll();
         if cal_redraw {
@@ -1418,6 +1616,7 @@ impl SettingsView {
     /// Rows shown in the pane: the current tab, or every match across tabs while searching.
     fn shown_rows(&self) -> Vec<usize> {
         let q = self.query();
+        WIDGET_SEARCH.store(!q.is_empty(), Relaxed);
         let mut v: Vec<usize> = (0..self.rows.len())
             .filter(|&i| (self.rows[i].visible)(&self.config))
             .filter(|&i| if q.is_empty() { self.rows[i].tab == self.tab } else { self.row_matches(i, &q) })
@@ -1440,6 +1639,7 @@ impl SettingsView {
     // ── Drawing ───────────────────────────────────────────────────────
 
     pub fn draw(&mut self, cr: *mut Cairo, card: Rect, style: &Style, theme: &Theme) {
+        self.preview_drawn = None;
         if let Ok(mut name) = VIDEO_NAME.lock() {
             let now = std::path::Path::new(&self.config.wallpaper_video).file_name().map_or_else(String::new, |n| format!("{}.", n.to_string_lossy()));
             if *name != now {
@@ -1613,11 +1813,12 @@ impl SettingsView {
                 continue;
             }
             let sub = row_subtitle(r);
-            let th = 20.0 + if sub.is_empty() { 0.0 } else { 4.0 + wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars) { list.w } else { text_w }, None) };
+            let th = 20.0 + if sub.is_empty() { 0.0 } else { 4.0 + wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles) { list.w } else { text_w }, None) };
             let ctl_h = match r.control {
                 Control::Buttons(_) | Control::Pills { .. } => th + 12.0 + flow_height(&flow(cr, &button_labels(r, &draft), &p.family, list.w)),
                 Control::BarModules => th + 12.0 + board_height(&self.config.bar),
                 Control::Calendars => th + 12.0 + calendars_height(&self.cals),
+                Control::WidgetStyles => th + 12.0 + widget_styles_height(list.w),
                 _ => th.max(36.0),
             };
             heights.push(ctl_h + 28.0 + if group_start[k] { GROUP_H } else { 0.0 });
@@ -1663,9 +1864,10 @@ impl SettingsView {
         for (k, &i) in visible.iter().enumerate() {
             match self.rows[i].control {
                 Control::Buttons(btns) => self.focus_order.extend((0..btns.len()).map(|b| Hit::Button(i, b))),
-                Control::Pills { options, .. } => self.focus_order.extend((0..options.len()).map(|b| Hit::Button(i, b))),
+                Control::Pills { options, .. } => self.focus_order.extend((0..options(&self.config).len()).map(|b| Hit::Button(i, b))),
                 Control::Text { browse: true, .. } => self.focus_order.extend([Hit::Control(i), Hit::Browse(i)]),
                 Control::Calendars => self.focus_order.extend((0..self.cals.labels().len()).map(|b| Hit::Button(i, b))),
+                Control::WidgetStyles => self.focus_order.extend((0..styles::styles(selected_widget()).len()).map(|b| Hit::Button(i, b))),
                 Control::Heading | Control::Note | Control::BarModules => {}
                 _ => self.focus_order.push(Hit::Control(i)),
             }
@@ -1715,7 +1917,7 @@ impl SettingsView {
             }
             let sub = row_subtitle(r);
             if !sub.is_empty() {
-                let sw = if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars) { list.w } else { text_w };
+                let sw = if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles) { list.w } else { text_w };
                 wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, sw, Some((list.x, ry + 24.0)));
             }
             let cx = list.x + list.w - CONTROL_W;
@@ -1778,11 +1980,12 @@ impl SettingsView {
                 }
                 Control::Pills { options, get, .. } => {
                     let on = get(&self.config);
+                    let options = options(&self.config);
                     let places = flow(cr, &button_labels(r, &draft), &p.family, list.w);
                     let top = y + h - 14.0 - flow_height(&places);
                     let dragged = self.pill_drag.as_ref().filter(|d| d.moved && d.row == i).map(|d| (d.b, d.pos));
-                    for (&b, pl) in pill_order(options, &on).iter().zip(&places) {
-                        let (label, value) = options[b];
+                    for (&b, pl) in pill_order(&options, &on).iter().zip(&places) {
+                        let (label, value) = (&options[b].0, &options[b].1);
                         let br = Rect { x: list.x + pl.x, y: top + pl.y, w: pl.w, h: 34.0 };
                         let bh = self.hover_fade.level(Hit::Button(i, b), self.hover == Some(Hit::Button(i, b)), style);
                         let kind = if on.iter().any(|v| v == value) { ButtonKind::Primary } else { ButtonKind::Outline };
@@ -1817,6 +2020,10 @@ impl SettingsView {
                 Control::BarModules => {
                     let area = Rect { x: list.x, y: y + h - 14.0 - board_height(&draft.bar), w: list.w, h: board_height(&draft.bar) };
                     draw_board(cr, area, &draft.bar, &mut self.board, &p);
+                }
+                Control::WidgetStyles => {
+                    let area = Rect { x: list.x, y: y + h - 14.0 - widget_styles_height(list.w), w: list.w, h: widget_styles_height(list.w) };
+                    self.draw_widget_styles(cr, area, i, &draft, style, theme, &p);
                 }
                 Control::Calendars => {
                     let labels = self.cals.labels();
@@ -1889,7 +2096,9 @@ impl SettingsView {
         if let Some(d) = self.pill_drag.as_ref().filter(|d| d.moved) {
             if let Control::Pills { options, .. } = self.rows[d.row].control {
                 let r = Rect { x: d.pos.0 - d.offset.0, y: d.pos.1 - d.offset.1, w: d.size.0, h: d.size.1 };
-                uikit::button(cr, r, options[d.b].0, ButtonKind::Primary, 1.0, true, &p);
+                if let Some((label, _)) = options(&self.config).get(d.b) {
+                    uikit::button(cr, r, label, ButtonKind::Primary, 1.0, true, &p);
+                }
             }
         }
 
@@ -1963,7 +2172,7 @@ impl SettingsView {
             } else if let Control::Pills { options, get, set } = self.rows[d.row].control {
                 let others: Vec<Rect> = self.pills.iter().filter(|(row, k, _)| *row == d.row && *k != d.b).map(|(_, _, r)| *r).collect();
                 let on = get(&self.config);
-                let after_on = pills_after_move(options, &on, d.b, pill_slot(&others, d.pos));
+                let after_on = pills_after_move(&options(&self.config), &on, d.b, pill_slot(&others, d.pos));
                 if after_on != on {
                     let before = self.config.clone();
                     let mut after = before.clone();
@@ -2115,6 +2324,10 @@ impl SettingsView {
                     self.cals.press(b);
                     return Effect::Redraw;
                 }
+                if matches!(self.rows[i].control, Control::WidgetStyles) {
+                    self.pick_widget_style(b);
+                    return Effect::Redraw;
+                }
                 // Pills toggle on release, unless dragged to a new place.
                 if let Some(r) = self.pills.iter().find(|(row, k, _)| *row == i && *k == b).map(|(_, _, r)| *r) {
                     self.pill_drag = Some(PillDrag { row: i, b, start: (x, y), pos: (x, y), offset: (x - r.x, y - r.y), size: (r.w, r.h), moved: false });
@@ -2144,7 +2357,7 @@ impl SettingsView {
                     }
                 }
                 Control::Combo { .. } => self.combo = Some((i, Dropdown::default())),
-                Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::Heading | Control::Note => {}
+                Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::Heading | Control::Note => {}
             },
         }
         Effect::Redraw
@@ -2383,7 +2596,7 @@ impl SettingsView {
     fn toggle_pill(&mut self, i: usize, b: usize) {
         let Control::Pills { options, get, set } = self.rows[i].control else { return };
         let mut on = get(&self.config);
-        let v = options[b].1.to_string();
+        let Some(v) = options(&self.config).get(b).map(|o| o.1.clone()) else { return };
         match on.iter().position(|x| *x == v) {
             Some(k) => {
                 on.remove(k);
@@ -2408,6 +2621,10 @@ impl SettingsView {
                     self.cals.press(b);
                     return Effect::Redraw;
                 }
+                if matches!(self.rows[i].control, Control::WidgetStyles) {
+                    self.pick_widget_style(b);
+                    return Effect::Redraw;
+                }
                 self.toggle_pill(i, b);
             }
             Some(Hit::Control(i)) => match &self.rows[i].control {
@@ -2423,7 +2640,7 @@ impl SettingsView {
                     let dd = Dropdown { hover: options(&self.config).iter().position(|(_, v)| *v == cur), ..Dropdown::default() };
                     self.combo = Some((i, dd));
                 }
-                Control::Slider { .. } | Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::Heading | Control::Note => {}
+                Control::Slider { .. } | Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::Heading | Control::Note => {}
             },
             _ => {}
         }
@@ -2516,6 +2733,55 @@ impl SettingsView {
     /// Some(true): lower the window for a dialog; Some(false): restore it.
     pub fn take_layer_request(&mut self) -> Option<bool> {
         self.layer_request.take()
+    }
+
+    /// Settings > Widgets: one tile per style of the chosen widget, drawn by the desktop's own
+    /// drawing code with sample data and scaled to fit; the widget's current style is ringed.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget_styles(&mut self, cr: *mut Cairo, area: Rect, row: usize, draft: &Config, style: &Style, theme: &Theme, p: &Palette) {
+        let id = selected_widget();
+        let list = styles::styles(id);
+        let base = id.cfg(&draft.desktop_layout).clone();
+        let current = list.iter().position(|(_, v)| *v == base.style).unwrap_or(0);
+        self.preview_drawn = preview_clock(id);
+        let look = crate::desktop::widgets::Look::new(style, theme);
+        let backdrop = hex_to_rgba(&theme.background, 0.55);
+        let tile_w = (area.w - STYLE_GAP * (STYLE_COLS - 1) as f64) / STYLE_COLS as f64;
+        for (k, (label, value)) in list.iter().enumerate() {
+            let tile = Rect { x: area.x + (k % STYLE_COLS) as f64 * (tile_w + STYLE_GAP), y: area.y + (k / STYLE_COLS) as f64 * (STYLE_TILE_H + STYLE_GAP), w: tile_w, h: STYLE_TILE_H };
+            let hit = Hit::Button(row, k);
+            let hov = self.hover_fade.level(hit, self.hover == Some(hit), style);
+            let on = k == current;
+            fill_rounded_rect(cr, tile.x, tile.y, tile.w, tile.h, 14.0, (p.fg.0, p.fg.1, p.fg.2, 0.05 + 0.05 * hov));
+            // The preview sits on a dark well standing in for the wallpaper.
+            let well = Rect { x: tile.x + 8.0, y: tile.y + 8.0, w: tile.w - 16.0, h: tile.h - 8.0 - STYLE_LABEL_H };
+            fill_rounded_rect(cr, well.x, well.y, well.w, well.h, 10.0, backdrop);
+            let (pw, ph) = styles::preview_size(id, value);
+            let scale = ((well.w - 20.0) / pw).min((well.h - 20.0) / ph);
+            unsafe {
+                cairo_save(cr);
+                cairo_translate(cr, well.x + (well.w - pw * scale) / 2.0, well.y + (well.h - ph * scale) / 2.0);
+                cairo_scale(cr, scale, scale);
+                styles::draw_preview(cr, id, value, &base, &look);
+                cairo_restore(cr);
+            }
+            let lc = if on { p.accent } else { (p.fg.0, p.fg.1, p.fg.2, 0.75 + 0.25 * hov) };
+            draw_in_box(cr, label, &TextStyle { family: &p.family, px: 13.0, bold: on, color: lc }, tile.x, tile.y + tile.h - STYLE_LABEL_H, tile.w, STYLE_LABEL_H - 4.0, Align::Center);
+            if on {
+                stroke_rounded_rect(cr, tile.x + 1.0, tile.y + 1.0, tile.w - 2.0, tile.h - 2.0, 13.0, p.accent, 2.0);
+            }
+            self.hits.push((hit, tile));
+        }
+    }
+
+    /// Settings > Widgets: give the chosen widget style `k` of its list.
+    fn pick_widget_style(&mut self, k: usize) {
+        let id = selected_widget();
+        let Some((_, v)) = styles::styles(id).get(k).copied() else { return };
+        let before = self.config.clone();
+        let mut after = before.clone();
+        id.cfg_mut(&mut after.desktop_layout).style = v.to_string();
+        self.change(before, after);
     }
 
     fn pick_option(&mut self, row: usize, idx: usize) {
@@ -2678,6 +2944,19 @@ impl SettingsView {
         match action {
             Action::CalendarAccounts => crate::settings_accounts::accounts(),
             Action::CalendarList => crate::settings_accounts::calendars(),
+            Action::FirefoxExtension => {
+                // Settings closes so the browser is not under it; a failure stays to be read.
+                return match prism_common::apps::app_command("xdg-open", &[FIREFOX_EXTENSION_URL.to_string()]).spawn() {
+                    Ok(c) => {
+                        crate::reap(c);
+                        Effect::Close
+                    }
+                    Err(e) => {
+                        self.message = Some((format!("Cannot open the browser: {e}"), false));
+                        Effect::Redraw
+                    }
+                };
+            }
             Action::EditMode => {
                 self.commit_edit();
                 self.pending_edit_mode = true;

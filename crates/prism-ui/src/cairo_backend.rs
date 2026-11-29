@@ -73,6 +73,7 @@ extern "C" {
     fn pango_cairo_update_context(cr: *mut Cairo, context: *mut c_void);
     fn pango_layout_new(context: *mut c_void) -> *mut PangoLayout;
     pub fn pango_layout_set_text(layout: *mut PangoLayout, text: *const c_char, length: i32);
+    pub fn pango_layout_set_markup(layout: *mut PangoLayout, markup: *const c_char, length: i32);
     pub fn pango_layout_set_width(layout: *mut PangoLayout, width: i32);
     pub fn pango_layout_set_height(layout: *mut PangoLayout, height: i32);
     pub fn pango_layout_set_wrap(layout: *mut PangoLayout, wrap: i32);
@@ -82,6 +83,8 @@ extern "C" {
     pub fn pango_layout_set_font_description(layout: *mut PangoLayout, desc: *mut PangoFontDescription);
     pub fn pango_font_description_free(desc: *mut PangoFontDescription);
     pub fn pango_cairo_show_layout(cr: *mut Cairo, layout: *mut PangoLayout);
+    pub fn pango_cairo_layout_path(cr: *mut Cairo, layout: *mut PangoLayout);
+    pub fn pango_layout_get_pixel_extents(layout: *mut PangoLayout, ink: *mut PangoRectangle, logical: *mut PangoRectangle);
     pub fn pango_layout_get_cursor_pos(layout: *mut PangoLayout, index: i32, strong: *mut PangoRectangle, weak: *mut PangoRectangle);
     pub fn pango_layout_xy_to_index(layout: *mut PangoLayout, x: i32, y: i32, index: *mut i32, trailing: *mut i32) -> i32;
     pub fn pango_attr_list_new() -> *mut c_void;
@@ -108,6 +111,7 @@ extern "C" {
     pub fn cairo_get_source(cr: *mut Cairo) -> *mut c_void;
     pub fn cairo_pattern_set_filter(pattern: *mut c_void, filter: i32);
     pub fn cairo_pattern_create_linear(x0: f64, y0: f64, x1: f64, y1: f64) -> *mut c_void;
+    pub fn cairo_pattern_create_radial(cx0: f64, cy0: f64, r0: f64, cx1: f64, cy1: f64, r1: f64) -> *mut c_void;
     pub fn cairo_pattern_add_color_stop_rgba(pattern: *mut c_void, offset: f64, r: f64, g: f64, b: f64, a: f64);
     pub fn cairo_set_source(cr: *mut Cairo, pattern: *mut c_void);
     pub fn cairo_pattern_destroy(pattern: *mut c_void);
@@ -115,6 +119,7 @@ extern "C" {
     pub fn cairo_set_line_join(cr: *mut Cairo, join: i32);
     pub fn cairo_push_group(cr: *mut Cairo);
     pub fn cairo_pop_group_to_source(cr: *mut Cairo);
+    pub fn cairo_mask(cr: *mut Cairo, pattern: *mut c_void);
     pub fn cairo_curve_to(cr: *mut Cairo, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64);
     pub fn cairo_arc_negative(cr: *mut Cairo, xc: f64, yc: f64, radius: f64, angle1: f64, angle2: f64);
     pub fn cairo_image_surface_get_data(surface: *mut CairoSurface) -> *mut u8;
@@ -123,6 +128,7 @@ extern "C" {
     pub fn cairo_surface_mark_dirty(surface: *mut CairoSurface);
     pub fn cairo_rotate(cr: *mut Cairo, angle: f64);
     pub fn cairo_fill_preserve(cr: *mut Cairo);
+    pub fn cairo_stroke_preserve(cr: *mut Cairo);
     pub fn gdk_pixbuf_get_file_info(filename: *const c_char, width: *mut i32, height: *mut i32) -> *mut c_void;
     pub fn gdk_pixbuf_savev(
         pixbuf: *mut GdkPixbuf,

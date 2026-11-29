@@ -96,3 +96,9 @@ pub fn clock(t: i64) -> String {
     let (.., h, m) = local(t);
     format!("{h:02}:{m:02}")
 }
+
+/// The occurrences not over yet that start within `days` days of `now`, by start, at most `max`.
+pub fn upcoming(now: i64, days: i64, max: usize) -> Vec<Occurrence> {
+    let until = now + days * 86_400;
+    snapshot().iter().filter(|o| o.end.max(o.start + 1) > now && o.start < until).take(max).cloned().collect()
+}

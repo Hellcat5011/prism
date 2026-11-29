@@ -18,6 +18,7 @@ mod emoji;
 mod keybinds;
 mod launcher;
 mod launcher_themes;
+mod lyrics;
 mod nc;
 mod osd;
 mod phone;
@@ -2339,6 +2340,10 @@ impl Overlay {
             let ms = (d.as_millis() as i32).max(1);
             timeout_ms = if timeout_ms < 0 { ms } else { timeout_ms.min(ms) };
         }
+        if let Some(d) = state.settings.as_ref().and_then(|v| v.wake_in()) {
+            let ms = (d.as_millis() as i32).max(1);
+            timeout_ms = if timeout_ms < 0 { ms } else { timeout_ms.min(ms) };
+        }
         if let Some(d) = state.view.as_ref().and_then(|v| v.wake_in()) {
             let ms = (d.as_millis() as i32).max(1);
             timeout_ms = if timeout_ms < 0 { ms } else { timeout_ms.min(ms) };
@@ -2671,6 +2676,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
         // 1. Commands
         for cmd in cmd_rx.try_iter() {
             if let prism_common::UiCommand::Caffeinate(on) = cmd {
+                desktop::shortcuts::set_caffeine(on);
                 caffeinate.set(on, &globals);
                 continue;
             }
@@ -2699,6 +2705,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                 continue;
             }
             if let prism_common::UiCommand::GameMode(on) = cmd {
+                desktop::shortcuts::set_game_mode(on);
                 // Cards opened from now on are built without animations and blur.
                 ui::set_game_mode(on);
                 continue;
@@ -2748,6 +2755,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                 continue;
             }
             if let prism_common::UiCommand::Recording(status) = &cmd {
+                desktop::shortcuts::set_recording(status.as_ref().is_some_and(|s| s.recording));
                 if let Some(i) = indicator.take() {
                     i.teardown();
                 }

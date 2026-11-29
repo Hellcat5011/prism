@@ -614,20 +614,27 @@ else
     fi
 fi
 
-echo "[8/11] Pixel font for the Pixel launcher..."
-# Pixelify Sans (SIL Open Font License, deploy/fonts) gives the Pixel launcher design its
-# lettering; without it the design uses a blocky Monospace. User fonts only, no root.
+echo "[8/11] Fonts for the Pixel launcher and the desktop clock..."
+# Pixelify Sans gives the Pixel launcher design its lettering (without it: a blocky Monospace);
+# Water Brush writes the Stacked clock's day, Baloo 2 draws the Tiles clock's digits
+# (without them: Fast Hand, Inter). All SIL Open Font License, in deploy/fonts. User fonts
+# only, no root.
 FONT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/prism"
-if fc-list 2>/dev/null | grep -qi "Pixelify Sans"; then
-    echo "Pixelify Sans is installed."
-elif ask "Install the Pixelify Sans font for the Pixel launcher design (to $FONT_DIR)?" n; then
-    mkdir -p "$FONT_DIR"
-    install -m644 "$REPO_DIR/deploy/fonts/PixelifySans.ttf" "$REPO_DIR/deploy/fonts/PixelifySans-OFL.txt" "$FONT_DIR/"
-    fc-cache -f "$FONT_DIR" >/dev/null 2>&1 || true
-    echo "Installed Pixelify Sans."
-else
-    echo "Skipped: the Pixel launcher uses Monospace (run ./deploy/install.sh again to add the font)."
-fi
+offer_font() { # family, file stem, what it is for
+    if fc-list 2>/dev/null | grep -qi "$1"; then
+        echo "$1 is installed."
+    elif ask "Install the $1 font for $3 (to $FONT_DIR)?" n; then
+        mkdir -p "$FONT_DIR"
+        install -m644 "$REPO_DIR/deploy/fonts/$2.ttf" "$REPO_DIR/deploy/fonts/$2-OFL.txt" "$FONT_DIR/"
+        fc-cache -f "$FONT_DIR" >/dev/null 2>&1 || true
+        echo "Installed $1."
+    else
+        echo "Skipped $1 (run ./deploy/install.sh again to add it)."
+    fi
+}
+offer_font "Pixelify Sans" PixelifySans "the Pixel launcher design"
+offer_font "Water Brush" WaterBrush "the Stacked desktop clock"
+offer_font "Baloo 2" Baloo2 "the Tiles desktop clock"
 
 echo "[9/11] Lock screen PAM service..."
 # prism-lock unlocks through /etc/pam.d/prism, else the "login" service. Prism's file includes

@@ -19,17 +19,24 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 pub mod bar;
+pub mod cal_looks;
 pub mod cat;
+pub mod clock_faces;
 pub mod corners;
 pub mod cover;
 pub mod dbus;
 pub mod dock;
 pub mod edit;
 pub mod layout;
+pub mod looks;
+pub mod media_looks;
 pub mod panel;
+pub mod shortcuts;
+pub mod styles;
 pub mod sysmon;
 pub mod text;
 pub mod updates;
+pub mod weather_looks;
 pub mod widgets;
 pub mod windows;
 
@@ -238,6 +245,12 @@ struct Desk {
     media_base_dirty: bool,
     media_canvas: Rect,
     last_media_frame: Option<Instant>,
+    /// Karaoke / Ambient: the lyric line shown, since when (its glide), and when the widget is
+    /// next due for a redraw (next line, or the progress bar's next second).
+    lyric_line: Option<usize>,
+    lyric_since: Option<Instant>,
+    media_due: Option<Instant>,
+    lyrics_seen: u64,
     tray: Vec<TrayItem>,
     tray_icons: Vec<TrayIcon>,
     cal: CalState,
@@ -294,6 +307,7 @@ pub struct Desktop {
     batteries_seen: u64,
     weather_seen: u64,
     notes_seen: u64,
+    shortcuts_seen: u64,
     timer_seen: (u64, i64),
     /// Calendar events as last drawn (cal_events generation).
     cal_seen: u64,
@@ -307,6 +321,7 @@ impl Desktop {
         let qh = queue.handle();
         crate::phone_client::start(waker.clone());
         crate::device_battery::start(waker.clone());
+        shortcuts::query_modes(waker.clone());
         crate::weather::start(waker.clone());
         crate::notes::watch(waker.clone());
         let dbus = dbus::spawn(waker.clone());
@@ -316,6 +331,7 @@ impl Desktop {
         let theme = Theme::load();
         let style = Style::new(&config, &theme);
         set_global_font(&style.font_family);
+        clock_faces::set_clock_format(&config.bar.clock_format);
         let look = Look::new(&style, &theme);
         let now = LocalTime::now();
         let palette = MediaPalette::fallback(&look);
@@ -366,6 +382,10 @@ impl Desktop {
             media_base_dirty: true,
             media_canvas: Rect::default(),
             last_media_frame: None,
+            lyric_line: None,
+            lyric_since: None,
+            media_due: None,
+            lyrics_seen: 0,
             tray: Vec::new(),
             tray_icons: Vec::new(),
             cal: CalState { year: now.year, month: now.month0, view: CalView::Days },
@@ -403,6 +423,7 @@ impl Desktop {
             batteries_seen: 0,
             weather_seen: 0,
             notes_seen: 0,
+            shortcuts_seen: 0,
             images_seen: crate::cairo_backend::images_generation(),
             timer_seen: (0, 0),
             cal_seen: 0,
@@ -491,6 +512,12 @@ impl Desktop {
             self.cal_seen = cal_gen;
             d.mark(WidgetId::Calendar, &qh);
         }
+        // Game mode, caffeine or recording turned on or off: the Shortcuts buttons show it.
+        let shortcuts_gen = shortcuts::generation();
+        if shortcuts_gen != self.shortcuts_seen {
+            self.shortcuts_seen = shortcuts_gen;
+            d.mark(WidgetId::Shortcuts, &qh);
+        }
         let notes_gen = crate::notes::generation();
         if notes_gen != self.notes_seen {
             self.notes_seen = notes_gen;
@@ -520,6 +547,7 @@ impl Desktop {
         d.sync_time(false, &qh);
         let panels = d.panels_tick(&qh);
         let cat = d.cat_tick(&qh);
+        let looks = d.looks_tick(&qh);
         let corner = d.corners_tick();
         // Wake at the next wall-clock second (analog clock) or minute.
         let ms_to_second = 1000 - now.millis as i32 + 15;
@@ -529,6 +557,7 @@ impl Desktop {
             ((59 - now.second as i32) * 1000 + ms_to_second).max(50)
         };
         let next = cat.map_or(next, |c| c.min(next));
+        let next = looks.map_or(next, |c| c.min(next));
         let next = corner.map_or(next, |c| c.min(next));
         panels.map_or(next, |p| p.min(next))
     }
@@ -568,6 +597,95 @@ impl Desk {
         self.cat_drawn = Instant::now();
         self.mark(WidgetId::Cat, qh);
         Some(every)
+    }
+
+    /// Styles that move (the battery Pills' ripple while charging, the phone Orb's breathing, the
+    /// weather Scene's clouds, rain, snow and stars) are
+    /// redrawn about 12 times a second, not every frame, and not at all while windows cover the
+    /// desktop or animations are off. Returns the ms until the next redraw.
+    fn looks_tick(&mut self, qh: &QueueHandle<Self>) -> Option<i32> {
+        let media = self.media_tick(qh);
+        let motion = self.motion_tick(qh);
+        match (media, motion) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether the Media Player shows lyrics (Karaoke, Ambient).
+    fn media_look(&self) -> bool {
+        matches!(self.config.desktop_layout.mpris.style.as_str(), "karaoke" | "ambient")
+    }
+
+    /// Position of the playing track now, in seconds.
+    fn media_position(&self) -> f64 {
+        self.media
+            .as_ref()
+            .map(|m| {
+                let p = m.position_s + if m.playing { m.sampled_at.elapsed().as_secs_f64() } else { 0.0 };
+                if m.length_s > 0.0 { p.min(m.length_s) } else { p }
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Karaoke / Ambient while playing: redraw when the next lyric line is due or the progress
+    /// bar's next second comes, not every frame. Also when a lyrics search ends.
+    fn media_tick(&mut self, qh: &QueueHandle<Self>) -> Option<i32> {
+        let gen = crate::lyrics::generation();
+        if gen != self.lyrics_seen {
+            self.lyrics_seen = gen;
+            self.mark(WidgetId::Mpris, qh);
+        }
+        let playing = self.media.as_ref().is_some_and(|m| m.playing);
+        if !(self.media_look() && playing && self.has(WidgetId::Mpris)) {
+            self.media_due = None;
+            return None;
+        }
+        let now = Instant::now();
+        if self.media_due.is_none_or(|t| now >= t) {
+            self.mark(WidgetId::Mpris, qh);
+        }
+        let pos = self.media_position();
+        let to_second = 1.0 - pos.fract();
+        let to_line = match crate::lyrics::current() {
+            Some(crate::lyrics::Status::Found(l)) if self.config.lyrics_enabled => l.next_change(pos),
+            _ => None,
+        };
+        let next = to_line.map_or(to_second, |l| l.min(to_second)).max(0.01);
+        self.media_due = Some(now + std::time::Duration::from_secs_f64(next));
+        Some((next * 1000.0).ceil() as i32 + 1)
+    }
+
+    fn motion_tick(&mut self, qh: &QueueHandle<Self>) -> Option<i32> {
+        const FRAME_MS: i32 = 83;
+        let l = &self.config.desktop_layout;
+        let pills = self.has(WidgetId::Batteries) && l.batteries.style == "pills" && looks::pills_animate(crate::device_battery::snapshot().as_deref());
+        let orb = self.has(WidgetId::Phone) && l.phone.style == "orb" && looks::orb_animates(crate::phone_client::snapshot().1.as_ref());
+        let scene = self.has(WidgetId::Weather) && l.weather.style == "scene" && self.config.weather_scene_animated && weather_looks::scene_animates(&crate::weather::snapshot());
+        if !pills && !orb && !scene {
+            return None;
+        }
+        let covered = if Some(prism_common::alt_tab::Compositor::Mango) == prism_common::alt_tab::Compositor::current() {
+            windows::watch_clients(self.waker.clone());
+            windows::background_covered()
+        } else {
+            cover::desktop_covered(&self.waker)
+        };
+        let motion = self.style.animations && !covered;
+        looks::set_motion(motion);
+        if !motion {
+            return None;
+        }
+        if pills {
+            self.mark(WidgetId::Batteries, qh);
+        }
+        if orb {
+            self.mark(WidgetId::Phone, qh);
+        }
+        if scene {
+            self.mark(WidgetId::Weather, qh);
+        }
+        Some(FRAME_MS)
     }
 
     fn has(&self, id: WidgetId) -> bool {
@@ -645,6 +763,7 @@ impl Desk {
         crate::xdp::theme_changed(&self.theme);
         self.style = Style::new(&self.config, &self.theme);
         set_global_font(&self.style.font_family);
+        clock_faces::set_clock_format(&self.config.bar.clock_format);
         self.look = Look::new(&self.style, &self.theme);
         if self.art.is_none() {
             self.palette = MediaPalette::fallback(&self.look);
@@ -712,6 +831,11 @@ impl Desk {
         match self.last_second {
             Some(last) if !init => {
                 let diff = (s + 60 - last) % 60;
+                // The run loop wakes on every second while the analog clock shows; a second
+                // seen late or not at all means the UI thread was held up (or the system slept).
+                if (diff > 1 || now.millis > 250) && self.has(WidgetId::AnalogClock) {
+                    eprintln!("[prism-ui] analog clock: second {s} seen {} ms late, {} skipped", now.millis, diff.saturating_sub(1));
+                }
                 // Keep the angle increasing so the dot never spins backwards past 12.
                 let to = self.second_to + diff as f64 * 6.0;
                 if diff > 2 || !self.style.animations {
@@ -933,6 +1057,9 @@ impl Desk {
     /// Media widget: art/text/controls come from a cached base layer redrawn only when the
     /// track or layout changes; the wave/progress strip is drawn over it every frame.
     fn draw_media(&mut self, cr: *mut Cairo, w: f64, h: f64, p: &prism_common::config::WidgetPosition) -> (Hits, bool) {
+        if self.media_look() {
+            return self.draw_media_look(cr, w, h, p);
+        }
         // Advance animation clocks by real time.
         let now = Instant::now();
         let dt = self.last_media_frame.map(|t| now.duration_since(t).as_secs_f64().min(0.1)).unwrap_or(0.0);
@@ -1007,6 +1134,44 @@ impl Desk {
             self.last_media_frame = None;
         }
         (hits, animating)
+    }
+
+    /// Karaoke and Ambient: drawn whole each time (they redraw only when due); animating only
+    /// while a new lyric line glides in.
+    fn draw_media_look(&mut self, cr: *mut Cairo, w: f64, h: f64, p: &prism_common::config::WidgetPosition) -> (Hits, bool) {
+        use crate::lyrics::{Status, Track};
+        let position = self.media_position();
+        let online = self.config.lyrics_online;
+        let found = match self.media.as_ref().filter(|_| self.config.lyrics_enabled) {
+            Some(m) => {
+                let track = Track { title: m.title.clone(), artist: m.artist.clone(), album: m.album.clone(), length: m.length_s, url: m.url.clone() };
+                crate::lyrics::lyrics_for(&track, online, &self.waker)
+            }
+            None => Status::Missing,
+        };
+        let (lyrics, note) = match &found {
+            Status::Found(l) => (Some(l.clone()), ""),
+            Status::Looking => (None, "Looking for lyrics\u{2026}"),
+            Status::Missing if !self.config.lyrics_enabled => (None, ""),
+            Status::Missing if online => (None, "No lyrics found"),
+            Status::Missing => (None, "No lyrics found (online lookup is off in Settings)"),
+        };
+        let length = self.media.as_ref().map_or(0.0, |m| m.length_s);
+        let line = lyrics.as_ref().and_then(|l| l.line_at(position, length));
+        if line != self.lyric_line {
+            self.lyric_line = line;
+            self.lyric_since = Some(Instant::now());
+        }
+        let dur = self.style.duration_ms(380.0) / 1000.0;
+        let t = match self.lyric_since {
+            Some(s) if dur > 0.0 => (s.elapsed().as_secs_f64() / dur).min(1.0),
+            _ => 1.0,
+        };
+        let ease = out_cubic(t);
+        let view = MediaView { media: self.media.as_ref(), art: self.art, palette: self.palette, wave_time: 0.0, wave_height: 0.0, position };
+        let ly = media_looks::LyricView { lyrics: lyrics.as_deref(), note, line, ease };
+        let hits = if p.style == "ambient" { media_looks::draw_ambient(cr, w, h, p, &self.look, &view, &ly) } else { media_looks::draw_karaoke(cr, w, h, p, &self.look, &view, &ly) };
+        (hits, t < 1.0)
     }
 
     // ── Input ─────────────────────────────────────────────────────────
@@ -1124,6 +1289,20 @@ impl Desk {
                             }
                         }
                     }
+                    Hit::CalAgendaEvent(k) => {
+                        if let Some(o) = cal_looks::agenda().into_iter().nth(k) {
+                            crate::event_card::open(crate::event_card::Request::Edit(o));
+                        }
+                    }
+                    Hit::CalAgendaAdd => {
+                        let now = LocalTime::now();
+                        crate::event_card::open(crate::event_card::Request::New(crate::cal_events::day_start(now.year, now.month0, now.mday)));
+                    }
+                    Hit::CalOpenCard => {
+                        if let Ok(c) = std::process::Command::new("prism-ctl").args(["calendar", "toggle"]).spawn() {
+                            crate::reap(c);
+                        }
+                    }
                     Hit::CalBack => {
                         self.cal.view = CalView::Days;
                         self.mark(WidgetId::Calendar, qh);
@@ -1174,18 +1353,7 @@ impl Desk {
                             crate::reap(c);
                         }
                     }
-                    Hit::Shortcut(k) => {
-                        let args: &[&str] = match k {
-                            0 => &["launcher", "toggle"],
-                            1 => &["phone", "toggle"],
-                            2 => &["notif", "toggle"],
-                            3 => &["settings", "toggle"],
-                            _ => &["power", "toggle"],
-                        };
-                        if let Ok(c) = std::process::Command::new("prism-ctl").args(args).spawn() {
-                            crate::reap(c);
-                        }
-                    }
+                    Hit::Shortcut(k) => shortcuts::activate(&self.config.desktop_layout.shortcuts, k),
                 }
             }
             PointerOn::Panel(id) => self.panel_click(id, button, qh),
