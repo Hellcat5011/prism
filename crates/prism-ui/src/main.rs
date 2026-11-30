@@ -2837,7 +2837,12 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                     i += 1;
                 }
                 None => {
-                    overlays.remove(i).teardown();
+                    let o = overlays.remove(i);
+                    let card = !matches!(o.state.mode, UiMode::Osd { .. });
+                    o.teardown();
+                    if card && overlays.is_empty() {
+                        cairo_backend::trim_image_cache();
+                    }
                 }
             }
         }

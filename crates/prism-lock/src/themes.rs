@@ -418,6 +418,10 @@ pub struct Layers {
     dots: Option<Dots>,
     merged: Option<*mut CairoSurface>,
     merged_at: Cell<f64>,
+    /// Halftone: the dots with the picture coming through, and how far through and over which
+    /// dots (`cleared_at`: clear and merge).
+    cleared: Option<*mut CairoSurface>,
+    cleared_at: Cell<(f64, f64)>,
     /// Rings: which ring each pixel is in, and the scrambled picture as last drawn (`turned_at`).
     rings: Option<RingMap>,
     turned: Option<*mut CairoSurface>,
@@ -440,7 +444,7 @@ impl Drop for Layers {
     fn drop(&mut self) {
         unsafe {
             cb::cairo_surface_destroy(self.wall);
-            for s in [self.base, self.vivid, self.merged, self.turned].into_iter().flatten() {
+            for s in [self.base, self.vivid, self.merged, self.cleared, self.turned].into_iter().flatten() {
                 cb::cairo_surface_destroy(s);
             }
         }
@@ -483,10 +487,12 @@ impl Layers {
                 LockTheme::Fireflies => Some(warmed(wall, w, h)),
                 _ => None,
             };
-            let rings = (look.theme == LockTheme::Rings).then(|| RingMap::new(w as usize, h as usize));
+            let sc = (h as f64 / super::DESIGN_H).max(0.1);
+            let rings = (look.theme == LockTheme::Rings).then(|| RingMap::new(w as usize, h as usize, sc));
             let turned = rings.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
             let merged = dots.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
-            Layers { size: (w, h), wall, base, vivid, dots, merged, merged_at: Cell::new(f64::NAN), rings, turned, turned_at: Default::default() }
+            let cleared = dots.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
+            Layers { size: (w, h), wall, base, vivid, dots, merged, merged_at: Cell::new(f64::NAN), cleared, cleared_at: Cell::new((f64::NAN, 0.0)), rings, turned, turned_at: Default::default() }
         }
     }
 }
@@ -1277,25 +1283,76 @@ unsafe fn ink(c: &mut Ctx, layers: &Layers) {
 
 // ── Rings ────────────────────────────────────────────────────────────────
 
-/// Rings: which ring every pixel lies in (rings of equal width out to the screen's corners).
+/// Rings: which ring every pixel lies in (rings of equal width out to the screen's corners), the
+/// rows each ring reaches, and the seams between the rings drawn once (`seams`, premultiplied).
 struct RingMap {
     w: usize,
     h: usize,
     ring: Vec<u8>,
+    rows: [(usize, usize); RINGS],
+    seams: *mut CairoSurface,
+    /// The seams' pixels that are not clear, row by row (`seam_rows[y]..seam_rows[y + 1]`).
+    seam_px: Vec<(u32, u32)>,
+    seam_rows: Vec<usize>,
+    /// Each row as runs of one ring (start, end, ring), row by row (`run_rows[y]..run_rows[y + 1]`).
+    runs: Vec<(u32, u32, u8)>,
+    run_rows: Vec<usize>,
 }
 
 impl RingMap {
-    fn new(w: usize, h: usize) -> RingMap {
+    fn new(w: usize, h: usize, sc: f64) -> RingMap {
         let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
         let reach = (cx * cx + cy * cy).sqrt();
         let mut ring = Vec::with_capacity(w * h);
+        let mut rows = [(usize::MAX, 0); RINGS];
         for y in 0..h {
             for x in 0..w {
                 let r = (x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - cy);
-                ring.push(((r / reach * RINGS as f64) as usize).min(RINGS - 1) as u8);
+                let i = ((r / reach * RINGS as f64) as usize).min(RINGS - 1);
+                rows[i] = (rows[i].0.min(y), rows[i].1.max(y + 1));
+                ring.push(i as u8);
             }
         }
-        RingMap { w, h, ring }
+        for r in &mut rows {
+            r.0 = r.0.min(r.1);
+        }
+        let (mut runs, mut run_rows) = (Vec::new(), vec![0]);
+        for line in ring.chunks(w.max(1)) {
+            let mut x0 = 0;
+            for x in 1..=line.len() {
+                if x == line.len() || line[x] != line[x0] {
+                    runs.push((x0 as u32, x as u32, line[x0]));
+                    x0 = x;
+                }
+            }
+            run_rows.push(runs.len());
+        }
+        let mut map = RingMap { w, h, ring, rows, seams: std::ptr::null_mut(), seam_px: Vec::new(), seam_rows: vec![0], runs, run_rows };
+        // Stroking every circle each frame cost as much as turning the picture.
+        unsafe {
+            let seams = cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w as i32, h as i32);
+            let cr = cb::cairo_create(seams);
+            for i in 0..RINGS - 1 {
+                cb::cairo_new_sub_path(cr);
+                cb::cairo_arc(cr, cx, cy, map.radius(i), 0.0, std::f64::consts::TAU);
+            }
+            cb::cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45);
+            cb::cairo_set_line_width(cr, (3.0 * sc).round().max(1.5));
+            cb::cairo_stroke_preserve(cr);
+            cb::cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.12);
+            cb::cairo_set_line_width(cr, (1.0 * sc).round().max(0.75));
+            cb::cairo_stroke(cr);
+            cb::cairo_destroy(cr);
+            cb::cairo_surface_flush(seams);
+            let stride = cb::cairo_image_surface_get_stride(seams) as usize / 4;
+            let data = std::slice::from_raw_parts(cb::cairo_image_surface_get_data(seams) as *const u32, stride * h);
+            for y in 0..h {
+                map.seam_px.extend(data[y * stride..y * stride + w].iter().enumerate().filter(|p| *p.1 != 0).map(|(x, &p)| (x as u32, p)));
+                map.seam_rows.push(map.seam_px.len());
+            }
+            map.seams = seams;
+        }
+        map
     }
 
     /// The outer radius of ring `i`.
@@ -1304,11 +1361,22 @@ impl RingMap {
     }
 }
 
-/// Rings: the wallpaper with every ring turned by `turns`, drawn straight into `dst` (bilinear,
-/// in bands on several threads: cairo would resample the whole screen once per ring). Points
-/// that turn in from beyond the screen's edge take the edge's colour.
-unsafe fn raster_rings(dst: *mut CairoSurface, wall: *mut CairoSurface, map: &RingMap, turns: &[f64]) {
+impl Drop for RingMap {
+    fn drop(&mut self) {
+        unsafe { cb::cairo_surface_destroy(self.seams) };
+    }
+}
+
+/// Rings: the rings marked in `dirty` of the wallpaper, each turned by its `turns`, drawn straight
+/// into `dst` (bilinear, in bands on several threads: cairo would resample the whole screen once
+/// per ring), with the seams over them at `seam` strength. The other rings are left as they are.
+/// Points that turn in from beyond the screen's edge take the edge's colour.
+unsafe fn raster_rings(dst: *mut CairoSurface, wall: *mut CairoSurface, map: &RingMap, turns: &[f64], dirty: &[bool], seam: f64) {
     let (w, h) = (map.w, map.h);
+    let (lo, hi) = (0..RINGS).filter(|&i| dirty[i]).fold((h, 0), |(lo, hi), i| (lo.min(map.rows[i].0), hi.max(map.rows[i].1)));
+    if lo >= hi {
+        return;
+    }
     unsafe {
         cb::cairo_surface_flush(wall);
         cb::cairo_surface_flush(dst);
@@ -1317,37 +1385,62 @@ unsafe fn raster_rings(dst: *mut CairoSurface, wall: *mut CairoSurface, map: &Ri
     let dst_stride = unsafe { cb::cairo_image_surface_get_stride(dst) as usize } / 4;
     let src = unsafe { std::slice::from_raw_parts(cb::cairo_image_surface_get_data(wall) as *const u32, src_stride * h) };
     let out = unsafe { std::slice::from_raw_parts_mut(cb::cairo_image_surface_get_data(dst) as *mut u32, dst_stride * h) };
-    let rot: Vec<(f32, f32)> = turns.iter().map(|a| (a.cos() as f32, a.sin() as f32)).collect();
-    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-    // Positions in 1/256 px; past the screen's edge the edge pixels carry on.
+    let out = &mut out[lo * dst_stride..hi * dst_stride];
+    // Positions in 1/65536 px, stepped along each run of a row: x' = cx + c dx + s dy,
+    // y' = cy - s dx + c dy.
+    const ONE: f64 = 65536.0;
+    let rot: Vec<(f64, f64)> = turns.iter().map(|a| (a.cos(), a.sin())).collect();
+    let step: Vec<(i32, i32)> = rot.iter().map(|&(c, s)| ((c * ONE) as i32, (-s * ONE) as i32)).collect();
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    // In 1/256 px; past the screen's edge the edge pixels carry on.
     let (max_x, max_y) = (((w - 1) * 256) as i32, ((h - 1) * 256) as i32);
+    let seam = (seam.clamp(0.0, 1.0) * 256.0) as u32;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
-    let band = h.div_ceil(threads);
+    let band = (hi - lo).div_ceil(threads);
     std::thread::scope(|scope| {
         for (k, rows) in out.chunks_mut(band * dst_stride).enumerate() {
-            let rot = &rot;
+            let (rot, step, map) = (&rot, &step, (&map.ring, &map.runs, &map.run_rows, &map.seam_px, &map.seam_rows));
             scope.spawn(move || {
-                let y0 = k * band;
-                for (dy_row, line) in rows.chunks_mut(dst_stride).enumerate() {
-                    let y = y0 + dy_row;
-                    if y >= h {
+                let (ring_of, runs, run_rows, seam_px, seam_rows) = map;
+                for (r, line) in rows.chunks_mut(dst_stride).enumerate() {
+                    let y = lo + k * band + r;
+                    if y >= hi {
                         break;
                     }
-                    let dy = y as f32 + 0.5 - cy;
-                    let rings = &map.ring[y * w..(y + 1) * w];
-                    for (x, (p, &ring)) in line[..w].iter_mut().zip(rings).enumerate() {
-                        let (c, s) = rot[ring as usize];
-                        let dx = x as f32 + 0.5 - cx;
-                        // Turning the picture by `a` shows, at each point, what lay `a` back.
-                        let sx = (((cx + c * dx + s * dy - 0.5) * 256.0) as i32).clamp(0, max_x);
-                        let sy = (((cy - s * dx + c * dy - 0.5) * 256.0) as i32).clamp(0, max_y);
-                        let (x0, y0) = ((sx >> 8) as usize, (sy >> 8) as usize);
-                        let (fx, fy) = ((sx & 255) as u32, (sy & 255) as u32);
-                        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-                        let (r0, r1) = (y0 * src_stride, y1 * src_stride);
-                        let top = mix_argb(src[r0 + x0], src[r0 + x1], fx);
-                        let bottom = mix_argb(src[r1 + x0], src[r1 + x1], fx);
-                        *p = 0xFF00_0000 | mix_argb(top, bottom, fy);
+                    let line = &mut line[..w];
+                    let dy = y as f64 + 0.5 - cy;
+                    for &(x0, x1, ring) in &runs[run_rows[y]..run_rows[y + 1]] {
+                        let ring = ring as usize;
+                        if !dirty[ring] {
+                            continue;
+                        }
+                        let ((c, s), (sx_step, sy_step)) = (rot[ring], step[ring]);
+                        let dx = x0 as f64 + 0.5 - cx;
+                        let mut sx = ((cx + c * dx + s * dy - 0.5) * ONE) as i32;
+                        let mut sy = ((cy - s * dx + c * dy - 0.5) * ONE) as i32;
+                        for p in &mut line[x0 as usize..x1 as usize] {
+                            let (fx, fy) = ((sx >> 8).clamp(0, max_x), (sy >> 8).clamp(0, max_y));
+                            sx += sx_step;
+                            sy += sy_step;
+                            let (px0, py0) = ((fx >> 8) as usize, (fy >> 8) as usize);
+                            let (px1, py1) = ((px0 + 1).min(w - 1), (py0 + 1).min(h - 1));
+                            let (r0, r1) = (py0 * src_stride, py1 * src_stride);
+                            // SAFETY: px0, px1 < w and py0, py1 < h (clamped above), and every row
+                            // of `src` holds `src_stride` >= w pixels.
+                            let (a, b, c, d) = unsafe { (*src.get_unchecked(r0 + px0), *src.get_unchecked(r0 + px1), *src.get_unchecked(r1 + px0), *src.get_unchecked(r1 + px1)) };
+                            let (fx, fy) = ((fx & 255) as u32, (fy & 255) as u32);
+                            *p = 0xFF00_0000 | mix_argb(mix_argb(a, b, fx), mix_argb(c, d, fx), fy);
+                        }
+                    }
+                    // The seams over the rings just drawn.
+                    if seam > 0 {
+                        for &(x, over) in &seam_px[seam_rows[y]..seam_rows[y + 1]] {
+                            let x = x as usize;
+                            if dirty[ring_of[y * w + x] as usize] {
+                                let over = scale_argb(over, seam);
+                                line[x] = 0xFF00_0000 | ((over + scale_argb(line[x], 256 - (over >> 24))) & 0x00FF_FFFF);
+                            }
+                        }
                     }
                 }
             });
@@ -1365,40 +1458,54 @@ fn mix_argb(a: u32, b: u32, f: u32) -> u32 {
     rb | gg
 }
 
+/// All four channels of `a` times `f`/256.
+#[inline]
+fn scale_argb(a: u32, f: u32) -> u32 {
+    let rb = (((a & 0x00FF_00FF) * f) >> 8) & 0x00FF_00FF;
+    let ag = (((a >> 8) & 0x00FF_00FF) * f) & 0xFF00_FF00;
+    rb | ag
+}
+
 unsafe fn rings(c: &mut Ctx, layers: &Layers) {
-    let (cr, s) = (c.cr, c.s);
-    let (w, h) = (c.w, c.h);
     let closing = c.closing_t();
     let tau = std::f64::consts::TAU;
     let (Some(map), Some(turned)) = (layers.rings.as_ref(), layers.turned) else { return };
-    let turns = c.fx.ring_turns(s.now);
+    let turns = c.fx.ring_turns(c.s.now);
     // How far the rings are from lining up (radians), the furthest one.
     let off = turns.iter().map(|a| { let r = a.rem_euclid(tau); r.min(tau - r) }).fold(0.0, f64::max);
+    // Fine seams between the rings, gone once the picture is whole again.
+    let seam = if closing.is_some() { (off / 0.35).min(1.0) } else { 1.0 };
+    let seam = if seam > 0.01 { seam } else { 0.0 };
     unsafe {
         if off < 0.0005 {
             c.paint_surface(layers.wall, 1.0);
+            if seam > 0.0 {
+                c.paint_surface(map.seams, seam);
+            }
         } else {
+            // Only the rings that turned since the last frame (a key turns one) are drawn again.
+            // `turned_at`: each ring's turn and the seams as last drawn, then 1 when the cache
+            // missed that drawing (it went straight to the screen).
             let mut last = layers.turned_at.borrow_mut();
-            if last.len() != turns.len() || last.iter().zip(&turns).any(|(a, b)| (a - b).abs() > 1e-4) {
-                raster_rings(turned, layers.wall, map, &turns);
-                *last = turns.clone();
+            let known = last.len() == turns.len() + 2;
+            let seams_changed = known && (last[turns.len()] - seam).abs() > 1e-3;
+            let moved: Vec<bool> = turns.iter().enumerate().map(|(i, t)| !known || seams_changed || (last[i] - t).abs() > 1e-4).collect();
+            let target = cb::cairo_get_target(c.cr);
+            let same_size = |a: *mut CairoSurface, b: *mut CairoSurface| cb::cairo_image_surface_get_width(a) == cb::cairo_image_surface_get_width(b) && cb::cairo_image_surface_get_height(a) == cb::cairo_image_surface_get_height(b);
+            if known && moved.iter().all(|&m| m) && same_size(turned, target) {
+                // Every ring moves (unlocking): drawn straight onto the screen's image, not
+                // into the cache and then copied.
+                raster_rings(target, layers.wall, map, &turns, &moved, seam);
+                *last = turns.iter().copied().chain([seam, 1.0]).collect();
+            } else {
+                let stale = !known || last[turns.len() + 1] > 0.0;
+                let dirty: Vec<bool> = moved.iter().map(|&m| m || stale).collect();
+                if dirty.iter().any(|&d| d) {
+                    raster_rings(turned, layers.wall, map, &turns, &dirty, seam);
+                    *last = turns.iter().copied().chain([seam, 0.0]).collect();
+                }
+                c.paint_surface(turned, 1.0);
             }
-            c.paint_surface(turned, 1.0);
-        }
-        // Fine seams between the rings, gone once the picture is whole again.
-        let seam = if closing.is_some() { (off / 0.35).min(1.0) } else { 1.0 };
-        if seam > 0.01 {
-            cb::cairo_new_path(cr);
-            for i in 0..RINGS - 1 {
-                cb::cairo_new_sub_path(cr);
-                cb::cairo_arc(cr, w / 2.0, h / 2.0, map.radius(i), 0.0, tau);
-            }
-            cb::cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45 * seam);
-            cb::cairo_set_line_width(cr, c.px(3.0).max(1.5));
-            cb::cairo_stroke_preserve(cr);
-            cb::cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.12 * seam);
-            cb::cairo_set_line_width(cr, c.px(1.0).max(0.75));
-            cb::cairo_stroke(cr);
         }
     }
     let ink = alpha(WHITE, text_fade(closing));
@@ -1470,16 +1577,21 @@ fn falloff(t: f32) -> f32 {
 /// costs far more than a frame). With `lit` (the wallpaper as the lights show it) each pixel moves
 /// toward it as far as the light reaches; without (a video plays underneath) the night opens
 /// there instead, a little warm.
-unsafe fn raster_lights(dst: *mut CairoSurface, map: &LightMap, lit: Option<*mut CairoSurface>) {
+///
+/// With `under` (the same size as `dst`) the pixels start from it instead of from `dst`: the
+/// picture under the lights is not copied in first.
+unsafe fn raster_lights(dst: *mut CairoSurface, map: &LightMap, lit: Option<*mut CairoSurface>, under: Option<*mut CairoSurface>) {
     let size = |s: *mut CairoSurface| unsafe { (cb::cairo_image_surface_get_width(s) as usize, cb::cairo_image_surface_get_height(s) as usize, cb::cairo_image_surface_get_stride(s) as usize / 4) };
     let (w, h, stride) = size(dst);
     let (mw, mh, mstride, lights) = (map.w, map.h, map.w, &map.a);
     unsafe { cb::cairo_surface_flush(dst) };
     let out = unsafe { std::slice::from_raw_parts_mut(cb::cairo_image_surface_get_data(dst) as *mut u32, stride * h) };
-    let lit = lit.filter(|s| size(*s).0 == w && size(*s).1 == h).map(|s| unsafe {
+    let pixels = |s: *mut CairoSurface| unsafe {
         cb::cairo_surface_flush(s);
         (std::slice::from_raw_parts(cb::cairo_image_surface_get_data(s) as *const u32, size(s).2 * h), size(s).2)
-    });
+    };
+    let lit = lit.filter(|s| size(*s).0 == w && size(*s).1 == h).map(pixels);
+    let under = under.filter(|s| size(*s).0 == w && size(*s).1 == h).map(pixels);
     // Where each column and row samples the map: the two neighbours and the weight (of 256).
     let axis = |n: usize, m: usize| -> Vec<(usize, usize, u32)> {
         (0..n)
@@ -1497,7 +1609,7 @@ unsafe fn raster_lights(dst: *mut CairoSurface, map: &LightMap, lit: Option<*mut
     let band = h.div_ceil(threads);
     std::thread::scope(|scope| {
         for (k, chunk) in out.chunks_mut(band * stride).enumerate() {
-            let (cols, rows, lit) = (&cols, &rows, &lit);
+            let (cols, rows, lit, under) = (&cols, &rows, &lit, &under);
             scope.spawn(move || {
                 for (j, line) in chunk.chunks_mut(stride).enumerate() {
                     let y = k * band + j;
@@ -1506,6 +1618,9 @@ unsafe fn raster_lights(dst: *mut CairoSurface, map: &LightMap, lit: Option<*mut
                     }
                     let (y0, y1, fy) = rows[y];
                     let (r0, r1) = (&lights[y0 * mstride..y0 * mstride + mw], &lights[y1 * mstride..y1 * mstride + mw]);
+                    if let Some((src, sstride)) = under {
+                        line[..w].copy_from_slice(&src[y * sstride..y * sstride + w]);
+                    }
                     for (x, p) in line[..w].iter_mut().enumerate() {
                         let (x0, x1, fx) = cols[x];
                         let top = r0[x0] as u32 * (256 - fx) + r0[x1] as u32 * fx;
@@ -1541,9 +1656,6 @@ unsafe fn fireflies(c: &mut Ctx, layers: &Layers) {
     let closing = c.closing_t();
     let flies = c.fx.splashes.len().saturating_sub(MAX_FIREFLIES);
     unsafe {
-        if let Some(b) = layers.base {
-            c.paint_surface(b, 1.0);
-        }
         let mut glows = Vec::new();
         for (i, sp) in c.fx.splashes.iter().enumerate().skip(flies) {
             let (age, g) = (sp.age(s.now), sp.grow.value(s.now).clamp(0.0, 1.2));
@@ -1577,10 +1689,22 @@ unsafe fn fireflies(c: &mut Ctx, layers: &Layers) {
         // Each firefly lights the wallpaper around it: every light (a soft disc) goes into one
         // small light map, which then lights the wallpaper (or opens the night over a video) in a
         // single pass.
-        if day < 1.0 && !glows.is_empty() {
+        let video = c.l.video.is_some();
+        let target = cb::cairo_get_target(cr);
+        // The lights pass starts from the night picture itself (no copy first) when that is
+        // the size of the image drawn on.
+        let lights = day < 1.0 && !glows.is_empty();
+        let direct = lights && !video && layers.base.is_some_and(|b| {
+            cb::cairo_image_surface_get_width(b) == cb::cairo_image_surface_get_width(target) && cb::cairo_image_surface_get_height(b) == cb::cairo_image_surface_get_height(target)
+        });
+        if !direct {
+            if let Some(b) = layers.base {
+                c.paint_surface(b, 1.0);
+            }
+        }
+        if lights {
             let map = light_map(w, h, &glows);
-            let video = c.l.video.is_some();
-            raster_lights(cb::cairo_get_target(cr), &map, if video { None } else { Some(layers.vivid.unwrap_or(layers.wall)) });
+            raster_lights(target, &map, if video { None } else { Some(layers.vivid.unwrap_or(layers.wall)) }, if direct { layers.base } else { None });
         }
         if day > 0.0 {
             c.reveal_wallpaper(layers, day);
@@ -1636,8 +1760,7 @@ unsafe fn raster_dots(s: *mut CairoSurface, d: &Dots, merge: f64) {
                         let (c, r0) = d.dot[row * d.cols + col];
                         let r = r0 + (full - r0) * merge;
                         let cx = (col as f64 + 0.5) * d.cell;
-                        let colour = [c.0, c.1, c.2].map(|v| v * 255.0);
-                        let solid = 0xFF00_0000 | (colour[0].round() as u32) << 16 | (colour[1].round() as u32) << 8 | colour[2].round() as u32;
+                        let solid = 0xFF00_0000 | ((c.0 * 255.0).round() as u32) << 16 | ((c.1 * 255.0).round() as u32) << 8 | (c.2 * 255.0).round() as u32;
                         // Pixels this far in are fully covered; only the rim needs blending.
                         let (inner, outer) = ((r - 0.5).max(0.0).powi(2), (r + 0.5).powi(2));
                         let py0 = ((cy - r - 1.0).floor().max(y0 as f64)) as usize;
@@ -1651,7 +1774,29 @@ unsafe fn raster_dots(s: *mut CairoSurface, d: &Dots, merge: f64) {
                         for py in py0..py1 {
                             let dy = py as f64 + 0.5 - cy;
                             let line = &mut rows[(py - y0) * stride + px0..(py - y0) * stride + px1];
-                            for (px, p) in (px0..).zip(line.iter_mut()) {
+                            // The middle of the row, a pixel short of the rim on each side, is
+                            // certainly covered: filled at once, only the rest is tested.
+                            let mut solid_run = 0..0;
+                            if dy * dy < inner {
+                                let half = (inner - dy * dy).sqrt();
+                                let lo = ((cx - half - 0.5).ceil() + 1.0).max(px0 as f64) as usize;
+                                let hi = ((cx + half - 0.5).floor() - 1.0).min(px1 as f64 - 1.0);
+                                if hi >= lo as f64 {
+                                    solid_run = lo - px0..hi as usize + 1 - px0;
+                                    line[solid_run.clone()].fill(solid);
+                                }
+                            }
+                            // Outside the outer circle's span nothing is touched.
+                            if dy * dy >= outer {
+                                continue;
+                            }
+                            let half = (outer - dy * dy).sqrt();
+                            let span = |x: f64| (x.max(px0 as f64) as usize).min(px1) - px0;
+                            let (a, b) = (span((cx - half - 0.5).floor() - 1.0), span((cx + half - 0.5).ceil() + 2.0));
+                            for (i, (px, p)) in (px0 + a..).zip(line[a..b.max(a)].iter_mut()).enumerate() {
+                                if solid_run.contains(&(i + a)) {
+                                    continue;
+                                }
                                 let dx = px as f64 + 0.5 - cx;
                                 let d2 = dx * dx + dy * dy;
                                 if d2 >= outer {
@@ -1662,9 +1807,7 @@ unsafe fn raster_dots(s: *mut CairoSurface, d: &Dots, merge: f64) {
                                     continue;
                                 }
                                 let cover = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0);
-                                let old = [(*p >> 16) & 255, (*p >> 8) & 255, *p & 255].map(|v| v as f64);
-                                let mix = |i: usize| (old[i] + (colour[i] - old[i]) * cover).round() as u32;
-                                *p = 0xFF00_0000 | mix(0) << 16 | mix(1) << 8 | mix(2);
+                                *p = 0xFF00_0000 | mix_argb(*p, solid, (cover * 256.0) as u32);
                             }
                         }
                     }
@@ -1673,6 +1816,39 @@ unsafe fn raster_dots(s: *mut CairoSurface, d: &Dots, merge: f64) {
         }
     });
     unsafe { cb::cairo_surface_mark_dirty(s) };
+}
+
+/// `dst` = `a` mixed `f` (0 to 1) of the way to `b`, opaque, in bands on several threads (a
+/// full-screen `cairo_paint_with_alpha` takes several times longer).
+unsafe fn mix_surfaces(dst: *mut CairoSurface, a: *mut CairoSurface, b: *mut CairoSurface, f: f64) {
+    let (w, h) = unsafe { (cb::cairo_image_surface_get_width(dst) as usize, cb::cairo_image_surface_get_height(dst) as usize) };
+    let rows_of = |s: *mut CairoSurface| unsafe {
+        cb::cairo_surface_flush(s);
+        let stride = cb::cairo_image_surface_get_stride(s) as usize / 4;
+        (cb::cairo_image_surface_get_data(s) as *mut u32, stride)
+    };
+    let ((pa, sa), (pb, sb), (pd, sd)) = (rows_of(a), rows_of(b), rows_of(dst));
+    let (a, b) = unsafe { (std::slice::from_raw_parts(pa as *const u32, sa * h), std::slice::from_raw_parts(pb as *const u32, sb * h)) };
+    let out = unsafe { std::slice::from_raw_parts_mut(pd, sd * h) };
+    let f = (f.clamp(0.0, 1.0) * 256.0) as u32;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let band = h.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (k, rows) in out.chunks_mut(band * sd).enumerate() {
+            scope.spawn(move || {
+                for (r, line) in rows.chunks_mut(sd).enumerate() {
+                    let y = k * band + r;
+                    if y >= h {
+                        break;
+                    }
+                    for ((p, &x), &z) in line[..w].iter_mut().zip(&a[y * sa..y * sa + w]).zip(&b[y * sb..y * sb + w]) {
+                        *p = 0xFF00_0000 | mix_argb(x, z, f);
+                    }
+                }
+            });
+        }
+    });
+    unsafe { cb::cairo_surface_mark_dirty(dst) };
 }
 
 unsafe fn halftone(c: &mut Ctx, layers: &Layers) {
@@ -1693,15 +1869,28 @@ unsafe fn halftone(c: &mut Ctx, layers: &Layers) {
     let a = c.fx.shudder(s.now);
     let dx = if a > 0.0 { c.px(16.0) * (a * std::f64::consts::TAU * 7.0).sin() * (-a * 7.0).exp() } else { 0.0 };
     unsafe {
-        let shown = match layers.merged {
+        // The dots as swollen now (`swell`: how far, -1 for the unswollen screen).
+        let (dots_drawn, swell) = match layers.merged {
             Some(m) if merge >= 0.002 => {
                 if (layers.merged_at.get() - merge).abs() > 0.001 || layers.merged_at.get().is_nan() {
                     raster_dots(m, d, merge);
                     layers.merged_at.set(merge);
                 }
-                m
+                (m, layers.merged_at.get())
             }
-            _ => base,
+            _ => (base, -1.0),
+        };
+        // The picture coming through, mixed once per change rather than painted every frame.
+        let shown = match layers.cleared {
+            Some(out) if clear > 0.0 => {
+                let (at_clear, at_swell) = layers.cleared_at.get();
+                if (at_clear - clear).abs() > 0.001 || at_swell != swell || at_clear.is_nan() {
+                    mix_surfaces(out, dots_drawn, layers.wall, clear);
+                    layers.cleared_at.set((clear, swell));
+                }
+                out
+            }
+            _ => dots_drawn,
         };
         let dots = |dx: f64| {
             cb::cairo_set_source_surface(cr, shown, dx, 0.0);
@@ -1715,10 +1904,6 @@ unsafe fn halftone(c: &mut Ctx, layers: &Layers) {
                 cb::cairo_paint(cr);
             }
             dots(dx);
-            if clear > 0.0 {
-                cb::cairo_set_source_surface(cr, layers.wall, dx, 0.0);
-                cb::cairo_paint_with_alpha(cr, clear);
-            }
         }
     }
     let ink = alpha(WHITE, text_fade(closing));
@@ -1935,10 +2120,31 @@ mod tests {
         for (w, h) in [(2560, 1440), (1920, 1080), (1366, 768), (1001, 613), (64, 37)] {
             let layers = Layers::render(&l, w, h);
             let turns: Vec<f64> = (0..RINGS).map(|i| i as f64 * 0.7 - 2.0).collect();
+            let (turned, map) = (layers.turned.unwrap(), layers.rings.as_ref().unwrap());
+            // Once before timing: the first pass also faults the new surface's pages in.
+            unsafe { raster_rings(turned, layers.wall, map, &turns, &[true; RINGS], 1.0) };
             let t = Instant::now();
-            unsafe { raster_rings(layers.turned.unwrap(), layers.wall, layers.rings.as_ref().unwrap(), &turns) };
+            unsafe { raster_rings(turned, layers.wall, map, &turns, &[true; RINGS], 1.0) };
+            let all_ms = t.elapsed().as_secs_f64() * 1000.0;
+            // One ring turned again matches the whole picture drawn afresh with that turn.
+            let mut moved = turns.clone();
+            moved[RINGS / 2] += 0.3;
+            let mut one = [false; RINGS];
+            one[RINGS / 2] = true;
+            let t = Instant::now();
+            unsafe { raster_rings(turned, layers.wall, map, &moved, &one, 1.0) };
+            let one_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let fresh = unsafe { cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h) };
+            unsafe { raster_rings(fresh, layers.wall, map, &moved, &[true; RINGS], 1.0) };
+            let pixels = |s: *mut CairoSurface| unsafe {
+                cb::cairo_surface_flush(s);
+                let n = cb::cairo_image_surface_get_stride(s) as usize * h as usize;
+                std::slice::from_raw_parts(cb::cairo_image_surface_get_data(s), n).to_vec()
+            };
+            assert!(pixels(turned) == pixels(fresh), "{w}x{h}: one ring redrawn differs from all redrawn");
+            unsafe { cb::cairo_surface_destroy(fresh) };
             if std::env::var("PRISM_LOCK_RENDER_DIR").is_ok() {
-                println!("rings raster {w}x{h} {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+                println!("rings raster {w}x{h} all {all_ms:.1} ms, one ring {one_ms:.1} ms");
             }
         }
     }

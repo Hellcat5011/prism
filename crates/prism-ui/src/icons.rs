@@ -300,8 +300,49 @@ fn parse_index(text: &str) -> Vec<(String, DirInfo)> {
         .collect()
 }
 
-/// Follow gsettings; rebuild and notify on change. Restarts the monitor if it dies.
+/// Follow the icon theme; rebuild and notify on change. dconf announces every change on the
+/// session bus, so no `gsettings monitor` process has to stay running; without that signal
+/// (no session bus, another GSettings backend) the monitor is used instead.
 fn watch(on_change: impl Fn()) {
+    if !watch_dconf(&on_change) {
+        watch_gsettings(&on_change);
+    }
+}
+
+/// The key as dconf names it.
+const ICON_THEME_KEY: &str = "/org/gnome/desktop/interface/icon-theme";
+
+/// Whether a dconf change of `prefix` + each of `changes` (a key, or a directory reset) can
+/// touch the icon theme.
+fn touches_icon_theme(prefix: &str, changes: &[String]) -> bool {
+    changes.iter().any(|c| ICON_THEME_KEY.starts_with(&format!("{prefix}{c}")))
+}
+
+/// False when dconf's signal cannot be followed (the caller falls back to the monitor).
+fn watch_dconf(on_change: &impl Fn()) -> bool {
+    let Ok(conn) = zbus::blocking::Connection::session() else { return false };
+    let Ok(rule) = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface("ca.desrt.dconf.Writer").and_then(|b| b.member("Notify")).map(|b| b.build()) else {
+        return false;
+    };
+    let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(64)) else { return false };
+    let mut theme = current_theme_name();
+    for msg in iter.flatten() {
+        let Ok((prefix, changes, _tag)) = msg.body().deserialize::<(String, Vec<String>, String)>() else { continue };
+        if !touches_icon_theme(&prefix, &changes) {
+            continue;
+        }
+        let now = current_theme_name();
+        if now != theme {
+            theme = now;
+            rebuild();
+            on_change();
+        }
+    }
+    true
+}
+
+/// Follow `gsettings monitor`; restarts it if it dies.
+fn watch_gsettings(on_change: &impl Fn()) {
     use std::io::{BufRead, BufReader};
     loop {
         let child = std::process::Command::new("gsettings")
@@ -337,6 +378,16 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(theme.dirs.len(), 1);
         assert!(theme.icons.contains_key("local-app"));
+    }
+
+    #[test]
+    fn dconf_changes_that_touch_the_icon_theme() {
+        let one = |p: &str, c: &[&str]| touches_icon_theme(p, &c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(one("/org/gnome/desktop/interface/icon-theme", &[""]));
+        assert!(one("/org/gnome/desktop/interface/", &["gtk-theme", "icon-theme"]));
+        assert!(one("/org/gnome/desktop/", &[""]));
+        assert!(!one("/org/gnome/desktop/interface/", &["gtk-theme"]));
+        assert!(!one("/org/gnome/desktop/interface/icon-theme-extra", &[""]));
     }
 
     #[test]

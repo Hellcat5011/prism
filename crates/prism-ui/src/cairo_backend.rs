@@ -176,7 +176,8 @@ struct ImageKey {
     preserve_aspect: bool,
 }
 
-struct CachedSurface(*mut CairoSurface);
+/// A decoded image (null = the file could not be read) and when it was last drawn.
+struct CachedSurface(*mut CairoSurface, std::cell::Cell<std::time::Instant>);
 
 impl Drop for CachedSurface {
     fn drop(&mut self) {
@@ -278,8 +279,17 @@ fn cache_insert(key: ImageKey, surface: *mut CairoSurface) {
                 c.clear();
             }
         }
-        c.insert(key, CachedSurface(surface));
+        c.insert(key, CachedSurface(surface, std::cell::Cell::new(std::time::Instant::now())));
     });
+}
+
+/// After the last card closes: drop the pictures (not icons) nothing has drawn for a while, the
+/// thumbnails and previews of cards that are gone, and give freed memory back to the system.
+/// What the desktop still shows was drawn recently or decodes again on its next draw.
+pub fn trim_image_cache() {
+    const UNUSED: std::time::Duration = std::time::Duration::from_secs(10);
+    IMAGE_CACHE.with(|c| c.borrow_mut().retain(|k, s| (k.w as i64) * (k.h as i64) <= SMALL_IMAGE_PX || s.1.get().elapsed() < UNUSED));
+    unsafe { libc::malloc_trim(0) };
 }
 
 // ── Off-thread decoding ──────────────────────────────────────────────────
@@ -290,6 +300,8 @@ const SYNC_DECODE_MAX: u64 = 256 * 1024;
 type DoneQueue = std::sync::Mutex<Vec<(ImageKey, Option<Decoded>)>>;
 static DECODE_DONE: DoneQueue = std::sync::Mutex::new(Vec::new());
 static DECODE_JOBS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<ImageKey>>> = std::sync::OnceLock::new();
+/// Icons have their own worker, so they never wait behind a wallpaper or a photo.
+static ICON_JOBS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<ImageKey>>> = std::sync::OnceLock::new();
 static IMAGES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
@@ -299,9 +311,9 @@ thread_local! {
 /// Start the image decode worker; it wakes the run loop through `waker` when an image is ready.
 /// Until this is called (standalone tools, tests) every image decodes synchronously.
 pub fn start_image_decoder(waker: crate::waker::Waker) {
-    DECODE_JOBS.get_or_init(|| {
+    let worker = |name: &str, waker: crate::waker::Waker| {
         let (tx, rx) = std::sync::mpsc::channel::<ImageKey>();
-        let _ = std::thread::Builder::new().name("prism-img-decode".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
             for key in rx {
                 let d = decode_key(key.clone());
                 DECODE_DONE.lock().unwrap_or_else(|e| e.into_inner()).push((key, d));
@@ -309,7 +321,9 @@ pub fn start_image_decoder(waker: crate::waker::Waker) {
             }
         });
         std::sync::Mutex::new(tx)
-    });
+    };
+    DECODE_JOBS.get_or_init(|| worker("prism-img-decode", waker.clone()));
+    ICON_JOBS.get_or_init(|| worker("prism-icon-decode", waker));
 }
 
 /// Move finished decodes into the cache (UI thread, once per loop turn). True when any arrived:
@@ -336,8 +350,8 @@ pub fn images_generation() -> u64 {
 }
 
 /// Queue `key` for the worker. False when there is no worker (decode synchronously instead).
-fn decode_async(key: &ImageKey) -> bool {
-    let Some(jobs) = DECODE_JOBS.get() else { return false };
+fn decode_async(key: &ImageKey, icon: bool) -> bool {
+    let Some(jobs) = (if icon { ICON_JOBS.get() } else { DECODE_JOBS.get() }) else { return false };
     if DECODE_PENDING.with(|p| p.borrow_mut().insert(key.clone())) {
         let _ = jobs.lock().unwrap_or_else(|e| e.into_inner()).send(key.clone());
     }
@@ -349,19 +363,45 @@ fn decode_async(key: &ImageKey) -> bool {
 /// file is decoded off the UI thread: None until it is ready, and the caller is asked to keep
 /// drawing (`ui::keep_animating`; desktop widgets and toasts follow `images_generation`).
 pub fn cached_image(path: &str, w: i32, h: i32, preserve_aspect: bool) -> Option<*mut CairoSurface> {
-    lookup_image(path, w, h, preserve_aspect, true)
+    lookup_image(path, w, h, preserve_aspect, Decode::LargeLater)
 }
 
-fn lookup_image(path: &str, w: i32, h: i32, preserve_aspect: bool, allow_async: bool) -> Option<*mut CairoSurface> {
+/// `cached_image` for icons in cards: one not decoded yet is decoded on the icon worker and
+/// is drawn from the next frame on (the card keeps drawing until then). gdk-pixbuf decodes
+/// through glycin, whose loader can take tens of milliseconds to start: never inside a frame.
+pub fn cached_icon(path: &str, w: i32, h: i32, preserve_aspect: bool) -> Option<*mut CairoSurface> {
+    lookup_image(path, w, h, preserve_aspect, Decode::Later)
+}
+
+/// Where an image missing from the cache is decoded.
+#[derive(Clone, Copy, PartialEq)]
+enum Decode {
+    /// Here, before returning.
+    Now,
+    /// On the worker when the file is large, else here.
+    LargeLater,
+    /// On the icon worker.
+    Later,
+}
+
+fn lookup_image(path: &str, w: i32, h: i32, preserve_aspect: bool, decode: Decode) -> Option<*mut CairoSurface> {
     // Only regular files: a FIFO or device would block or never end inside a draw.
     let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let mtime = Some(meta.modified().ok()?);
     let key = ImageKey { path: path.to_string(), mtime, w, h, preserve_aspect };
 
-    if let Some(hit) = IMAGE_CACHE.with(|c| c.borrow().get(&key).map(|s| s.0)) {
+    if let Some(hit) = IMAGE_CACHE.with(|c| c.borrow().get(&key).map(|s| {
+        s.1.set(std::time::Instant::now());
+        s.0
+    })) {
         return if hit.is_null() { None } else { Some(hit) };
     }
-    if allow_async && meta.len() > SYNC_DECODE_MAX && decode_async(&key) {
+    let later = match decode {
+        Decode::Now => false,
+        Decode::LargeLater => meta.len() > SYNC_DECODE_MAX && decode_async(&key, false),
+        Decode::Later => decode_async(&key, true),
+    };
+    if later {
         crate::ui::keep_animating();
         return None;
     }
@@ -381,7 +421,7 @@ fn lookup_image(path: &str, w: i32, h: i32, preserve_aspect: bool, allow_async: 
 /// the cache is cleared, and the caller releases it with `cairo_surface_destroy`.
 /// Always synchronous: callers keep the result instead of drawing again.
 pub fn owned_image(path: &str, w: i32, h: i32, preserve_aspect: bool) -> Option<*mut CairoSurface> {
-    lookup_image(path, w, h, preserve_aspect, false).map(|s| unsafe { cairo_surface_reference(s) })
+    lookup_image(path, w, h, preserve_aspect, Decode::Now).map(|s| unsafe { cairo_surface_reference(s) })
 }
 
 /// Decode `path` scaled to *cover* (w, h) keeping its aspect ratio (QML PreserveAspectCrop);
@@ -463,6 +503,7 @@ pub fn image_size(img: *mut CairoSurface) -> (f64, f64) {
 pub const CAIRO_OPERATOR_CLEAR: i32 = 0;
 pub const CAIRO_OPERATOR_DEST_OUT: i32 = 9;
 pub const CAIRO_FILTER_BILINEAR: i32 = 4;
+pub const CAIRO_FILTER_FAST: i32 = 0;
 
 thread_local! {
     static GLOBAL_FONT: std::cell::RefCell<String> = std::cell::RefCell::new(String::from("Inter, Sans"));

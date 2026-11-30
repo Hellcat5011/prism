@@ -15,7 +15,7 @@ use prism_common::{Config, Theme};
 
 use crate::cairo_backend::{self as cb, Cairo};
 use crate::desktop::layout::Rect;
-use crate::launcher::{draw_icon, draw_query, search_icon, Effect, Query, DOWN, ENTER, ESC, MOUSE_READY, PGDN, PGUP, UP};
+use crate::launcher::{draw_icon_soon, draw_query, search_icon, Effect, Query, DOWN, ENTER, ESC, MOUSE_READY, PGDN, PGUP, UP};
 use crate::ui::{Glide, Scroller, SpringValue, Style};
 use crate::waker::Waker;
 
@@ -462,7 +462,7 @@ impl SpotlightView {
             Kind::App(_) => "application-x-executable",
             Kind::Answer(_) => "system-search",
         };
-        draw_icon(cr, &item.icon, fallback, row.x + 12.0, row.y + 11.0, 28.0);
+        draw_icon_soon(cr, &item.icon, fallback, row.x + 12.0, row.y + 11.0, 28.0);
         let tx = row.x + 12.0 + 28.0 + 12.0;
         let mut right = row.x + row.w - 12.0;
         if i == self.selected {

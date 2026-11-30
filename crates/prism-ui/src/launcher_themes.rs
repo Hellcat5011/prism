@@ -407,7 +407,7 @@ fn icon(cr: *mut Cairo, app: &DesktopApp, x: f64, y: f64, size: f64, alpha: f64)
     if crate::icons::lookup(name, size.round() as u32).is_none() {
         monogram(cr, app, x, y, size, alpha);
     } else if alpha >= 0.999 {
-        launcher::draw_icon(cr, name, "application-x-executable", x, y, size);
+        launcher::draw_icon_soon(cr, name, "application-x-executable", x, y, size);
     } else if alpha > 0.004 {
         unsafe {
             cb::cairo_save(cr);
@@ -415,7 +415,7 @@ fn icon(cr: *mut Cairo, app: &DesktopApp, x: f64, y: f64, size: f64, alpha: f64)
             cb::cairo_clip(cr);
             cb::cairo_push_group(cr);
         }
-        launcher::draw_icon(cr, name, "application-x-executable", x, y, size);
+        launcher::draw_icon_soon(cr, name, "application-x-executable", x, y, size);
         unsafe {
             cb::cairo_pop_group_to_source(cr);
             cb::cairo_paint_with_alpha(cr, alpha);
@@ -955,7 +955,6 @@ const DECK_AHEAD: i64 = 8;
 /// Time after opening before spare faces are prepared, so the entrance stays smooth.
 const DECK_SETTLE: Duration = Duration::from_millis(500);
 const DECK_BAR_MARGIN: f64 = 28.0;
-const CAIRO_FILTER_FAST: i32 = 0;
 
 /// The part of the screen a card held at `pose` certainly covers, around its centre: half width
 /// and half height of the largest upright box inside it.
@@ -1015,7 +1014,7 @@ impl Sprite {
             cb::cairo_save(cr);
             cb::cairo_scale(cr, 1.0 / k, 1.0 / k);
             cb::cairo_set_source_surface(cr, self.0, -(w * k).ceil() / 2.0, -(h * k).ceil() / 2.0);
-            cb::cairo_pattern_set_filter(cb::cairo_get_source(cr), if rough { CAIRO_FILTER_FAST } else { cb::CAIRO_FILTER_BILINEAR });
+            cb::cairo_pattern_set_filter(cb::cairo_get_source(cr), if rough { cb::CAIRO_FILTER_FAST } else { cb::CAIRO_FILTER_BILINEAR });
             cb::cairo_paint_with_alpha(cr, alpha);
             cb::cairo_restore(cr);
         }
@@ -1591,7 +1590,7 @@ impl PixelArt {
             let sprite = Sprite::new(a, a, 1.0, |c| {
                 let name = icon_name(app);
                 if crate::icons::lookup(name, art).is_some() {
-                    launcher::draw_icon(c, name, "application-x-executable", 0.0, 0.0, a);
+                    launcher::draw_icon_soon(c, name, "application-x-executable", 0.0, 0.0, a);
                 } else {
                     monogram(c, app, 0.0, 0.0, a, 1.0);
                 }

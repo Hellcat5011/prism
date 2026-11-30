@@ -634,11 +634,20 @@ impl WallpaperView {
                     let box_w = w + 2.0 * sh;
                     let s = (box_w / iw).max(h / ih);
                     let alpha = (t.elapsed().as_secs_f64() * 1000.0 / crate::ui::ANIM_MED_MS).min(1.0);
+                    // Thumbnails are decoded at the slice's height: at 1:1 on whole pixels the
+                    // picture is copied, not filtered (most of a frame's time while they fade in).
+                    let one = (s - 1.0).abs() < 0.002;
+                    let s = if one { 1.0 } else { s };
+                    let (tx, ty) = (x - sh + (box_w - iw * s) / 2.0, top + (h - ih * s) / 2.0);
                     unsafe {
-                        cairo_translate(cr, x - sh + (box_w - iw * s) / 2.0, top + (h - ih * s) / 2.0);
-                        cairo_scale(cr, s, s);
+                        if one {
+                            cairo_translate(cr, tx.round(), ty.round());
+                        } else {
+                            cairo_translate(cr, tx, ty);
+                            cairo_scale(cr, s, s);
+                        }
                         cairo_set_source_surface(cr, *img, 0.0, 0.0);
-                        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+                        cairo_pattern_set_filter(cairo_get_source(cr), if one { CAIRO_FILTER_FAST } else { CAIRO_FILTER_BILINEAR });
                         cairo_paint_with_alpha(cr, alpha);
                     }
                     // The selected filter, large, on the wallpaper being applied.

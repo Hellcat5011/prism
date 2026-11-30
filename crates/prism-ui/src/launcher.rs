@@ -258,9 +258,21 @@ pub fn text_index_at(text: &str, caret: usize, font: &str, x: f64, w: f64, px: f
 
 /// Themed icon at (x, y) in a `size` box; falls back to `fallback`.
 pub fn draw_icon(cr: *mut Cairo, name: &str, fallback: &str, x: f64, y: f64, size: f64) {
+    paint_icon(cr, name, fallback, x, y, size, cb::cached_image);
+}
+
+/// `draw_icon` for cards: an icon not decoded yet appears from a later frame instead of
+/// holding this one up (`cb::cached_icon`).
+pub fn draw_icon_soon(cr: *mut Cairo, name: &str, fallback: &str, x: f64, y: f64, size: f64) {
+    paint_icon(cr, name, fallback, x, y, size, cb::cached_icon);
+}
+
+type ImageFn = fn(&str, i32, i32, bool) -> Option<*mut cb::CairoSurface>;
+
+fn paint_icon(cr: *mut Cairo, name: &str, fallback: &str, x: f64, y: f64, size: f64, image: ImageFn) {
     let px = size.round() as u32;
     let path = [name, fallback].iter().filter(|n| !n.is_empty()).find_map(|n| crate::icons::lookup(n, px));
-    if let Some(img) = path.and_then(|p| cb::cached_image(&p.to_string_lossy(), px as i32, px as i32, true)) {
+    if let Some(img) = path.and_then(|p| image(&p.to_string_lossy(), px as i32, px as i32, true)) {
         let (w, h) = cb::image_size(img);
         unsafe {
             cb::cairo_set_source_surface(cr, img, x + (size - w) / 2.0, y + (size - h) / 2.0);
@@ -408,7 +420,7 @@ impl LauncherView {
             crate::ui::staggered(cr, i - first, row, || {
                 let app = &self.results[i];
                 let on = crate::ui::coverage(hy, hh, row.y, row.h);
-                draw_icon(cr, app.icon.as_deref().unwrap_or(""), "application-x-executable", row.x + 12.0, row.y + 11.0, 32.0);
+                draw_icon_soon(cr, app.icon.as_deref().unwrap_or(""), "application-x-executable", row.x + 12.0, row.y + 11.0, 32.0);
                 let tx = row.x + 12.0 + 32.0 + 12.0;
                 let right = row.x + row.w - 12.0;
                 let sub = app.generic_name.clone().unwrap_or_default();
