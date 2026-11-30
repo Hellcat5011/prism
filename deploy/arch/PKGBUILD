@@ -102,4 +102,5 @@ package() {
     install -Dm644 deploy/fonts/WaterBrush-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/WaterBrush-OFL.txt"
     install -Dm644 deploy/fonts/Baloo2-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/Baloo2-OFL.txt"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 docs/INSTALL.md "$pkgdir/usr/share/doc/$pkgname/docs/INSTALL.md"
 }

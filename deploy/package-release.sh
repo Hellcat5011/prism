@@ -44,6 +44,8 @@ cp "$REPO_DIR"/scripts/*.py "$REPO_DIR"/scripts/*.sh "$STAGE/scripts/"
 cp -r "$REPO_DIR/assets/logo" "$REPO_DIR/assets/wallpapers" "$STAGE/assets/"
 cp -r "$REPO_DIR/man" "$STAGE/"
 cp "$REPO_DIR/LICENSE" "$REPO_DIR/README.md" "$STAGE/"
+mkdir -p "$STAGE/docs"
+cp "$REPO_DIR/docs/INSTALL.md" "$STAGE/docs/"
 cat > "$STAGE/INSTALL.txt" <<EOF
 Prism $VERSION, prebuilt for Arch Linux ($ARCH).
 
