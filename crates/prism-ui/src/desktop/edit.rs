@@ -327,17 +327,7 @@ impl Edit {
                     let cal = CalState { year: now.year, month: now.month0, view: CalView::Days };
                     draw_calendar(cr, r.w, r.h, &p, &look, &cal, &now);
                 }
-                WidgetId::Mpris => {
-                    let v = MediaView {
-                        media: None,
-                        art: None,
-                        palette: MediaPalette::fallback(&look),
-                        wave_time: 0.0,
-                        wave_height: 0.0,
-                        position: 0.0,
-                    };
-                    draw_mpris(cr, r.w, r.h, &p, &look, &v);
-                }
+                WidgetId::Mpris => super::styles::draw_media_sample(cr, r.w, r.h, &p, &look),
                 WidgetId::Tray => {
                     let (_, vertical, _) = tray_rect(&p, self.tray_count, sw, sh);
                     draw_tray(cr, r.w, r.h, &p, &look, &[], &[], vertical, None, true);

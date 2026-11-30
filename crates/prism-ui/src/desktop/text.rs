@@ -172,6 +172,26 @@ pub fn wrapped(cr: *mut Cairo, text: &str, st: &TextStyle, width: f64, at: Optio
     }
 }
 
+/// `text` word-wrapped to `width` with its lines centred; returns its height. Draws with the
+/// block's left edge at `at` when given.
+pub fn wrapped_centered(cr: *mut Cairo, text: &str, st: &TextStyle, width: f64, at: Option<(f64, f64)>) -> f64 {
+    unsafe {
+        let layout = make_layout(cr, text, st, None);
+        pango_layout_set_width(layout, (width.max(1.0) * PANGO_SCALE) as i32);
+        pango_layout_set_wrap(layout, 2); // PANGO_WRAP_WORD_CHAR
+        pango_layout_set_alignment(layout, 1); // PANGO_ALIGN_CENTER
+        let (mut w, mut h) = (0, 0);
+        pango_layout_get_pixel_size(layout, &mut w, &mut h);
+        if let Some((x, y)) = at {
+            cairo_set_source_rgba(cr, st.color.0, st.color.1, st.color.2, st.color.3);
+            cairo_move_to(cr, x, y);
+            pango_cairo_show_layout(cr, layout);
+        }
+        g_object_unref(layout as *mut std::ffi::c_void);
+        h as f64
+    }
+}
+
 thread_local! {
     static BOLD_FACES: std::cell::RefCell<Option<std::collections::HashMap<String, bool>>> = const { std::cell::RefCell::new(None) };
 }

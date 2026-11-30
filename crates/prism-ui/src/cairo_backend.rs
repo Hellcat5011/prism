@@ -77,6 +77,7 @@ extern "C" {
     pub fn pango_layout_set_width(layout: *mut PangoLayout, width: i32);
     pub fn pango_layout_set_height(layout: *mut PangoLayout, height: i32);
     pub fn pango_layout_set_wrap(layout: *mut PangoLayout, wrap: i32);
+    pub fn pango_layout_set_alignment(layout: *mut PangoLayout, alignment: i32);
     pub fn pango_layout_set_ellipsize(layout: *mut PangoLayout, ellipsize: i32);
     pub fn pango_layout_get_pixel_size(layout: *mut PangoLayout, width: *mut i32, height: *mut i32);
     pub fn pango_font_description_from_string(str: *const c_char) -> *mut PangoFontDescription;
@@ -126,6 +127,7 @@ extern "C" {
     pub fn cairo_image_surface_get_stride(surface: *mut CairoSurface) -> i32;
     pub fn cairo_surface_flush(surface: *mut CairoSurface);
     pub fn cairo_surface_mark_dirty(surface: *mut CairoSurface);
+    pub fn cairo_pattern_set_extend(pattern: *mut c_void, extend: i32);
     pub fn cairo_rotate(cr: *mut Cairo, angle: f64);
     pub fn cairo_fill_preserve(cr: *mut Cairo);
     pub fn cairo_stroke_preserve(cr: *mut Cairo);

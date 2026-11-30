@@ -132,34 +132,7 @@ pub fn draw_preview(cr: *mut Cairo, id: WidgetId, style: &str, base: &WidgetPosi
         WidgetId::Timer => {
             draw_timer(cr, w, h, &p, look, &sample_timer(), None);
         }
-        WidgetId::Mpris => {
-            let media = super::dbus::MediaState {
-                bus_name: String::new(),
-                title: "Neon Rivers".into(),
-                artist: "The Glass Hours".into(),
-                album: String::new(),
-                url: String::new(),
-                art_path: None,
-                playing: true,
-                position_s: 5.0,
-                length_s: 214.0,
-                sampled_at: std::time::Instant::now(),
-            };
-            let view = super::widgets::MediaView { media: Some(&media), art: None, palette: super::widgets::MediaPalette::fallback(look), wave_time: 1.0, wave_height: 1.0, position: 5.0 };
-            let lyrics = crate::lyrics::sample();
-            let ly = super::media_looks::LyricView { lyrics: Some(&lyrics), note: "", line: Some(1), ease: 1.0 };
-            match style {
-                "karaoke" => {
-                    super::media_looks::draw_karaoke(cr, w, h, &p, look, &view, &ly);
-                }
-                "ambient" => {
-                    super::media_looks::draw_ambient(cr, w, h, &p, look, &view, &ly);
-                }
-                _ => {
-                    super::widgets::draw_mpris(cr, w, h, &p, look, &view);
-                }
-            }
-        }
+        WidgetId::Mpris => draw_media_sample(cr, w, h, &p, look),
         WidgetId::Weather => {
             // The real weather once it is known, else a made-up day.
             let real = crate::weather::snapshot();
@@ -171,6 +144,39 @@ pub fn draw_preview(cr: *mut Cairo, id: WidgetId, style: &str, base: &WidgetPosi
             draw_calendar(cr, w, h, &p, look, &cal, &now);
         }
         _ => {}
+    }
+}
+
+/// The Media Player in its style (`p.style`) with a made-up track and lyrics: the Settings
+/// preview and edit mode, so a style looks like itself while it is placed and sized.
+pub fn draw_media_sample(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look) {
+    let media = super::dbus::MediaState {
+        bus_name: String::new(),
+        title: "Neon Rivers".into(),
+        artist: "The Glass Hours".into(),
+        album: String::new(),
+        url: String::new(),
+        art_path: None,
+        playing: true,
+        position_s: 62.0,
+        length_s: 214.0,
+        sampled_at: std::time::Instant::now(),
+    };
+    let view = super::widgets::MediaView { media: Some(&media), art: None, palette: super::widgets::MediaPalette::fallback(look), wave_time: 1.0, wave_height: 1.0, position: 62.0 };
+    let lyrics = crate::lyrics::sample();
+    let ly = super::media_looks::LyricView { lyrics: Some(&lyrics), note: "", line: Some(1), ease: 1.0 };
+    match p.style.as_str() {
+        "karaoke" => {
+            let (_, c) = super::media_looks::draw_karaoke(cr, w, h, p, look, &view, &ly);
+            super::media_looks::draw_progress(cr, &p.style, c, look, &view);
+        }
+        "ambient" => {
+            let (_, c) = super::media_looks::draw_ambient(cr, w, h, p, look, &view, &ly);
+            super::media_looks::draw_progress(cr, &p.style, c, look, &view);
+        }
+        _ => {
+            super::widgets::draw_mpris(cr, w, h, p, look, &view);
+        }
     }
 }
 
@@ -253,3 +259,4 @@ mod render {
         }
     }
 }
+

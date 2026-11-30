@@ -89,6 +89,8 @@ pub enum DbusEvent {
 pub enum DbusCmd {
     /// MPRIS Player method: "PlayPause", "Next", "Previous".
     Media(&'static str),
+    /// Move the playing track to this many seconds in.
+    SetPosition(f64),
     TrayActivate { key: String, x: i32, y: i32 },
     TraySecondary { key: String, x: i32, y: i32 },
     TrayMenu { key: String },
@@ -602,6 +604,29 @@ impl Worker {
         self.emit(DbusEvent::Tray(visible));
     }
 
+    /// MPRIS SetPosition with the track's id; Seek by the difference for players without one.
+    fn set_position(&mut self, secs: f64) {
+        let Some(name) = self.media.as_ref().map(|m| m.bus_name.clone()) else { return };
+        let to = (secs * 1e6) as i64;
+        let track = self
+            .get_prop(&name, MPRIS_PATH, "org.mpris.MediaPlayer2.Player", "Metadata")
+            .and_then(|m| dict_get(&m, "mpris:trackid"))
+            .and_then(|v| match &v {
+                zbus::zvariant::Value::ObjectPath(p) => Some(p.to_string()),
+                zbus::zvariant::Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .and_then(|p| zbus::zvariant::OwnedObjectPath::try_from(p).ok());
+        let done = track.is_some_and(|t| {
+            self.conn.call_method(Some(name.as_str()), MPRIS_PATH, Some("org.mpris.MediaPlayer2.Player"), "SetPosition", &(t, to)).is_ok()
+        });
+        if !done {
+            let now = self.get_prop(&name, MPRIS_PATH, "org.mpris.MediaPlayer2.Player", "Position").and_then(|v| val_i64(&v)).unwrap_or(0);
+            let _ = self.conn.call_method(Some(name.as_str()), MPRIS_PATH, Some("org.mpris.MediaPlayer2.Player"), "Seek", &(to - now));
+        }
+        self.refresh_media();
+    }
+
     fn command(&mut self, cmd: DbusCmd) {
         match cmd {
             DbusCmd::Media(method) => {
@@ -615,6 +640,7 @@ impl Worker {
                     );
                 }
             }
+            DbusCmd::SetPosition(secs) => self.set_position(secs),
             DbusCmd::TrayActivate { key, x, y } => self.item_call(&key, "Activate", x, y),
             DbusCmd::TraySecondary { key, x, y } => self.item_call(&key, "SecondaryActivate", x, y),
             DbusCmd::TrayMenu { key } => {

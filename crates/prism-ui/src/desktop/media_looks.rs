@@ -5,10 +5,11 @@
 // line large in the middle and the lines around it smaller and fainter;
 // on each new line they glide up. Ambient: the cover blurred into a
 // backdrop, the current line large over it, title and artist below.
-// Without lyrics (none found, still looking, or lyrics off) both show the
-// track instead. The desktop redraws them when the next line is due and
-// once a second for the progress bar, at full rate only while a line
-// glides in (`Desk::draw_media_look`, `looks_tick`).
+// Long lines wrap. Without lyrics (none found, still looking, or lyrics off) both show the
+// track instead. The desktop caches the frame and redraws it when the next
+// line is due, every frame while a line glides in; Classic's wave progress
+// strip (`draw_progress`) goes over it each frame while playing and seeks on
+// click or drag (`Desk::draw_media`).
 // ─────────────────────────────────────────────────────────────────────────
 
 use std::cell::RefCell;
@@ -16,7 +17,7 @@ use std::cell::RefCell;
 use prism_common::config::WidgetPosition;
 
 use super::layout::Rect;
-use super::text::{draw_in_box, fit_px, Align, TextStyle};
+use super::text::{draw_in_box, wrapped_centered, Align, TextStyle};
 use super::widgets::{draw_background, Hit, Hits, Look, MediaView, Rgba};
 use crate::cairo_backend::*;
 use crate::lyrics::Lyrics;
@@ -40,27 +41,48 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-/// Previous, play/pause and next, right-aligned in `r`.
+/// Previous, play/pause and next, right-aligned in `r` (each button `r.h` square; play/pause
+/// drawn larger than the other two, as on Classic).
 fn controls(cr: *mut Cairo, r: Rect, playing: bool, c: Rgba, hits: &mut Hits) {
     use crate::phone::{ICON_NEXT, ICON_PAUSE, ICON_PLAY, ICON_PREV};
     let s = r.h;
-    let i = s * 0.5;
     let mut x = r.x + r.w - s;
-    for (icon, hit) in [(ICON_NEXT, Hit::MediaNext), (if playing { ICON_PAUSE } else { ICON_PLAY }, Hit::MediaPlayPause), (ICON_PREV, Hit::MediaPrev)] {
+    for (icon, hit, k) in [(ICON_NEXT, Hit::MediaNext, 0.62), (if playing { ICON_PAUSE } else { ICON_PLAY }, Hit::MediaPlayPause, 0.85), (ICON_PREV, Hit::MediaPrev, 0.62)] {
+        let i = s * k;
         crate::svg::draw_path(cr, icon, x + (s - i) / 2.0, r.y + (s - i) / 2.0, i, c, None);
         hits.push((hit, Rect { x, y: r.y, w: s, h: s }));
-        x -= s + 2.0;
+        x -= s + CONTROL_GAP * s;
     }
 }
 
-fn progress_bar(cr: *mut Cairo, x: f64, y: f64, w: f64, v: &MediaView, track: Rgba, fill: Rgba) {
-    fill_rounded_rect(cr, x, y, w, 3.0, 1.5, track);
-    if let Some(m) = v.media.filter(|m| m.length_s > 0.0) {
-        let f = (v.position / m.length_s).clamp(0.0, 1.0);
-        if f > 0.0 {
-            fill_rounded_rect(cr, x, y, (w * f).max(3.0), 3.0, 1.5, fill);
-        }
+/// Space between the buttons, as a share of their size.
+const CONTROL_GAP: f64 = 0.15;
+
+/// Width of `controls` for buttons `s` high.
+fn controls_w(s: f64) -> f64 {
+    3.0 * s + 2.0 * CONTROL_GAP * s
+}
+
+/// The progress strip under a style (`canvas` from its draw function): Classic's waves, bar and
+/// thumb, white over Ambient's darkened cover. Nothing without a track (`canvas.w` 0).
+pub fn draw_progress(cr: *mut Cairo, style: &str, canvas: Rect, look: &Look, v: &MediaView) {
+    if canvas.w <= 0.0 {
+        return;
     }
+    let sf = (canvas.h / 40.0).max(0.55);
+    if style == "ambient" {
+        let mut white = look.clone();
+        white.fg = (1.0, 1.0, 1.0, 1.0);
+        super::widgets::draw_wave_progress(cr, canvas.x, canvas.y, canvas.w, canvas.h, sf, &white, v);
+    } else {
+        super::widgets::draw_wave_progress(cr, canvas.x, canvas.y, canvas.w, canvas.h, sf, look, v);
+    }
+}
+
+/// The seekable part of a progress canvas (the wave strip's track, between the thumb's ends).
+pub fn seek_rect(canvas: Rect) -> Rect {
+    let sf = (canvas.h / 40.0).max(0.55);
+    super::widgets::seek_track(canvas, sf)
 }
 
 /// The cover in a rounded square, or a note glyph on a tinted square.
@@ -88,34 +110,39 @@ fn cover(cr: *mut Cairo, r: Rect, radius: f64, v: &MediaView, look: &Look) {
 
 // ── Karaoke ───────────────────────────────────────────────────────────────
 
-pub fn draw_karaoke(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, v: &MediaView, ly: &LyricView) -> Hits {
+pub fn draw_karaoke(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, v: &MediaView, ly: &LyricView) -> (Hits, Rect) {
     let mut hits = Hits::new();
     draw_background(cr, w, h, look, p.transparent_bg);
     let family = look.family_for(&p.font_family);
-    let pad = (h * 0.07).clamp(10.0, 16.0);
+    let sf = (w / 360.0).min(h / 260.0).max(0.6);
+    let pad = (14.0 * sf).clamp(10.0, 24.0);
     let Some(m) = v.media else {
-        draw_in_box(cr, "Nothing playing", &TextStyle { family: &family, px: 14.0, bold: true, color: alpha(look.fg, 0.6) }, 0.0, 0.0, w, h, Align::Center);
-        return hits;
+        draw_in_box(cr, "Nothing playing", &TextStyle { family: &family, px: (14.0 * sf).max(12.0), bold: true, color: alpha(look.fg, 0.6) }, 0.0, 0.0, w, h, Align::Center);
+        return (hits, Rect::default());
     };
     // Header: cover, title and artist, controls.
-    let head = (h * 0.24).clamp(34.0, 56.0);
-    cover(cr, Rect { x: pad, y: pad, w: head, h: head }, 8.0, v, look);
-    let ctl_h = (head * 0.6).min(30.0);
-    let ctl_w = 3.0 * ctl_h + 4.0;
+    let head = (54.0 * sf).clamp(34.0, 110.0);
+    cover(cr, Rect { x: pad, y: pad, w: head, h: head }, 8.0 * sf.min(1.5), v, look);
+    let ctl_h = head * 0.72;
+    let ctl_w = controls_w(ctl_h);
     controls(cr, Rect { x: w - pad - ctl_w, y: pad + (head - ctl_h) / 2.0, w: ctl_w, h: ctl_h }, m.playing, look.fg, &mut hits);
-    let tx = pad + head + 12.0;
+    let tx = pad + head + 12.0 * sf;
     let tw = (w - tx - ctl_w - pad - 8.0).max(10.0);
-    draw_in_box(cr, &m.title, &TextStyle { family: &family, px: (head * 0.3).clamp(12.0, 16.0), bold: true, color: look.fg }, tx, pad + head * 0.08, tw, head * 0.46, Align::Start);
-    draw_in_box(cr, &m.artist, &TextStyle { family: &family, px: (head * 0.24).clamp(10.0, 13.0), bold: false, color: alpha(look.fg, 0.65) }, tx, pad + head * 0.52, tw, head * 0.4, Align::Start);
+    draw_in_box(cr, &m.title, &TextStyle { family: &family, px: (head * 0.3).clamp(12.0, 26.0), bold: true, color: look.fg }, tx, pad + head * 0.08, tw, head * 0.46, Align::Start);
+    draw_in_box(cr, &m.artist, &TextStyle { family: &family, px: (head * 0.24).clamp(10.0, 20.0), bold: false, color: alpha(look.fg, 0.65) }, tx, pad + head * 0.52, tw, head * 0.4, Align::Start);
 
-    // Lyrics between the header and the progress bar.
-    let area = Rect { x: pad, y: pad + head + 6.0, w: w - 2.0 * pad, h: h - pad - head - 6.0 - pad - 10.0 };
-    progress_bar(cr, pad, h - pad - 3.0, w - 2.0 * pad, v, alpha(look.fg, 0.12), look.primary);
+    // Lyrics between the header and the progress strip at the bottom.
+    let canvas_h = (36.0 * sf).max(26.0);
+    let canvas = Rect { x: pad, y: h - pad * 0.7 - canvas_h, w: w - 2.0 * pad, h: canvas_h };
+    if m.length_s > 0.0 {
+        hits.push((Hit::MediaSeek, seek_rect(canvas)));
+    }
+    let area = Rect { x: pad, y: pad + head + 6.0, w: w - 2.0 * pad, h: canvas.y - pad - head - 6.0 };
     let Some(lyr) = ly.lyrics.filter(|l| !l.lines.is_empty()) else {
         if !ly.note.is_empty() {
             draw_in_box(cr, ly.note, &TextStyle { family: &family, px: 12.5, bold: false, color: alpha(look.fg, 0.5) }, area.x, area.y, area.w, area.h, Align::Center);
         }
-        return hits;
+        return (hits, canvas);
     };
     let line_h = (area.h / 4.2).clamp(18.0, 46.0);
     let (small, big) = (line_h * 0.42, line_h * 0.66);
@@ -128,23 +155,58 @@ pub fn draw_karaoke(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &L
         // Drawn into a group, then faded out towards the area's top and bottom edges.
         cairo_push_group(cr);
     }
-    let reach = (area.h / line_h / 2.0).ceil() as isize + 1;
-    for k in (cur - reach).max(0)..=(cur + reach + 1) {
-        let Some((_, text)) = lyr.lines.get(k as usize) else { continue };
+    // Long lines wrap, so each line is as tall as its text. Lines are laid out twice, around the
+    // previous line (as it was) and around the current one, and glide from one to the other.
+    let gap = small * 0.55;
+    let text_of = |k: isize| -> Option<&str> {
+        let (_, t) = lyr.lines.get(usize::try_from(k).ok()?)?;
+        Some(if t.is_empty() { "\u{266a}" } else { t.as_str() })
+    };
+    let style = |k: isize, px: f64| TextStyle { family: &family, px, bold: k == cur, color: look.fg };
+    let height = |k: isize, px: f64| match text_of(k) {
+        Some(t) => wrapped_centered(cr, t, &style(k, px), area.w, None),
+        None => small * 1.3,
+    };
+    let reach = (area.h / (small * 1.3 + gap) / 2.0).ceil() as isize + 1;
+    let (first, last) = ((cur - reach).max(0), cur + reach + 1);
+    // Centre of every line from `first` to `last` with `focus` big in the middle.
+    let layout = |focus: isize| -> Vec<f64> {
+        let px = |k: isize| if k == focus { big } else { small };
+        let span = (first.min(focus)..=last.max(focus)).collect::<Vec<_>>();
+        let hs: Vec<f64> = span.iter().map(|&k| height(k, px(k))).collect();
+        let at = span.iter().position(|&k| k == focus).unwrap_or(0);
+        let mut c = vec![0.0; span.len()];
+        c[at] = centre;
+        for i in at + 1..span.len() {
+            c[i] = c[i - 1] + hs[i - 1] / 2.0 + gap + hs[i] / 2.0;
+        }
+        for i in (0..at).rev() {
+            c[i] = c[i + 1] - hs[i + 1] / 2.0 - gap - hs[i] / 2.0;
+        }
+        let base = span[0];
+        (first..=last).map(|k| c[(k - base) as usize]).collect()
+    };
+    let to = layout(cur);
+    let from = if ly.ease < 1.0 { layout(cur - 1) } else { to.clone() };
+    for k in first..=last {
+        let Some(text) = text_of(k) else { continue };
         let d = (k - cur) as f64 + (1.0 - ly.ease);
-        let y = centre + d * line_h - line_h / 2.0;
         // The line coming in grows as the one leaving shrinks.
-        let (px, a, bold) = if k == cur {
-            (lerp(small, big, ly.ease), lerp(0.45, 1.0, ly.ease), true)
+        let (px, a) = if k == cur {
+            (lerp(small, big, ly.ease), lerp(0.45, 1.0, ly.ease))
         } else if k == cur - 1 {
-            (lerp(big, small, ly.ease), lerp(1.0, 0.45, ly.ease), false)
+            (lerp(big, small, ly.ease), lerp(1.0, 0.45, ly.ease))
         } else {
-            (small, (0.45 - 0.13 * (d.abs() - 1.0)).clamp(0.08, 0.45), false)
+            (small, (0.45 - 0.13 * (d.abs() - 1.0)).clamp(0.08, 0.45))
         };
-        let text = if text.is_empty() { "\u{266a}" } else { text.as_str() };
-        let st = TextStyle { family: &family, px, bold, color: alpha(if k == cur { look.primary } else { look.fg }, a) };
-        let px = fit_px(cr, text, &st, area.w, line_h, (px * 0.7).max(10.0));
-        draw_in_box(cr, text, &TextStyle { px, ..st }, area.x, y, area.w, line_h, Align::Center);
+        let i = (k - first) as usize;
+        let c = lerp(from[i], to[i], ly.ease);
+        let st = TextStyle { color: alpha(if k == cur { look.primary } else { look.fg }, a), ..style(k, px) };
+        let th = wrapped_centered(cr, text, &st, area.w, None);
+        if c + th / 2.0 < area.y || c - th / 2.0 > area.y + area.h {
+            continue;
+        }
+        wrapped_centered(cr, text, &st, area.w, Some((area.x, c - th / 2.0)));
     }
     unsafe {
         cairo_pop_group_to_source(cr);
@@ -158,7 +220,7 @@ pub fn draw_karaoke(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &L
         cairo_pattern_destroy(mask);
         cairo_restore(cr);
     }
-    hits
+    (hits, canvas)
 }
 
 // ── Ambient ───────────────────────────────────────────────────────────────
@@ -195,13 +257,14 @@ fn blurred(img: *mut CairoSurface) -> *mut CairoSurface {
     soft
 }
 
-pub fn draw_ambient(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, v: &MediaView, ly: &LyricView) -> Hits {
+pub fn draw_ambient(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Look, v: &MediaView, ly: &LyricView) -> (Hits, Rect) {
     let mut hits = Hits::new();
     let family = look.family_for(&p.font_family);
+    let sf = (w / 380.0).min(h / 220.0).max(0.6);
     let Some(m) = v.media else {
         draw_background(cr, w, h, look, p.transparent_bg);
-        draw_in_box(cr, "Nothing playing", &TextStyle { family: &family, px: 14.0, bold: true, color: alpha(look.fg, 0.6) }, 0.0, 0.0, w, h, Align::Center);
-        return hits;
+        draw_in_box(cr, "Nothing playing", &TextStyle { family: &family, px: (14.0 * sf).max(12.0), bold: true, color: alpha(look.fg, 0.6) }, 0.0, 0.0, w, h, Align::Center);
+        return (hits, Rect::default());
     };
     unsafe {
         cairo_save(cr);
@@ -235,31 +298,42 @@ pub fn draw_ambient(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &L
         cairo_pattern_destroy(pat);
     }
     let white = (1.0, 1.0, 1.0, 1.0);
-    let pad = (h * 0.08).clamp(12.0, 20.0);
-    // Title and artist at the bottom left, controls at the bottom right.
-    let ctl_h = (h * 0.15).clamp(22.0, 32.0);
-    let ctl_w = 3.0 * ctl_h + 4.0;
-    let base = h - pad - 8.0;
+    let pad = (14.0 * sf).clamp(12.0, 28.0);
+    // The progress strip along the bottom; title and artist above it at the left, controls at
+    // the right.
+    let canvas_h = (32.0 * sf).max(24.0);
+    let canvas = Rect { x: pad, y: h - pad * 0.6 - canvas_h, w: w - 2.0 * pad, h: canvas_h };
+    if m.length_s > 0.0 {
+        hits.push((Hit::MediaSeek, seek_rect(canvas)));
+    }
+    let ctl_h = (40.0 * sf).max(26.0);
+    let ctl_w = controls_w(ctl_h);
+    let base = canvas.y - 2.0;
     controls(cr, Rect { x: w - pad - ctl_w, y: base - ctl_h, w: ctl_w, h: ctl_h }, m.playing, white, &mut hits);
     let tw = w - 2.0 * pad - ctl_w - 10.0;
-    let artist_px = (h * 0.07).clamp(11.0, 14.0);
+    let artist_px = (13.0 * sf).clamp(11.0, 22.0);
     draw_in_box(cr, &m.artist, &TextStyle { family: &family, px: artist_px, bold: false, color: alpha(white, 0.75) }, pad, base - artist_px * 1.5, tw, artist_px * 1.5, Align::Start);
-    let title_px = (h * 0.11).clamp(14.0, 24.0);
+    let title_px = (20.0 * sf).clamp(14.0, 34.0);
     let title_y = base - artist_px * 1.5 - title_px * 1.4;
     draw_in_box(cr, &m.title, &TextStyle { family: &family, px: title_px, bold: true, color: white }, pad, title_y, tw, title_px * 1.4, Align::Start);
-    progress_bar(cr, pad, h - pad + 2.0, w - 2.0 * pad, v, alpha(white, 0.25), alpha(white, 0.9));
 
     // The sung line above, the previous one fading up and out.
     let area = Rect { x: pad, y: pad, w: w - 2.0 * pad, h: title_y - pad - 6.0 };
     if area.h > 20.0 {
         match ly.lyrics.filter(|l| !l.lines.is_empty()) {
             Some(lyr) => {
-                let px = (area.h * 0.34).clamp(14.0, 34.0);
+                let px = (area.h * 0.34).clamp(14.0, 34.0 * sf.max(1.0));
                 let draw_line = |k: usize, a: f64, dy: f64| {
                     let Some((_, text)) = lyr.lines.get(k) else { return };
                     let text = if text.is_empty() { "\u{266a}" } else { text.as_str() };
                     let st = TextStyle { family: &family, px, bold: true, color: alpha(white, a) };
-                    let fit = fit_px(cr, text, &st, area.w, area.h, (px * 0.6).max(12.0));
+                    // Long lines wrap; smaller type only when the wrapped line is too tall.
+                    let room = area.h * 0.85;
+                    let min = (px * 0.6).max(12.0);
+                    let mut fit = px;
+                    while fit > min && super::text::wrapped(cr, text, &TextStyle { px: fit, ..st }, area.w, None) > room {
+                        fit = (fit - 2.0).max(min);
+                    }
                     super::text::wrapped(cr, text, &TextStyle { px: fit, ..st }, area.w, Some((area.x, area.y + area.h * 0.15 + dy)));
                 };
                 if let Some(c) = ly.line {
@@ -279,5 +353,6 @@ pub fn draw_ambient(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &L
         }
     }
     unsafe { cairo_restore(cr) };
-    hits
+    (hits, canvas)
 }
+

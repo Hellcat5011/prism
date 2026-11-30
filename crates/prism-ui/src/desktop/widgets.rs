@@ -78,6 +78,8 @@ pub enum Hit {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    /// The progress bar: press or drag to move in the track.
+    MediaSeek,
     Tray(usize),
     Shortcut(usize),
     PhoneCard,
@@ -564,7 +566,11 @@ pub fn draw_mpris_base(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look:
 
     let canvas_h = (46.0 * sf).round().max(34.0);
     let canvas_y = ctrl_y - (4.0 * sf).round().max(2.0) - canvas_h;
-    (hits, Rect { x: rx, y: canvas_y, w: rw, h: canvas_h })
+    let canvas = Rect { x: rx, y: canvas_y, w: rw, h: canvas_h };
+    if v.media.is_some_and(|m| m.length_s > 0.0) {
+        hits.push((Hit::MediaSeek, seek_track(canvas, sf)));
+    }
+    (hits, canvas)
 }
 
 /// Full media widget in one pass (used by edit mode previews).
@@ -573,6 +579,13 @@ pub fn draw_mpris(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look: &Loo
     let sf = (w / 400.0).min(h / 170.0).max(0.55);
     draw_wave_progress(cr, c.x, c.y, c.w, c.h, sf, look, v);
     hits
+}
+
+/// Where `draw_wave_progress` puts the track in `canvas`: x from its start to its end (a click
+/// there seeks to that share of the track), the canvas's height.
+pub fn seek_track(canvas: Rect, sf: f64) -> Rect {
+    let thumb_r = (7.0 * sf).round().max(5.0);
+    Rect { x: canvas.x + thumb_r, y: canvas.y, w: (canvas.w - 2.0 * thumb_r).max(1.0), h: canvas.h }
 }
 
 /// The progress canvas: layered sine waves over the played part, then bar + thumb.

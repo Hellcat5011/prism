@@ -136,6 +136,8 @@ struct WSurf {
     configured: bool,
     bufs: Vec<ShmBuf>,
     frame_cb: Option<wl_callback::WlCallback>,
+    /// When `frame_cb` was asked for.
+    frame_since: Instant,
     dirty: bool,
     animating: bool,
     hits: Hits,
@@ -251,7 +253,12 @@ struct Desk {
     /// next due for a redraw (next line, or the progress bar's next second).
     lyric_line: Option<usize>,
     lyric_since: Option<Instant>,
-    media_due: Option<Instant>,
+    /// The blurred wallpaper behind widget cards, by (picture, width, height).
+    wall_blur: Option<((String, i32, i32), *mut CairoSurface)>,
+    /// The Media Player's progress bar held down: its track and the share under the pointer.
+    seek_drag: Option<(Rect, f64)>,
+    /// The still wallpaper on screen (read at start and when its pointer files change).
+    wall_path: Option<String>,
     lyrics_seen: u64,
     tray: Vec<TrayItem>,
     tray_icons: Vec<TrayIcon>,
@@ -386,7 +393,9 @@ impl Desktop {
             last_media_frame: None,
             lyric_line: None,
             lyric_since: None,
-            media_due: None,
+            wall_blur: None,
+            seek_drag: None,
+            wall_path: displayed_wallpaper(),
             lyrics_seen: 0,
             tray: Vec::new(),
             tray_icons: Vec::new(),
@@ -611,6 +620,68 @@ impl Desktop {
     }
 }
 
+fn displayed_wallpaper() -> Option<String> {
+    prism_common::wallpaper::displayed_wallpaper().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Widget blur works on the wallpaper shrunk this many times (then box-blurred, drawn back up
+/// with bilinear filtering).
+const BLUR_SCALE: f64 = 12.0;
+
+/// A copy of `img` (w x h at most) blurred by three box passes each way.
+fn blurred_copy(img: *mut CairoSurface, w: i32, h: i32) -> *mut CairoSurface {
+    unsafe {
+        let dst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+        let cr = cairo_create(dst);
+        let (iw, ih) = image_size(img);
+        cairo_set_source_surface(cr, img, (w as f64 - iw) / 2.0, (h as f64 - ih) / 2.0);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+        cairo_surface_flush(dst);
+        let stride = cairo_image_surface_get_stride(dst) as usize;
+        let data = cairo_image_surface_get_data(dst);
+        let px = std::slice::from_raw_parts_mut(data, stride * h as usize);
+        let (w, h) = (w as usize, h as usize);
+        let mut line = Vec::new();
+        for _ in 0..3 {
+            box_pass(px, stride, w, h, 2, true, &mut line);
+            box_pass(px, stride, w, h, 2, false, &mut line);
+        }
+        cairo_surface_mark_dirty(dst);
+        dst
+    }
+}
+
+/// One box blur of radius `r` along rows (`horizontal`) or columns, edges clamped.
+fn box_pass(px: &mut [u8], stride: usize, w: usize, h: usize, r: usize, horizontal: bool, line: &mut Vec<[u32; 4]>) {
+    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
+    let at = |l: usize, k: usize| if horizontal { l * stride + k * 4 } else { k * stride + l * 4 };
+    let div = (2 * r + 1) as u32;
+    for l in 0..lines {
+        line.clear();
+        line.extend((0..n).map(|k| {
+            let o = at(l, k);
+            [px[o] as u32, px[o + 1] as u32, px[o + 2] as u32, px[o + 3] as u32]
+        }));
+        for k in 0..n {
+            let mut sum = [0u32; 4];
+            for d in 0..=2 * r {
+                let j = (k + d).saturating_sub(r).min(n - 1);
+                for c in 0..4 {
+                    sum[c] += line[j][c];
+                }
+            }
+            let o = at(l, k);
+            for c in 0..4 {
+                px[o + c] = (sum[c] / div) as u8;
+            }
+        }
+    }
+}
+
+/// A widget's frame callback unanswered this long is taken as lost.
+const FRAME_STUCK: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl Desk {
     fn update_screen(&mut self) {
         let (w, h) = self.output_mode;
@@ -667,6 +738,9 @@ impl Desk {
 
     /// Position of the playing track now, in seconds.
     fn media_position(&self) -> f64 {
+        if let (Some((_, f)), Some(m)) = (self.seek_drag, self.media.as_ref()) {
+            return f * m.length_s;
+        }
         self.media
             .as_ref()
             .map(|m| {
@@ -676,32 +750,34 @@ impl Desk {
             .unwrap_or(0.0)
     }
 
-    /// Karaoke / Ambient while playing: redraw when the next lyric line is due or the progress
-    /// bar's next second comes, not every frame. Also when a lyrics search ends.
+    /// The Media Player while playing: it draws itself every frame (`draw_media`), so this only
+    /// starts it again after the desktop was covered or a frame callback went unanswered, and
+    /// redraws when a lyrics search ends.
     fn media_tick(&mut self, qh: &QueueHandle<Self>) -> Option<i32> {
+        const CHECK_MS: i32 = 1000;
         let gen = crate::lyrics::generation();
         if gen != self.lyrics_seen {
             self.lyrics_seen = gen;
             self.mark(WidgetId::Mpris, qh);
         }
         let playing = self.media.as_ref().is_some_and(|m| m.playing);
-        if !(self.media_look() && playing && self.has(WidgetId::Mpris)) {
-            self.media_due = None;
+        let Some(i) = self.widget_at(WidgetId::Mpris).filter(|_| playing) else { return None };
+        // Nobody sees it under the windows: no redraws until the desktop shows again (the cover
+        // watchers wake the loop then).
+        if self.desktop_covered() {
             return None;
         }
-        let now = Instant::now();
-        if self.media_due.is_none_or(|t| now >= t) {
+        let w = &mut self.widgets[i];
+        // A frame callback the compositor never answered (it holds them back while the surface
+        // is out of sight) would keep the widget from drawing: drop it and draw.
+        let stuck = w.frame_cb.is_some() && w.frame_since.elapsed() >= FRAME_STUCK;
+        if stuck {
+            w.frame_cb = None;
+        }
+        if stuck || !w.animating {
             self.mark(WidgetId::Mpris, qh);
         }
-        let pos = self.media_position();
-        let to_second = 1.0 - pos.fract();
-        let to_line = match crate::lyrics::current() {
-            Some(crate::lyrics::Status::Found(l)) if self.config.lyrics_enabled => l.next_change(pos),
-            _ => None,
-        };
-        let next = to_line.map_or(to_second, |l| l.min(to_second)).max(0.01);
-        self.media_due = Some(now + std::time::Duration::from_secs_f64(next));
-        Some((next * 1000.0).ceil() as i32 + 1)
+        Some(CHECK_MS)
     }
 
     fn motion_tick(&mut self, qh: &QueueHandle<Self>) -> Option<i32> {
@@ -713,13 +789,7 @@ impl Desk {
         if !pills && !orb && !scene {
             return None;
         }
-        let covered = if Some(prism_common::alt_tab::Compositor::Mango) == prism_common::alt_tab::Compositor::current() {
-            windows::watch_clients(self.waker.clone());
-            windows::background_covered()
-        } else {
-            cover::desktop_covered(&self.waker)
-        };
-        let motion = self.style.animations && !covered;
+        let motion = self.style.animations && !self.desktop_covered();
         looks::set_motion(motion);
         if !motion {
             return None;
@@ -736,6 +806,16 @@ impl Desk {
         Some(FRAME_MS)
     }
 
+    /// Windows cover the desktop on every screen (Mango's window list, else Hyprland's or niri's).
+    fn desktop_covered(&self) -> bool {
+        if Some(prism_common::alt_tab::Compositor::Mango) == prism_common::alt_tab::Compositor::current() {
+            windows::watch_clients(self.waker.clone());
+            windows::background_covered()
+        } else {
+            cover::desktop_covered(&self.waker)
+        }
+    }
+
     fn has(&self, id: WidgetId) -> bool {
         self.widgets.iter().any(|w| w.id == id)
     }
@@ -743,6 +823,57 @@ impl Desk {
     fn rect_for(&self, id: WidgetId) -> Rect {
         let (sw, sh) = self.screen;
         widget_rect(id, id.cfg(&self.config.desktop_layout), sw, sh, self.tray.len())
+    }
+
+    /// Blur behind a widget's card: Appearance's Window Background Blur and Blur Widgets (not in
+    /// game mode), the widget's own switch, and a card to blur behind.
+    fn widget_blurs(&self, id: WidgetId) -> bool {
+        let p = id.cfg(&self.config.desktop_layout);
+        self.style.blur && self.config.widget_blur && p.blur && !p.transparent_bg
+    }
+
+    /// The wallpaper blurred, cover-scaled to the screen at 1/`BLUR_SCALE`; None for a video
+    /// wallpaper, or while the picture is still being decoded (the desktop redraws once it is).
+    fn wall_blur(&mut self) -> Option<*mut CairoSurface> {
+        if self.config.video_wallpaper().is_some() {
+            return None;
+        }
+        let path = self.wall_path.clone()?;
+        let (sw, sh) = self.screen;
+        let (w, h) = (((sw / BLUR_SCALE).ceil() as i32).max(1), ((sh / BLUR_SCALE).ceil() as i32).max(1));
+        let key = (path.clone(), w, h);
+        if let Some((k, surf)) = &self.wall_blur {
+            if *k == key {
+                return Some(*surf);
+            }
+        }
+        let img = cached_image_cover(&path, w, h)?;
+        let surf = blurred_copy(img, w, h);
+        if let Some((_, old)) = self.wall_blur.replace((key, surf)) {
+            unsafe { cairo_surface_destroy(old) };
+        }
+        Some(surf)
+    }
+
+    /// Paint the blurred wallpaper under the widget's card at `rect` on the screen (the card
+    /// drawn next tints it).
+    fn paint_blur(&mut self, cr: *mut Cairo, rect: Rect, w: f64, h: f64) {
+        let Some(img) = self.wall_blur() else { return };
+        let (sw, sh) = self.screen;
+        let (iw, ih) = image_size(img);
+        unsafe {
+            cairo_save(cr);
+            rounded_rect_path(cr, 0.0, 0.0, w, h, 10.0);
+            cairo_clip(cr);
+            // Cover-scaled and centred, as the wallpaper is on screen.
+            cairo_translate(cr, (sw - iw * BLUR_SCALE) / 2.0 - rect.x, (sh - ih * BLUR_SCALE) / 2.0 - rect.y);
+            cairo_scale(cr, BLUR_SCALE, BLUR_SCALE);
+            cairo_set_source_surface(cr, img, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), 4); // BILINEAR
+            cairo_pattern_set_extend(cairo_get_source(cr), 3); // PAD
+            cairo_paint(cr);
+            cairo_restore(cr);
+        }
     }
 
     /// Create / destroy / move widget surfaces to match the config.
@@ -777,6 +908,7 @@ impl Desk {
                         configured: false,
                         bufs: Vec::new(),
                         frame_cb: None,
+                        frame_since: Instant::now(),
                         dirty: true,
                         animating: false,
                         hits: Vec::new(),
@@ -817,6 +949,7 @@ impl Desk {
             self.palette = MediaPalette::fallback(&self.look);
         }
         self.load_depth_mask();
+        self.wall_path = displayed_wallpaper();
         self.reconcile(qh);
         self.sync_panels(qh);
         self.mark_panel(panel::PanelId::Bar, qh);
@@ -1006,6 +1139,10 @@ impl Desk {
             cairo_set_operator(cr, 2);
         }
         let p = id.cfg(&self.config.desktop_layout).clone();
+        if self.widget_blurs(id) {
+            let rect = self.widgets[i].rect;
+            self.paint_blur(cr, rect, w, h);
+        }
         let mut animating = false;
         let hits = match id {
             WidgetId::Clock => {
@@ -1098,16 +1235,15 @@ impl Desk {
         ws.surface.damage_buffer(0, 0, bw, bh);
         if ws.frame_cb.is_none() {
             ws.frame_cb = Some(ws.surface.frame(qh, id));
+            ws.frame_since = Instant::now();
         }
         ws.surface.commit();
     }
 
-    /// Media widget: art/text/controls come from a cached base layer redrawn only when the
-    /// track or layout changes; the wave/progress strip is drawn over it every frame.
+    /// Media widget: everything but the progress strip comes from a cached base layer, redrawn
+    /// only when marked (track, layout, the next lyric line) or while a lyric line glides in; the
+    /// wave strip is drawn over it every frame while playing (all three styles).
     fn draw_media(&mut self, cr: *mut Cairo, w: f64, h: f64, p: &prism_common::config::WidgetPosition) -> (Hits, bool) {
-        if self.media_look() {
-            return self.draw_media_look(cr, w, h, p);
-        }
         // Advance animation clocks by real time.
         let now = Instant::now();
         let dt = self.last_media_frame.map(|t| now.duration_since(t).as_secs_f64().min(0.1)).unwrap_or(0.0);
@@ -1127,14 +1263,7 @@ impl Desk {
         if playing || self.wave_h > 0.001 {
             self.wave_time += dt;
         }
-        let position = self
-            .media
-            .as_ref()
-            .map(|m| {
-                let p = m.position_s + if m.playing { m.sampled_at.elapsed().as_secs_f64() } else { 0.0 };
-                if m.length_s > 0.0 { p.min(m.length_s) } else { p }
-            })
-            .unwrap_or(0.0);
+        let position = self.media_position();
 
         let (bw, bh) = (w as i32, h as i32);
         let stale = !matches!(self.media_base, Some((_, cw, ch)) if cw == bw && ch == bh);
@@ -1146,23 +1275,36 @@ impl Desk {
             self.media_base_dirty = true;
         }
         let (base, _, _) = self.media_base.unwrap();
-        let view = MediaView {
-            media: self.media.as_ref(),
-            art: self.art,
-            palette: self.palette,
-            wave_time: self.wave_time,
-            wave_height: self.wave_h,
-            position,
-        };
+        let look = self.media_look();
         let mut hits = Hits::new();
-        if self.media_base_dirty {
+        let mut gliding = false;
+        // A lyric line gliding in, or the next line due, redraws the base.
+        if look {
+            gliding = self.lyric_gliding();
+            if self.config.lyrics_enabled {
+                if let Some(crate::lyrics::Status::Found(l)) = crate::lyrics::current() {
+                    let length = self.media.as_ref().map_or(0.0, |m| m.length_s);
+                    if l.line_at(position, length) != self.lyric_line {
+                        self.media_base_dirty = true;
+                    }
+                }
+            }
+        }
+        if self.media_base_dirty || gliding {
             let bcr = unsafe { cairo_create(base) };
             unsafe {
                 cairo_set_operator(bcr, CAIRO_OPERATOR_CLEAR);
                 cairo_paint(bcr);
                 cairo_set_operator(bcr, 2);
             }
-            let (h2, canvas) = draw_mpris_base(bcr, w, h, p, &self.look, &view);
+            let (h2, canvas) = if look {
+                let (h2, canvas, glide) = self.draw_media_look(bcr, w, h, p, position);
+                gliding = glide;
+                (h2, canvas)
+            } else {
+                let view = MediaView { media: self.media.as_ref(), art: self.art, palette: self.palette, wave_time: self.wave_time, wave_height: self.wave_h, position };
+                draw_mpris_base(bcr, w, h, p, &self.look, &view)
+            };
             hits = h2;
             self.media_canvas = canvas;
             unsafe { cairo_destroy(bcr) };
@@ -1174,21 +1316,33 @@ impl Desk {
             cairo_set_source_surface(cr, base, 0.0, 0.0);
             cairo_paint(cr);
         }
-        let sf = (w / 400.0).min(h / 170.0).max(0.55);
         let c = self.media_canvas;
-        draw_wave_progress(cr, c.x, c.y, c.w, c.h, sf, &self.look, &view);
-        let animating = playing || self.wave_anim.is_some();
+        let view = MediaView { media: self.media.as_ref(), art: self.art, palette: self.palette, wave_time: self.wave_time, wave_height: self.wave_h, position };
+        if look {
+            media_looks::draw_progress(cr, &p.style, c, &self.look, &view);
+        } else {
+            let sf = (w / 400.0).min(h / 170.0).max(0.55);
+            draw_wave_progress(cr, c.x, c.y, c.w, c.h, sf, &self.look, &view);
+        }
+        // Covered by windows: the frame stands still until `media_tick` starts it again.
+        let shown = !playing || !self.desktop_covered();
+        let animating = (playing && shown) || self.wave_anim.is_some() || gliding || self.seek_drag.is_some();
         if !animating {
             self.last_media_frame = None;
         }
         (hits, animating)
     }
 
-    /// Karaoke and Ambient: drawn whole each time (they redraw only when due); animating only
-    /// while a new lyric line glides in.
-    fn draw_media_look(&mut self, cr: *mut Cairo, w: f64, h: f64, p: &prism_common::config::WidgetPosition) -> (Hits, bool) {
+    /// The lyric line shown last is still gliding into place.
+    fn lyric_gliding(&self) -> bool {
+        let dur = self.style.duration_ms(380.0) / 1000.0;
+        self.lyric_since.is_some_and(|s| dur > 0.0 && s.elapsed().as_secs_f64() < dur)
+    }
+
+    /// Karaoke and Ambient without their progress strip; returns their hits, the strip's place
+    /// and whether a new lyric line is still gliding in.
+    fn draw_media_look(&mut self, cr: *mut Cairo, w: f64, h: f64, p: &prism_common::config::WidgetPosition, position: f64) -> (Hits, Rect, bool) {
         use crate::lyrics::{Status, Track};
-        let position = self.media_position();
         let online = self.config.lyrics_online;
         let found = match self.media.as_ref().filter(|_| self.config.lyrics_enabled) {
             Some(m) => {
@@ -1208,7 +1362,8 @@ impl Desk {
         let line = lyrics.as_ref().and_then(|l| l.line_at(position, length));
         if line != self.lyric_line {
             self.lyric_line = line;
-            self.lyric_since = Some(Instant::now());
+            // A jump (seeking) shows the new line at once; the next line glides in.
+            self.lyric_since = if self.seek_drag.is_some() { None } else { Some(Instant::now()) };
         }
         let dur = self.style.duration_ms(380.0) / 1000.0;
         let t = match self.lyric_since {
@@ -1216,10 +1371,50 @@ impl Desk {
             _ => 1.0,
         };
         let ease = out_cubic(t);
-        let view = MediaView { media: self.media.as_ref(), art: self.art, palette: self.palette, wave_time: 0.0, wave_height: 0.0, position };
         let ly = media_looks::LyricView { lyrics: lyrics.as_deref(), note, line, ease };
-        let hits = if p.style == "ambient" { media_looks::draw_ambient(cr, w, h, p, &self.look, &view, &ly) } else { media_looks::draw_karaoke(cr, w, h, p, &self.look, &view, &ly) };
-        (hits, t < 1.0)
+        let view = &MediaView { media: self.media.as_ref(), art: self.art, palette: self.palette, wave_time: 0.0, wave_height: 0.0, position };
+        let (hits, canvas) = if p.style == "ambient" { media_looks::draw_ambient(cr, w, h, p, &self.look, view, &ly) } else { media_looks::draw_karaoke(cr, w, h, p, &self.look, view, &ly) };
+        (hits, canvas, t < 1.0)
+    }
+
+    // ── Seeking (the Media Player's progress bar) ─────────────────────
+
+    /// Share of the track under the pointer on the seek bar `r`.
+    fn seek_fraction(&self, r: Rect) -> f64 {
+        ((self.ptr_pos.0 - r.x) / r.w).clamp(0.0, 1.0)
+    }
+
+    /// Pressed on the progress bar: the thumb follows the pointer until release.
+    fn seek_start(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if self.ptr_on != PointerOn::Widget(WidgetId::Mpris) {
+            return false;
+        }
+        let Some(i) = self.widget_at(WidgetId::Mpris) else { return false };
+        let Some(r) = self.widgets[i].hits.iter().find(|(h, r)| *h == Hit::MediaSeek && r.contains(self.ptr_pos.0, self.ptr_pos.1)).map(|(_, r)| *r) else {
+            return false;
+        };
+        self.seek_drag = Some((r, self.seek_fraction(r)));
+        self.mark(WidgetId::Mpris, qh);
+        true
+    }
+
+    fn seek_motion(&mut self, qh: &QueueHandle<Self>) {
+        if let Some((r, _)) = self.seek_drag {
+            self.seek_drag = Some((r, self.seek_fraction(r)));
+            self.mark(WidgetId::Mpris, qh);
+        }
+    }
+
+    /// Released: move the player there, and show it there right away.
+    fn seek_end(&mut self, qh: &QueueHandle<Self>) {
+        let Some((_, f)) = self.seek_drag.take() else { return };
+        if let Some(m) = self.media.as_mut().filter(|m| m.length_s > 0.0) {
+            let to = f * m.length_s;
+            m.position_s = to;
+            m.sampled_at = Instant::now();
+            let _ = self.dbus.cmds.send(DbusCmd::SetPosition(to));
+        }
+        self.mark(WidgetId::Mpris, qh);
     }
 
     // ── Input ─────────────────────────────────────────────────────────
@@ -1366,6 +1561,7 @@ impl Desk {
                     Hit::MediaPlayPause => {
                         let _ = self.dbus.cmds.send(DbusCmd::Media("PlayPause"));
                     }
+                    Hit::MediaSeek => {}
                     Hit::MediaNext => {
                         let _ = self.dbus.cmds.send(DbusCmd::Media("Next"));
                     }
@@ -1768,7 +1964,9 @@ impl Inotify {
         }
         let mut files = Vec::new();
         let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-        for path in [Config::config_path(), Theme::source_path(), prism_common::depth::mask_pointer_path()] {
+        // The wallpaper's pointer files: widget blur shows the picture on screen.
+        let cache = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/prism");
+        for path in [Config::config_path(), Theme::source_path(), prism_common::depth::mask_pointer_path(), cache.join("current-wallpaper.txt"), cache.join("current-wallpaper-filtered.txt")] {
             if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
                 files.push(name.to_os_string());
                 if !dirs.iter().any(|d| d == dir) {
@@ -2029,6 +2227,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desk {
                 d.ptr_on = PointerOn::None;
                 d.hover_hit = None;
                 d.pressed = false;
+                // Left while dragging the progress bar: the release goes elsewhere; seek now.
+                d.seek_end(qh);
                 d.cat.hover(false);
                 d.corner_pointer(None);
                 d.panel_pointer(qh);
@@ -2043,6 +2243,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desk {
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 d.ptr_pos = (surface_x, surface_y);
+                if d.seek_drag.is_some() {
+                    d.seek_motion(qh);
+                    return;
+                }
                 d.on_motion(qh);
             }
             wl_pointer::Event::Button { button, state, .. } => {
@@ -2053,8 +2257,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Desk {
                 }
                 if pressed {
                     d.hide_tip();
+                    if button == 0x110 && d.seek_start(qh) {
+                        return;
+                    }
                 }
                 if !pressed {
+                    if d.seek_drag.is_some() {
+                        d.seek_end(qh);
+                        return;
+                    }
                     d.on_click(button, qh);
                 }
             }
@@ -2093,3 +2304,4 @@ ignore_events!(
 fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
+

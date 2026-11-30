@@ -697,6 +697,8 @@ fn rows() -> Vec<Row> {
         Row { tab: 0, title: "Blur Strength", subtitle: "Blur passes and offset used by the compositor (level 1 to 5).",
             visible: |c| c.blur_enabled && prism_common::blur::compositor().is_some(),
             control: Slider { min: 1.0, max: 5.0, step: 1.0, get: |c| prism_common::blur::level(c.blur_strength) as f64, set: |c, v| c.blur_strength = v.round() as f32, fmt: |v| format!("Level {:.0}", v) } },
+        Row { tab: 0, title: "Blur Widgets", subtitle: "Compositor blur behind the desktop widgets' cards. Each widget has its own switch under Widgets.", visible: |c| c.blur_enabled,
+            control: Switch(|c| c.widget_blur, |c, v| c.widget_blur = v) },
         Row { tab: 0, title: "Window Shadows", subtitle: "Soft drop shadow under cards.", visible: always,
             control: Switch(|c| c.shadows_enabled, |c, v| c.shadows_enabled = v) },
         Row { tab: 0, title: "Window Background Opacity", subtitle: "Opacity of every card's background.", visible: always,
@@ -815,6 +817,8 @@ fn rows() -> Vec<Row> {
             } },
         Row { tab: WIDGETS_TAB, title: "Transparent Background", subtitle: "No card behind the widget.", visible: |_| !widget_searching(),
             control: Switch(|c| selected_widget().cfg(&c.desktop_layout).transparent_bg, |c, v| selected_widget().cfg_mut(&mut c.desktop_layout).transparent_bg = v) },
+        Row { tab: WIDGETS_TAB, title: "Blur", subtitle: "Compositor blur behind the widget's card (Appearance > Blur Widgets turns it off for all).", visible: |c| !widget_searching() && c.blur_enabled && c.widget_blur && !selected_widget().cfg(&c.desktop_layout).transparent_bg,
+            control: Switch(|c| selected_widget().cfg(&c.desktop_layout).blur, |c, v| selected_widget().cfg_mut(&mut c.desktop_layout).blur = v) },
         Row { tab: WIDGETS_TAB, title: "Behind Wallpaper Scenery", subtitle: "With Wallpaper Depth on, the wallpaper's foreground covers the widget.", visible: |c| !widget_searching() && c.depth_enabled,
             control: Switch(|c| selected_widget().cfg(&c.desktop_layout).send_to_background, |c, v| selected_widget().cfg_mut(&mut c.desktop_layout).send_to_background = v) },
         // ── Bar ──

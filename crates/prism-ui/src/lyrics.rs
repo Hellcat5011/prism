@@ -36,15 +36,6 @@ impl Lyrics {
         let t = pos + 0.15;
         self.lines.iter().rposition(|(s, _)| *s <= t)
     }
-
-    /// Seconds until the next line starts (synced lyrics).
-    pub fn next_change(&self, pos: f64) -> Option<f64> {
-        if !self.synced {
-            return None;
-        }
-        let t = pos + 0.15;
-        self.lines.iter().find(|(s, _)| *s > t).map(|(s, _)| s - t)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,7 +333,6 @@ mod tests {
         assert_eq!(l.line_at(0.0, 0.0), None);
         assert_eq!(l.line_at(0.4, 0.0), Some(0));
         assert_eq!(l.line_at(3.0, 0.0), Some(1));
-        assert!((l.next_change(3.0).unwrap() - 1.85).abs() < 1e-9);
     }
 
     #[test]

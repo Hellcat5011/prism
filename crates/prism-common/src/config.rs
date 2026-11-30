@@ -18,6 +18,9 @@ pub struct Config {
 
     #[serde(default = "default_true")]
     pub blur_enabled: bool,
+    /// Compositor blur behind the desktop widgets' cards (each widget also has its own switch).
+    #[serde(default = "default_true")]
+    pub widget_blur: bool,
 
     #[serde(default = "default_blur_strength")]
     pub blur_strength: f32,
@@ -636,6 +639,10 @@ pub struct WidgetPosition {
     pub transparent_bg: bool,
     #[serde(default)]
     pub send_to_background: bool,
+    /// Compositor blur behind the widget's card (with Appearance > Blur Widgets on; never
+    /// with a transparent background).
+    #[serde(default = "default_true")]
+    pub blur: bool,
     #[serde(default)]
     pub vertical: bool,
     #[serde(default)]
@@ -715,58 +722,58 @@ impl DesktopLayoutConfig {
 
 /// Cat widget (a black cat asleep on the wallpaper until hovered): hidden until enabled.
 pub fn default_cat_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: -640.0, w: CAT_SIZE.0, h: CAT_SIZE.1, visible: false, transparent_bg: true, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: -640.0, w: CAT_SIZE.0, h: CAT_SIZE.1, visible: false, transparent_bg: true, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 /// Weather widget (Open-Meteo): hidden until enabled.
 pub fn default_weather_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: 250.0, w: 340.0, h: 190.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: 250.0, w: 340.0, h: 190.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 /// Timer widget (prismd's timer and stopwatch): hidden until enabled.
 pub fn default_timer_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: 700.0, w: 320.0, h: 170.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: 700.0, w: 320.0, h: 170.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 /// Notes widget (~/.config/prism/notes.txt): hidden until enabled.
 pub fn default_notes_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: 460.0, w: 300.0, h: 220.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: 460.0, w: 300.0, h: 220.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 /// Batteries widget (connected headphones, speakers, controllers, ...): hidden until enabled.
 pub fn default_batteries_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: -390.0, w: 320.0, h: 180.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: -390.0, w: 320.0, h: 180.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 /// Phone widget (battery, status, media, find my phone): hidden until enabled.
 pub fn default_phone_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: -190.0, w: 360.0, h: 140.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: -190.0, w: 360.0, h: 140.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 // Defaults mirror the QML DesktopLayout.getDefaultGeometry (negative = from the right/bottom
 // edge; values in (0, 1] are fractions of the screen, which is what edit mode saves).
 pub fn default_clock_widget() -> WidgetPosition {
-    WidgetPosition { x: -390.0, y: -560.0, w: 360.0, h: 180.0, visible: true, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: -390.0, y: -560.0, w: 360.0, h: 180.0, visible: true, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 pub fn default_analogclock_widget() -> WidgetPosition {
-    WidgetPosition { x: 30.0, y: 30.0, w: 200.0, h: 200.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: 30.0, y: 30.0, w: 200.0, h: 200.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 pub fn default_calendar_widget() -> WidgetPosition {
-    WidgetPosition { x: -390.0, y: -350.0, w: 360.0, h: 320.0, visible: true, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: -390.0, y: -350.0, w: 360.0, h: 320.0, visible: true, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 pub fn default_mpris_widget() -> WidgetPosition {
-    WidgetPosition { x: -430.0, y: 30.0, w: 400.0, h: 170.0, visible: true, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: -430.0, y: 30.0, w: 400.0, h: 170.0, visible: true, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 pub fn default_tray_widget() -> WidgetPosition {
-    WidgetPosition { x: -80.0, y: 210.0, w: 50.0, h: 50.0, visible: true, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: -80.0, y: 210.0, w: 50.0, h: 50.0, visible: true, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 pub fn default_shortcuts_widget() -> WidgetPosition {
-    WidgetPosition { x: -270.0, y: 270.0, w: 240.0, h: 64.0, visible: false, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
+    WidgetPosition { x: -270.0, y: 270.0, w: 240.0, h: 64.0, visible: false, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() }
 }
 
 impl DesktopLayoutConfig {
@@ -780,6 +787,7 @@ impl DesktopLayoutConfig {
                 visible: true,
                 transparent_bg: false,
                 send_to_background: false,
+                blur: true,
                 vertical: false,
                 hide_date: false,
                 font_family: String::new(),
@@ -794,6 +802,7 @@ impl DesktopLayoutConfig {
                 visible: true,
                 transparent_bg: false,
                 send_to_background: false,
+                blur: true,
                 vertical: false,
                 hide_date: false,
                 font_family: String::new(),
@@ -808,6 +817,7 @@ impl DesktopLayoutConfig {
                 visible: true,
                 transparent_bg: false,
                 send_to_background: false,
+                blur: true,
                 vertical: false,
                 hide_date: false,
                 font_family: String::new(),
@@ -822,6 +832,7 @@ impl DesktopLayoutConfig {
                 visible: true,
                 transparent_bg: false,
                 send_to_background: false,
+                blur: true,
                 vertical: false,
                 hide_date: false,
                 font_family: String::new(),
@@ -836,6 +847,7 @@ impl DesktopLayoutConfig {
                 visible: true,
                 transparent_bg: false,
                 send_to_background: false,
+                blur: true,
                 vertical: false,
                 hide_date: false,
                 font_family: String::new(),
@@ -850,6 +862,7 @@ impl DesktopLayoutConfig {
                 visible: false,
                 transparent_bg: false,
                 send_to_background: false,
+                blur: true,
                 vertical: false,
                 hide_date: false,
                 font_family: String::new(),
@@ -1174,6 +1187,7 @@ impl Default for Config {
             window_radius: default_window_radius(),
             background_opacity: default_bg_opacity(),
             blur_enabled: default_true(),
+            widget_blur: default_true(),
             blur_strength: default_blur_strength(),
             shadows_enabled: default_true(),
             blue_light_enabled: false,
@@ -1541,14 +1555,14 @@ mod tests {
 
     #[test]
     fn test_widget_position_resolve() {
-        let norm = WidgetPosition { x: 0.5, y: 0.25, w: 0.2, h: 0.1, visible: true, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() };
+        let norm = WidgetPosition { x: 0.5, y: 0.25, w: 0.2, h: 0.1, visible: true, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() };
         let (x, y, w, h) = norm.resolve(1920.0, 1080.0);
         assert_eq!(x, 960.0);
         assert_eq!(y, 270.0);
         assert_eq!(w, 384.0);
         assert_eq!(h, 108.0);
 
-        let abs = WidgetPosition { x: 100.0, y: 200.0, w: 300.0, h: 400.0, visible: true, transparent_bg: false, send_to_background: false, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() };
+        let abs = WidgetPosition { x: 100.0, y: 200.0, w: 300.0, h: 400.0, visible: true, transparent_bg: false, send_to_background: false, blur: true, vertical: false, hide_date: false, font_family: String::new(), style: String::new(), shortcuts: ShortcutsConfig::default() };
         let (x2, y2, w2, h2) = abs.resolve(1920.0, 1080.0);
         assert_eq!(x2, 100.0);
         assert_eq!(y2, 200.0);
