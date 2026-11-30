@@ -25,7 +25,9 @@ const ART_W: f64 = 420.0;
 enum Art {
     Welcome,
     Look,
+    Menus,
     Wallpaper,
+    Bar,
     Desktop,
     Lock,
     Notifications,
@@ -45,25 +47,52 @@ struct Page {
 
 const PAGES: &[Page] = &[
     Page { art: Art::Welcome, title: "Welcome to Prism", text: "A short tour of what Prism can do. Turn on what you like; everything here is also in Settings, and you can run this guide again from there.", rows: &[] },
-    Page { art: Art::Look, title: "Look and feel", text: "Colours come from your wallpaper. Cards can blur what is behind them, cast shadows and move with springy animations.", rows: &[(0, "Matugen Colour Mode"), (0, "Window Background Blur"), (0, "Window Shadows"), (0, "Animations"), (0, "Dim Background")] },
+    Page {
+        art: Art::Look,
+        title: "Look and feel",
+        text: "Colours come from your wallpaper. Cards and desktop widgets can blur what is behind them, cards cast shadows, and everything moves with springy animations.",
+        rows: &[(0, "Matugen Colour Mode"), (0, "Window Background Blur"), (0, "Blur Widgets"), (0, "Window Shadows"), (0, "Animations"), (0, "Dim Background")],
+    },
+    Page {
+        art: Art::Menus,
+        title: "Launcher and menus",
+        text: "The app launcher (prism-ctl launcher toggle) and the power menu (prism-ctl power toggle) come in several designs. Search (prism-ctl search toggle) also finds files and folders, does sums and converts units.",
+        rows: &[(7, "Launcher Theme"), (12, "Power Menu Theme")],
+    },
     Page {
         art: Art::Wallpaper,
         title: "Wallpaper",
         text: "Pick wallpapers with Super+W (prism-ctl wallpaper toggle). Prism draws them itself, with smooth transitions, filters and video wallpapers.",
         rows: &[(1, "Wallpaper Daemon"), (1, "Wallpaper Directory"), (1, "Wallpaper Depth"), (1, "Transition"), (1, "Use Wallpaper Filters")],
     },
-    Page { art: Art::Desktop, title: "Desktop", text: "A bar, a dock and widgets on the desktop. Drag widgets around in edit mode later.", rows: &[(5, "Show Bar"), (6, "Show Dock"), (3, "Digital Clock"), (3, "Calendar"), (3, "Media Player"), (3, "Weather"), (3, "Cat")] },
+    Page {
+        art: Art::Bar,
+        title: "Bar and dock",
+        text: "A bar on any screen edge in five styles; all but Classic show volume, brightness and notifications in their own way. A dock for your apps. Both can hide until the pointer reaches their edge.",
+        rows: &[(5, "Show Bar"), (5, "Style"), (5, "Auto-Hide"), (5, "Notifications"), (6, "Show Dock")],
+    },
+    Page {
+        art: Art::Desktop,
+        title: "Widgets",
+        text: "Widgets on the desktop, most in several looks. Move and resize them in edit mode (prism-ctl desktop edit), where each widget's looks are a click away; more widgets and options are in Settings > Widgets.",
+        rows: &[(3, "Digital Clock"), (3, "Calendar"), (3, "Media Player"), (3, "Weather"), (3, "Notes"), (3, "Timer"), (3, "Cat")],
+    },
     Page { art: Art::Lock, title: "Lock screen", text: "Several lock screen designs; the screen can lock by itself when you step away.", rows: &[(10, "Lock Screen Theme"), (10, "Lock When Idle")] },
     Page { art: Art::Notifications, title: "Notifications", text: "Popups where you want them, a notification centre with search and snooze, and quiet hours.", rows: &[(9, "Popup Position"), (9, "Silent on a Schedule"), (9, "Notification Centre Position")] },
     Page { art: Art::Night, title: "Night light", text: "Warmer colours in the evening, on a schedule or from sunset to sunrise.", rows: &[(13, "Blue Light Filter"), (13, "Mode")] },
-    Page { art: Art::Capture, title: "Screenshots and recording", text: "Print takes a screenshot of a region, window or screen; record with sound, trim, save GIFs, or keep a replay buffer.", rows: &[(16, "Copy to Clipboard"), (16, "Desktop Audio"), (16, "Replay Buffer"), (18, "Window Switcher")] },
+    Page { art: Art::Capture, title: "Screenshots and recording", text: "Print takes a screenshot of a region, window or screen; record with sound, trim, save GIFs, or keep a replay buffer.", rows: &[(16, "Copy to Clipboard"), (16, "Desktop Audio"), (16, "Replay Buffer")] },
     Page {
         art: Art::Downloads,
         title: "Downloads",
         text: "Prism has its own download manager: several connections per file, pause and resume, and videos from web pages. With the Prism Downloads extension for Firefox, browser downloads and the videos you play come to Prism. Click the pill (or run prism-ctl download toggle) to see them all.",
         rows: &[(17, "Download Folder"), (17, "Confirm Browser Downloads"), (17, "Download Progress")],
     },
-    Page { art: Art::Extras, title: "Extras", text: "Phone sync with the KDE Connect app, update checks and a privacy indicator for the microphone, camera and screen sharing.", rows: &[(15, "Phone Sync"), (18, "Update Notifications"), (18, "Privacy Indicator")] },
+    Page {
+        art: Art::Extras,
+        title: "Extras",
+        text: "Phone sync with the KDE Connect app, an Alt+Tab window switcher with live previews, update checks and a privacy indicator for the microphone, camera and screen sharing.",
+        rows: &[(15, "Phone Sync"), (18, "Window Switcher"), (18, "Update Notifications"), (18, "Privacy Indicator")],
+    },
     Page { art: Art::Done, title: "All set", text: "Open Settings any time for everything else (Super+, or prism-ctl settings toggle).", rows: &[] },
 ];
 
@@ -299,6 +328,32 @@ fn draw_art(cr: *mut Cairo, art: Art, r: Rect, t: f64, cfg: &Config, style: &Sty
             cb::fill_rounded_rect(cr, card.x + 20.0, card.y + 22.0, card.w * 0.6, 10.0, 5.0, with_a(fg, 0.7));
             cb::fill_rounded_rect(cr, card.x + 20.0, card.y + 42.0, card.w * 0.4, 8.0, 4.0, with_a(fg, 0.4));
         }
+        Art::Menus => {
+            // The launcher's grid of apps with the selection moving, and the power menu's row.
+            wall(cr, screen, sec, ter);
+            let s = screen;
+            cb::fill_rounded_rect(cr, s.x, s.y, s.w, s.h, 10.0, (0.0, 0.0, 0.0, 0.3));
+            let l = Rect { x: s.x + s.w * 0.12, y: s.y + 14.0, w: s.w * 0.76, h: s.h * 0.58 };
+            cb::fill_rounded_rect(cr, l.x, l.y, l.w, l.h, 10.0, with_a(cb::hex_to_rgba(&theme.inverse_primary, 1.0), 0.92));
+            cb::fill_rounded_rect(cr, l.x + 10.0, l.y + 8.0, l.w - 20.0, 12.0, 6.0, with_a(fg, 0.2));
+            let (cols, rows) = (6usize, 2usize);
+            let cell = (l.w - 20.0) / cols as f64;
+            let sel = (t * 1.2) as usize % (cols * rows);
+            for k in 0..cols * rows {
+                let (x, y) = (l.x + 10.0 + (k % cols) as f64 * cell, l.y + 28.0 + (k / cols) as f64 * (cell * 0.9));
+                if k == sel {
+                    cb::fill_rounded_rect(cr, x + 2.0, y, cell - 4.0, cell * 0.8, 6.0, with_a(acc, 0.5));
+                }
+                cb::fill_rounded_rect(cr, x + cell * 0.25, y + cell * 0.12, cell * 0.5, cell * 0.5, 5.0, with_a([acc, sec, ter, fg][k % 4], 0.9));
+            }
+            let pw = 5.0 * 26.0;
+            let px = s.x + (s.w - pw) / 2.0;
+            let py = s.y + s.h - 34.0;
+            for k in 0..5 {
+                let lit = k == ((t * 0.8) as usize % 5);
+                cb::fill_circle(cr, px + 13.0 + k as f64 * 26.0, py + 12.0, 10.0, with_a(if lit { acc } else { fg }, if lit { 0.95 } else { 0.35 }));
+            }
+        }
         Art::Wallpaper => {
             // Two wallpapers taking turns with a sweeping transition.
             let k = wave(t, 4.0);
@@ -316,15 +371,44 @@ fn draw_art(cr: *mut Cairo, art: Art, r: Rect, t: f64, cfg: &Config, style: &Sty
                 cb::draw_pango_text(cr, screen.x + 20.0, screen.y + 13.0, "Filters", "Inter, Sans 11px", (1.0, 1.0, 1.0, 0.9), None);
             }
         }
-        Art::Desktop => {
+        Art::Bar => {
             wall(cr, screen, sec, ter);
             let s = screen;
             if cfg.bar.enabled {
-                let k = ((t * 2.5).min(1.0)).powf(0.5);
-                cb::fill_rounded_rect(cr, s.x + 6.0, s.y + 6.0 - (1.0 - k) * 20.0, s.w - 12.0, 16.0, 8.0, with_a((0.08, 0.08, 0.1, 1.0), 0.8 * k));
-                for i in 0..4 {
-                    cb::fill_circle(cr, s.x + 18.0 + i as f64 * 12.0, s.y + 14.0, 3.0, with_a(acc, k));
+                // The bar in its style, sliding in (and away and back while it auto-hides).
+                let k = ((t * 2.5).min(1.0)).powf(0.5) * if cfg.bar.autohide { 1.0 - 0.9 * (wave(t, 4.0) - 0.5).max(0.0) * 2.0 } else { 1.0 };
+                let b = Rect { x: s.x + 6.0, y: s.y + 6.0 - (1.0 - k) * 24.0, w: s.w - 12.0, h: 18.0 };
+                let style = cfg.bar.style_id();
+                let (fill, dot) = match style {
+                    "halftone" => ((0.96, 0.92, 0.82, 1.0), (0.1, 0.1, 0.1, 1.0)),
+                    "terminal" => ((0.06, 0.07, 0.06, 1.0), (0.45, 0.95, 0.45, 1.0)),
+                    "constellation" => ((0.05, 0.06, 0.14, 1.0), (1.0, 1.0, 1.0, 1.0)),
+                    _ => ((0.08, 0.08, 0.1, 1.0), acc),
+                };
+                cb::fill_rounded_rect(cr, b.x, b.y, b.w, b.h, if style == "halftone" { 3.0 } else { 9.0 }, with_a(fill, 0.9 * k));
+                match style {
+                    "halftone" => cb::stroke_rounded_rect(cr, b.x, b.y, b.w, b.h, 3.0, with_a((0.1, 0.1, 0.1, 1.0), k), 2.0),
+                    "terminal" => cb::fill_rounded_rect(cr, b.x, b.y, 34.0, b.h, 9.0, with_a(dot, k)),
+                    "prism" => {
+                        let colors = [(0.95, 0.3, 0.3), (0.98, 0.7, 0.2), (0.4, 0.85, 0.4), (0.3, 0.6, 0.98), (0.6, 0.4, 0.95)];
+                        let seg = (b.w - 20.0) / colors.len() as f64;
+                        for (i, c) in colors.iter().enumerate() {
+                            cb::fill_rounded_rect(cr, b.x + 10.0 + i as f64 * seg, b.y + b.h - 2.0, seg, 2.0, 0.0, (c.0, c.1, c.2, 0.9 * k));
+                        }
+                    }
+                    "constellation" => {
+                        for i in 0..14 {
+                            let twinkle = 0.3 + 0.7 * wave(t * 0.7 + i as f64 * 0.37, 1.0);
+                            cb::fill_circle(cr, b.x + 50.0 + (i * 37 % 260) as f64, b.y + 4.0 + (i * 7 % 10) as f64, 1.0, with_a(dot, twinkle * k));
+                        }
+                    }
+                    _ => {}
                 }
+                let x0 = if style == "terminal" { b.x + 44.0 } else { b.x + 12.0 };
+                for i in 0..4 {
+                    cb::fill_circle(cr, x0 + i as f64 * 12.0, b.y + b.h / 2.0, 3.0, with_a(dot, k * if i == 1 { 1.0 } else { 0.5 }));
+                }
+                cb::fill_rounded_rect(cr, b.x + b.w / 2.0 - 24.0, b.y + b.h / 2.0 - 3.0, 48.0, 6.0, 3.0, with_a(dot, 0.7 * k));
             }
             if cfg.dock.enabled {
                 let k = ((t * 2.5 - 0.3).clamp(0.0, 1.0)).powf(0.5);
@@ -335,6 +419,10 @@ fn draw_art(cr: *mut Cairo, art: Art, r: Rect, t: f64, cfg: &Config, style: &Sty
                     cb::fill_rounded_rect(cr, s.x + (s.w - dw) / 2.0 + 10.0 + i as f64 * 21.0, s.y + s.h - 26.0 + (1.0 - k) * 30.0 + bob, 16.0, 16.0, 4.0, with_a([acc, sec, ter, fg, acc][i], 0.9 * k));
                 }
             }
+        }
+        Art::Desktop => {
+            wall(cr, screen, sec, ter);
+            let s = screen;
             let l = &cfg.desktop_layout;
             if l.clock.visible {
                 let now = chrono_hm();
@@ -358,6 +446,24 @@ fn draw_art(cr: *mut Cairo, art: Art, r: Rect, t: f64, cfg: &Config, style: &Sty
             }
             if l.weather.visible {
                 cb::fill_circle(cr, s.x + s.w - 52.0, s.y + s.h - 58.0, 12.0, (1.0, 0.85, 0.3, 0.95));
+            }
+            if l.notes.visible {
+                let n = Rect { x: s.x + 16.0, y: s.y + 78.0, w: 64.0, h: 44.0 };
+                cb::fill_rounded_rect(cr, n.x, n.y, n.w, n.h, 6.0, (0.0, 0.0, 0.0, 0.35));
+                for k in 0..3 {
+                    cb::fill_rounded_rect(cr, n.x + 8.0, n.y + 9.0 + k as f64 * 10.0, 40.0 - k as f64 * 8.0, 4.0, 2.0, (1.0, 1.0, 1.0, 0.6));
+                }
+            }
+            if l.timer.visible {
+                let (tx, ty) = (s.x + s.w - 52.0, s.y + s.h * 0.5);
+                cb::stroke_circle(cr, tx, ty, 14.0, (1.0, 1.0, 1.0, 0.25), 3.0);
+                unsafe {
+                    cb::cairo_new_path(cr);
+                    cb::cairo_arc(cr, tx, ty, 14.0, -std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * (1.0 - (t % 6.0) / 6.0));
+                    cb::cairo_set_source_rgba(cr, acc.0, acc.1, acc.2, 0.95);
+                    cb::cairo_set_line_width(cr, 3.0);
+                    cb::cairo_stroke(cr);
+                }
             }
             if l.cat.visible {
                 // A sleeping cat that breathes.
@@ -566,7 +672,7 @@ impl CardView for GuideView {
                     cb::draw_pango_text(cr, x, ry, row.title, &f(15.0, "Medium"), with_a(fg, entrance), Some(w as i32));
                     let b = Rect { x: x + w - 110.0, y: ry + 22.0, w: 110.0, h: 34.0 };
                     let path = get(&cfg);
-                    let shown = if path.trim().is_empty() { "Not set".to_string() } else { path };
+                    let shown = if path.trim().is_empty() { "Default".to_string() } else { path };
                     let field = Rect { x, y: ry + 22.0, w: w - 122.0, h: 34.0 };
                     cb::fill_rounded_rect(cr, field.x, field.y, field.w, field.h, 10.0, with_a(fg, 0.06));
                     cb::draw_pango_text(cr, field.x + 12.0, field.y + 8.0, &shown, &f(13.0, ""), with_a(fg, 0.85 * entrance), Some((field.w - 24.0) as i32));
@@ -768,9 +874,9 @@ mod tests {
     #[test]
     fn every_row_exists_in_settings() {
         for page in PAGES {
-            let found: Vec<&str> = crate::settings::guide_rows(page.rows).iter().map(|r| r.title).collect();
-            for (tab, title) in page.rows {
-                assert!(found.contains(title), "{}: no row \"{title}\" on Settings tab {tab}", page.title);
+            for row in page.rows {
+                let found = crate::settings::guide_rows(std::slice::from_ref(row));
+                assert_eq!(found.len(), 1, "{}: no row \"{}\" on Settings tab {}", page.title, row.1, row.0);
             }
         }
     }

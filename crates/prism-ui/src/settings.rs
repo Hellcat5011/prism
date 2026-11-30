@@ -335,14 +335,26 @@ pub(crate) fn guide_rows(want: &[(usize, &str)]) -> Vec<GuideRow> {
                     Control::Switch(g, s) => GuideControl::Switch(*g, *s),
                     Control::Combo { options, get, set, .. } => GuideControl::Choice(*options, *get, *set),
                     Control::Text { get, set, browse: true, .. } => GuideControl::Folder(*get, *set),
+                    // The bar's style previews become a plain choice of their names.
+                    Control::BarStyles => GuideControl::Choice(|_| opts(&bar::STYLES), |c| c.bar.style_id().to_string(), |c, v| c.bar.set_style(v)),
                     _ => return None,
                 };
                 // Widgets rows follow the widget chosen on that tab; the guide shows them all.
                 let visible = if r.tab == WIDGETS_TAB { always } else { r.visible };
-                Some(GuideRow { title: r.title, control, visible })
+                Some(GuideRow { title: guide_title(*tab, r.title), control, visible })
             })
         })
         .collect()
+}
+
+/// A row's name in the guide, where it stands without its Settings tab around it.
+fn guide_title(tab: usize, title: &'static str) -> &'static str {
+    match (tab, title) {
+        (5, "Style") => "Bar Style",
+        (5, "Auto-Hide") => "Hide the Bar",
+        (5, "Notifications") => "Notifications on the Bar",
+        _ => title,
+    }
 }
 
 /// A row's subtitle; the depth status row shows the last runtime status.
