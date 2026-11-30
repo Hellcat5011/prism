@@ -20,30 +20,40 @@ when idle. It started as a Quickshell/QML shell.
 
 Click the picture, the arrows or a thumbnail to go through them.
 
-<p align="center"><a href="docs/gallery/02.md"><img src="assets/screenshots/desktop-with-widgets.png" alt="Desktop with widgets and wallpaper depth"></a></p>
+<p align="center"><a href="docs/gallery/02.md"><img src="assets/screenshots/desktop-with-widgets.jpg" alt="Desktop: widgets, the Prism bar, synced lyrics"></a></p>
 
-<p align="center"><a href="docs/gallery/19.md">◀ Previous</a> &nbsp;·&nbsp; <b>1 / 19</b> &nbsp;·&nbsp; Desktop with widgets and wallpaper depth &nbsp;·&nbsp; <a href="docs/gallery/02.md">Next ▶</a></p>
+<p align="center"><a href="docs/gallery/29.md">◀ Previous</a> &nbsp;·&nbsp; <b>1 / 29</b> &nbsp;·&nbsp; Desktop: widgets, the Prism bar, synced lyrics &nbsp;·&nbsp; <a href="docs/gallery/02.md">Next ▶</a></p>
 
 <p align="center">
-<a href="docs/gallery/01.md"><img src="assets/screenshots/thumbs/desktop-with-widgets.jpg" width="88" alt="Desktop with widgets and wallpaper depth" title="Desktop with widgets and wallpaper depth"></a>
-<a href="docs/gallery/02.md"><img src="assets/screenshots/thumbs/spotlight-search.jpg" width="88" alt="Spotlight search" title="Spotlight search"></a>
-<a href="docs/gallery/03.md"><img src="assets/screenshots/thumbs/app-launcher.jpg" width="88" alt="Launcher: Classic" title="Launcher: Classic"></a>
-<a href="docs/gallery/04.md"><img src="assets/screenshots/thumbs/launcher-slices.jpg" width="88" alt="Launcher: Slices" title="Launcher: Slices"></a>
-<a href="docs/gallery/05.md"><img src="assets/screenshots/thumbs/launcher-spectrum.jpg" width="88" alt="Launcher: Spectrum" title="Launcher: Spectrum"></a>
-<a href="docs/gallery/06.md"><img src="assets/screenshots/thumbs/launcher-deck.jpg" width="88" alt="Launcher: Deck" title="Launcher: Deck"></a>
-<a href="docs/gallery/07.md"><img src="assets/screenshots/thumbs/notification-center.jpg" width="88" alt="Notification center" title="Notification center"></a>
-<a href="docs/gallery/08.md"><img src="assets/screenshots/thumbs/wallpaper-selector.jpg" width="88" alt="Wallpaper selector" title="Wallpaper selector"></a>
-<a href="docs/gallery/09.md"><img src="assets/screenshots/thumbs/clipboard.jpg" width="88" alt="Clipboard history" title="Clipboard history"></a>
-<a href="docs/gallery/10.md"><img src="assets/screenshots/thumbs/keybinds.jpg" width="88" alt="Keybind viewer" title="Keybind viewer"></a>
-<a href="docs/gallery/11.md"><img src="assets/screenshots/thumbs/lockscreen.jpg" width="88" alt="Lock screen: Classic" title="Lock screen: Classic"></a>
-<a href="docs/gallery/12.md"><img src="assets/screenshots/thumbs/lockscreen-stencil.jpg" width="88" alt="Lock screen: Stencil" title="Lock screen: Stencil"></a>
-<a href="docs/gallery/13.md"><img src="assets/screenshots/thumbs/lockscreen-sentence.jpg" width="88" alt="Lock screen: Sentence" title="Lock screen: Sentence"></a>
-<a href="docs/gallery/14.md"><img src="assets/screenshots/thumbs/lockscreen-aperture.jpg" width="88" alt="Lock screen: Aperture" title="Lock screen: Aperture"></a>
-<a href="docs/gallery/15.md"><img src="assets/screenshots/thumbs/lockscreen-tide.jpg" width="88" alt="Lock screen: Tide" title="Lock screen: Tide"></a>
-<a href="docs/gallery/16.md"><img src="assets/screenshots/thumbs/lockscreen-ink.jpg" width="88" alt="Lock screen: Ink" title="Lock screen: Ink"></a>
-<a href="docs/gallery/17.md"><img src="assets/screenshots/thumbs/lockscreen-fireflies.jpg" width="88" alt="Lock screen: Fireflies" title="Lock screen: Fireflies"></a>
-<a href="docs/gallery/18.md"><img src="assets/screenshots/thumbs/lockscreen-halftone.jpg" width="88" alt="Lock screen: Halftone" title="Lock screen: Halftone"></a>
-<a href="docs/gallery/19.md"><img src="assets/screenshots/thumbs/lockscreen-rings.jpg" width="88" alt="Lock screen: Rings" title="Lock screen: Rings"></a>
+<a href="docs/gallery/01.md"><img src="assets/screenshots/thumbs/desktop-with-widgets.jpg" width="88" alt="Desktop: widgets, the Prism bar, synced lyrics" title="Desktop: widgets, the Prism bar, synced lyrics"></a>
+<a href="docs/gallery/02.md"><img src="assets/screenshots/thumbs/bar-styles.jpg" width="88" alt="Bar styles: Classic, Prism, Halftone, Terminal, Constellation" title="Bar styles: Classic, Prism, Halftone, Terminal, Constellation"></a>
+<a href="docs/gallery/03.md"><img src="assets/screenshots/thumbs/spotlight-search.jpg" width="88" alt="Spotlight search" title="Spotlight search"></a>
+<a href="docs/gallery/04.md"><img src="assets/screenshots/thumbs/launcher-classic.jpg" width="88" alt="Launcher: Classic" title="Launcher: Classic"></a>
+<a href="docs/gallery/05.md"><img src="assets/screenshots/thumbs/launcher-slices.jpg" width="88" alt="Launcher: Slices" title="Launcher: Slices"></a>
+<a href="docs/gallery/06.md"><img src="assets/screenshots/thumbs/launcher-spectrum.jpg" width="88" alt="Launcher: Spectrum" title="Launcher: Spectrum"></a>
+<a href="docs/gallery/07.md"><img src="assets/screenshots/thumbs/launcher-deck.jpg" width="88" alt="Launcher: Deck" title="Launcher: Deck"></a>
+<a href="docs/gallery/08.md"><img src="assets/screenshots/thumbs/launcher-pixel.jpg" width="88" alt="Launcher: Pixel" title="Launcher: Pixel"></a>
+<a href="docs/gallery/09.md"><img src="assets/screenshots/thumbs/notification-center.jpg" width="88" alt="Control Centre" title="Control Centre"></a>
+<a href="docs/gallery/10.md"><img src="assets/screenshots/thumbs/calendar.jpg" width="88" alt="Calendar" title="Calendar"></a>
+<a href="docs/gallery/11.md"><img src="assets/screenshots/thumbs/phone.jpg" width="88" alt="Phone" title="Phone"></a>
+<a href="docs/gallery/12.md"><img src="assets/screenshots/thumbs/settings.jpg" width="88" alt="Settings" title="Settings"></a>
+<a href="docs/gallery/13.md"><img src="assets/screenshots/thumbs/wallpaper-selector.jpg" width="88" alt="Wallpaper selector" title="Wallpaper selector"></a>
+<a href="docs/gallery/14.md"><img src="assets/screenshots/thumbs/clipboard.jpg" width="88" alt="Clipboard history" title="Clipboard history"></a>
+<a href="docs/gallery/15.md"><img src="assets/screenshots/thumbs/keybinds.jpg" width="88" alt="Keybind viewer" title="Keybind viewer"></a>
+<a href="docs/gallery/16.md"><img src="assets/screenshots/thumbs/power-cards.jpg" width="88" alt="Power menu: Floating Cards" title="Power menu: Floating Cards"></a>
+<a href="docs/gallery/17.md"><img src="assets/screenshots/thumbs/power-glide.jpg" width="88" alt="Power menu: Glide Bar" title="Power menu: Glide Bar"></a>
+<a href="docs/gallery/18.md"><img src="assets/screenshots/thumbs/power-split.jpg" width="88" alt="Power menu: Split Panel" title="Power menu: Split Panel"></a>
+<a href="docs/gallery/19.md"><img src="assets/screenshots/thumbs/power-shutters.jpg" width="88" alt="Power menu: Shutters" title="Power menu: Shutters"></a>
+<a href="docs/gallery/20.md"><img src="assets/screenshots/thumbs/power-orbit.jpg" width="88" alt="Power menu: Orbit" title="Power menu: Orbit"></a>
+<a href="docs/gallery/21.md"><img src="assets/screenshots/thumbs/lockscreen.jpg" width="88" alt="Lock screen: Classic" title="Lock screen: Classic"></a>
+<a href="docs/gallery/22.md"><img src="assets/screenshots/thumbs/lockscreen-stencil.jpg" width="88" alt="Lock screen: Stencil" title="Lock screen: Stencil"></a>
+<a href="docs/gallery/23.md"><img src="assets/screenshots/thumbs/lockscreen-sentence.jpg" width="88" alt="Lock screen: Sentence" title="Lock screen: Sentence"></a>
+<a href="docs/gallery/24.md"><img src="assets/screenshots/thumbs/lockscreen-aperture.jpg" width="88" alt="Lock screen: Aperture" title="Lock screen: Aperture"></a>
+<a href="docs/gallery/25.md"><img src="assets/screenshots/thumbs/lockscreen-tide.jpg" width="88" alt="Lock screen: Tide" title="Lock screen: Tide"></a>
+<a href="docs/gallery/26.md"><img src="assets/screenshots/thumbs/lockscreen-ink.jpg" width="88" alt="Lock screen: Ink" title="Lock screen: Ink"></a>
+<a href="docs/gallery/27.md"><img src="assets/screenshots/thumbs/lockscreen-fireflies.jpg" width="88" alt="Lock screen: Fireflies" title="Lock screen: Fireflies"></a>
+<a href="docs/gallery/28.md"><img src="assets/screenshots/thumbs/lockscreen-halftone.jpg" width="88" alt="Lock screen: Halftone" title="Lock screen: Halftone"></a>
+<a href="docs/gallery/29.md"><img src="assets/screenshots/thumbs/lockscreen-rings.jpg" width="88" alt="Lock screen: Rings" title="Lock screen: Rings"></a>
 </p>
 
 ## ✨ Features
