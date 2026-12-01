@@ -182,6 +182,51 @@ impl chacha20poly1305::aead::Buffer for SecureVec {
     }
 }
 
+/// Working memory too large to lock in RAM (Argon2's 256 MiB would spend the whole
+/// RLIMIT_MEMLOCK budget): page-aligned, zero-filled, left out of core dumps and forked
+/// children, and wiped before it is returned. It may be swapped.
+pub struct Scratch {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+unsafe impl Send for Scratch {}
+
+impl Scratch {
+    pub fn new(len: usize) -> Scratch {
+        let pg = page();
+        let len = len.max(1).div_ceil(pg) * pg;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(len, pg).expect("layout"));
+        }
+        unsafe {
+            libc::madvise(p, len, libc::MADV_DONTDUMP);
+            libc::madvise(p, len, libc::MADV_WIPEONFORK);
+        }
+        Scratch { ptr: NonNull::new(p as *mut u8).expect("mmap gave null"), len }
+    }
+
+    /// The memory as `n` values of `T`.
+    ///
+    /// # Safety
+    /// `T` must be valid for any bytes (plain integers), with an alignment of at most a page,
+    /// and `n * size_of::<T>()` must fit in the length asked for.
+    pub unsafe fn as_mut_slice_of<T>(&mut self, n: usize) -> &mut [T] {
+        assert!(n * std::mem::size_of::<T>() <= self.len && std::mem::align_of::<T>() <= page());
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr() as *mut T, n) }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len).zeroize();
+            libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.len);
+        }
+    }
+}
+
 /// Keep this process's memory out of core dumps and away from debuggers of the same user
 /// (`PR_SET_DUMPABLE` 0 also blocks ptrace by non-root processes).
 pub fn harden_process() {
@@ -212,6 +257,35 @@ mod tests {
         assert_eq!(SecureVec::from_slice(b"x"), SecureVec::from_slice(b"x"));
         assert_ne!(SecureVec::from_slice(b"x"), SecureVec::from_slice(b"y"));
         assert_eq!(format!("{v:?}"), "<2 secret bytes>");
+    }
+
+    #[test]
+    fn scratch_is_zeroed_and_not_dumped() {
+        let mut s = Scratch::new(3 * 1024);
+        let v: &mut [u64] = unsafe { s.as_mut_slice_of(384) };
+        assert!(v.iter().all(|x| *x == 0));
+        v[383] = 7;
+        let addr = v.as_ptr() as usize;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut lines = smaps.lines();
+        let mut found = false;
+        while let Some(l) = lines.next() {
+            let Some((range, _)) = l.split_once(' ') else { continue };
+            let Some((a, b)) = range.split_once('-') else { continue };
+            let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+            if !(a..b).contains(&addr) {
+                continue;
+            }
+            for l in lines.by_ref() {
+                if let Some(f) = l.strip_prefix("VmFlags:") {
+                    assert!(f.contains(" dd"), "not marked dont-dump: {f}");
+                    found = true;
+                    break;
+                }
+            }
+            break;
+        }
+        assert!(found, "mapping not found in smaps");
     }
 
     #[test]

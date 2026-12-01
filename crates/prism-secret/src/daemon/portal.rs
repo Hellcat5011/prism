@@ -1,6 +1,12 @@
 //! The Secret portal backend (org.freedesktop.impl.portal.Secret): each sandboxed app gets its
 //! own random 64-byte key, kept in the default keyring as "Application key for <app id>" with
-//! the attribute app_id, and written to the file descriptor the portal passes.
+//! the attributes app_id and xdg:schema org.freedesktop.portal.Secret (as gnome-keyring keeps
+//! them), and written to the file descriptor the portal passes.
+//!
+//! Only xdg-desktop-portal itself is answered: root's executable of that name in a system
+//! folder. A key is taken only from an item the portal made (owner `PORTAL_OWNER`) or one with
+//! no owner at all (brought from gnome-keyring by the switch, or made before owners were
+//! kept); an app storing an item with someone's app_id never has it used as that app's key.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -13,6 +19,26 @@ use super::*;
 use crate::secmem::SecureVec;
 
 pub const PATH: &str = "/org/freedesktop/portal/desktop";
+/// The owner recorded for application keys.
+pub const PORTAL_OWNER: &str = "portal:xdg-desktop-portal";
+const PORTAL_SCHEMA: &str = "org.freedesktop.portal.Secret";
+/// Where distributions install xdg-desktop-portal.
+const PORTAL_DIRS: [&str; 4] = ["/usr/lib", "/usr/libexec", "/usr/lib/xdg-desktop-portal", "/usr/local/libexec"];
+
+/// `id` (an executable path, from `access::identify`) is the real xdg-desktop-portal: in a
+/// system folder, the file and the folder root's. `PRISM_SECRET_TEST_PORTAL` names one more
+/// path, for the tests (whoever sets prism-secretd's environment can already replace it).
+fn is_portal(id: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let p = std::path::Path::new(id);
+    if std::env::var_os("PRISM_SECRET_TEST_PORTAL").is_some_and(|t| t == p.as_os_str()) {
+        return true;
+    }
+    let root_owned = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0);
+    p.file_name().is_some_and(|n| n == "xdg-desktop-portal")
+        && p.parent().is_some_and(|d| PORTAL_DIRS.iter().any(|x| d == std::path::Path::new(x)) && root_owned(d))
+        && root_owned(p)
+}
 
 pub struct PortalObj {
     pub d: Arc<Daemon>,
@@ -33,7 +59,7 @@ impl PortalObj {
         // Only the portal itself names the app: any other caller could ask for anyone's key.
         let caller = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
         let app = super::access::identify(&self.d, conn, &caller).await;
-        if !app.id.rsplit('/').next().is_some_and(|n| n == "xdg-desktop-portal") {
+        if !is_portal(&app.id) {
             eprintln!("[prism-secretd] Secret portal request from {}, which is not xdg-desktop-portal: refused", app.id);
             return (2, HashMap::new());
         }
@@ -76,12 +102,22 @@ fn retrieve(d: &Arc<Daemon>, app_id: &str) -> Option<SecureVec> {
         let mut st = d.state();
         let c = st.colls.get_mut(&name)?;
         let k = c.open_mut()?;
-        if let Some(id) = k.collection.search(&attrs).first() {
+        // The portal's own item first, else one without an owner; never another app's.
+        let found = k.collection.search(&attrs);
+        let pick = found
+            .iter()
+            .find(|id| super::access::owner(k, **id).as_deref() == Some(PORTAL_OWNER))
+            .or_else(|| found.iter().find(|id| super::access::owner(k, **id).is_none()));
+        if let Some(id) = pick {
             return k.collection.get(*id).map(|i| i.secret.clone());
         }
         let mut raw = SecureVec::from_slice(&[0u8; 64]);
         getrandom::getrandom(&mut raw).ok()?;
+        let mut attrs = attrs;
+        attrs.insert(store::SCHEMA_ATTR.to_string(), PORTAL_SCHEMA.to_string());
         let id = k.collection.add(&format!("Application key for {app_id}"), attrs, "application/octet-stream", raw.clone(), store::now());
+        let portal = super::access::App { id: PORTAL_OWNER.into(), name: "xdg-desktop-portal".into(), trusted: false };
+        super::access::set_owner(k, id, &portal);
         if let Err(e) = c.save() {
             eprintln!("[prism-secretd] saving an application key: {e}");
             return None;

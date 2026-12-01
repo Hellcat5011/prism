@@ -129,6 +129,9 @@ pub struct State {
     pub apps: HashMap<String, access::App>,
     /// The unlock card open for each collection (its prompter id).
     pub unlock_cards: HashMap<String, String>,
+    /// Access answers for unidentified apps, (collection, app id): kept only while their bus
+    /// connection lasts (the id ends with "@<unique name>").
+    pub transient: HashMap<(String, String), bool>,
     pub counter: u64,
 }
 
@@ -305,7 +308,7 @@ pub fn run() -> i32 {
     let d = Arc::new(Daemon {
         dir,
         params: Params::DEFAULT,
-        st: Mutex::new(State { colls, aliases, sessions: HashMap::new(), prompts: HashMap::new(), apps: HashMap::new(), unlock_cards: HashMap::new(), counter: 0 }),
+        st: Mutex::new(State { colls, aliases, sessions: HashMap::new(), prompts: HashMap::new(), apps: HashMap::new(), unlock_cards: HashMap::new(), transient: HashMap::new(), counter: 0 }),
         conn: OnceLock::new(),
     });
     let built = (|| -> zbus::Result<zbus::blocking::Connection> {

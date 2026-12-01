@@ -165,6 +165,8 @@ impl Sandbox {
 
     pub fn env(&self, c: &mut Command) {
         c.env("DBUS_SESSION_BUS_ADDRESS", &self.addr).env("HOME", self.root.join("home")).env_remove("XDG_DATA_HOME");
+        // The one extra path the portal backend answers (a copy of busctl, see the portal test).
+        c.env("PRISM_SECRET_TEST_PORTAL", self.root.join("xdg-desktop-portal"));
     }
 
     pub fn start(&mut self) {
@@ -246,6 +248,52 @@ impl Sandbox {
         }
         let out = wait_timeout(child, Duration::from_secs(30));
         (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string())
+    }
+}
+
+impl Sandbox {
+    /// Run prism-secretd (a trusted caller of org.prism.Secret) with `args`; (exit code, stdout).
+    pub fn secretd(&self, args: &[&str], stdin: Option<&[u8]>) -> (i32, String) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_prism-secretd"));
+        self.env(&mut c);
+        c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().expect("prism-secretd");
+        {
+            let mut i = child.stdin.take().unwrap();
+            if let Some(s) = stdin {
+                i.write_all(s).unwrap();
+            }
+        }
+        let out = wait_timeout(child, Duration::from_secs(30));
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// Unlock every collection with `pw` as the lock screen and the PAM helper do (through
+    /// `prism-secretd --login-unlock`). True when none is left locked.
+    pub fn unlock_with(&self, pw: &[u8]) -> bool {
+        match self.secretd(&["--login-unlock"], Some(pw)) {
+            (0, _) => true,
+            (5, _) => false,
+            (code, out) => panic!("prism-secretd --login-unlock exited with {code}: {out} {}", self.log()),
+        }
+    }
+
+    /// The remembered access answers for the default keyring: (id, allowed, name).
+    pub fn access_list(&self) -> Vec<(String, bool, String)> {
+        let (code, out) = self.secretd(&["--access"], None);
+        assert_eq!(code, 0, "prism-secretd --access: {out}");
+        out.lines()
+            .filter_map(|l| {
+                let mut f = l.splitn(3, '\t');
+                Some((f.next()?.to_string(), f.next()? == "allow", f.next().unwrap_or("").to_string()))
+            })
+            .collect()
+    }
+
+    pub fn forget_access(&self, id: &str) -> bool {
+        let (code, out) = self.secretd(&["--forget-access", id], None);
+        assert_eq!(code, 0, "prism-secretd --forget-access: {out}");
+        out.trim() == "forgotten"
     }
 }
 

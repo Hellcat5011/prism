@@ -208,7 +208,7 @@ fn change_password() {
     assert!(matches!(locked.unlock(b"hunter2"), Err(Error::WrongPassword)));
     let open = locked.unlock(b"correct horse").unwrap();
     same(&k, &open);
-    // Same hash key: searches still work, and give what they gave before.
+    // A new hash key: searches still give what they gave before.
     let q = attrs(&[("server", "github.com")]);
     assert_eq!(locked.search(&q), before.search(&q));
     // New cost settings are kept.
@@ -216,6 +216,30 @@ fn change_password() {
     let mut k = open;
     k.change_password(b"x", slower).unwrap();
     assert_eq!(LockedKeyring::parse(k.to_bytes().unwrap()).unwrap().params(), slower);
+}
+
+#[test]
+fn password_change_leaves_no_copy_under_the_old_password() {
+    let d = dir("rekey");
+    let path = d.join("login.pkr");
+    let mut k = sample();
+    k.save(&path).unwrap();
+    k.collection.add("Later", attrs(&[("n", "1")]), "text/plain", secret(b"later"), 2000);
+    k.save(&path).unwrap();
+    let old_copy = std::fs::read(&path).unwrap();
+    k.change_password(b"correct horse", FAST).unwrap();
+    k.save_replacing_backup(&path).unwrap();
+    for p in [path.clone(), backup_path(&path)] {
+        let l = LockedKeyring::read(&p).unwrap();
+        assert!(matches!(l.unlock(b"hunter2"), Err(Error::WrongPassword)), "{}", p.display());
+        same(&k, &l.unlock(b"correct horse").unwrap());
+    }
+    // An older copy opens with the old password, but only to what it held.
+    let old = LockedKeyring::parse(old_copy).unwrap().unlock(b"hunter2").unwrap();
+    k.collection.add("After the change", BTreeMap::new(), "text/plain", secret(b"new"), 3000);
+    k.save(&path).unwrap();
+    assert_eq!(old.collection.items.len() + 1, k.collection.items.len());
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

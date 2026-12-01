@@ -131,11 +131,17 @@ pub fn run(d: &Arc<Daemon>, job: Job) -> (bool, Option<Value<'static>>) {
             None => (true, None),
         },
         Job::Delete { coll } => {
-            let label = d.state().colls.get(&coll).map(|c| c.label()).unwrap_or_default();
+            let (label, file) = {
+                let st = d.state();
+                let c = st.colls.get(&coll);
+                (c.map(|c| c.label()).unwrap_or_default(), c.and_then(|c| c.file.as_ref()).map(|f| f.display().to_string()).unwrap_or_default())
+            };
+            // Says what happens: the file is set aside (still locked with its password), not
+            // destroyed, so a mistaken delete can be undone.
             let props = [
                 ("title", "Delete keyring".to_string()),
                 ("message", format!("Delete the keyring “{label}”?")),
-                ("description", "Every password in it is lost. This cannot be undone.".to_string()),
+                ("description", format!("Apps no longer see its passwords. Its file is kept aside, still locked with its password, as {file}.deleted-<time>; remove that file to delete it for good.")),
                 ("continue", "Delete".to_string()),
             ];
             if !ask::confirm(d.conn(), &props) {
@@ -368,6 +374,8 @@ pub fn watch_owners(d: Arc<Daemon>) {
                     }
                     let prompts: Vec<String> = st.prompts.iter().filter(|(_, p)| p.owner == name).map(|(p, _)| p.clone()).collect();
                     st.apps.remove(&name);
+                    let tail = format!("@{name}");
+                    st.transient.retain(|(_, app), _| !app.ends_with(&tail));
                     (sessions, prompts)
                 };
                 for s in sessions {
@@ -382,60 +390,84 @@ pub fn watch_owners(d: Arc<Daemon>) {
 }
 
 /// Re-wrap every saved collection that opens with `old` under `new` (Argon2 runs without the
-/// state lock; a collection changed meanwhile is skipped). Returns how many changed.
+/// state lock). A collection that changed meanwhile is read again (at most three times, then
+/// left as it is). Returns how many changed.
 pub fn change_password(d: &Daemon, old: &[u8], new: &[u8]) -> u32 {
     let names: Vec<String> = d.state().colls.iter().filter(|(_, c)| c.file.is_some()).map(|(n, _)| n.clone()).collect();
     let mut changed = 0;
     for name in names {
-        // The current bytes, whether open or locked: opened with the old password here.
-        let bytes = {
-            let st = d.state();
-            let Some(c) = st.colls.get(&name) else { continue };
-            match &c.data {
-                Data::Open(k) => k.to_bytes().ok(),
-                Data::Locked(l) => Some(l.bytes().to_vec()),
-            }
-        };
-        let Some(bytes) = bytes else { continue };
-        let Ok(mut k) = LockedKeyring::parse(bytes).and_then(|l| l.unlock(old)) else { continue };
-        if k.change_password(new, d.params).is_err() {
-            continue;
-        }
-        let mut st = d.state();
-        let Some(c) = st.colls.get_mut(&name) else { continue };
-        let was_open = !c.locked();
-        // Keep what the collection holds now (it may have changed while Argon2 ran): only the
-        // new wrapping is taken over.
-        let next = match std::mem::replace(&mut c.data, Data::Locked(LockedKeyring::parse(k.to_bytes().unwrap_or_default()).unwrap_or_else(|_| unreachable_locked()))) {
-            Data::Open(mut cur) => {
-                cur.take_keys_from(&k);
-                cur
-            }
-            Data::Locked(_) => k,
-        };
-        if let Some(f) = &c.file {
-            if let Err(e) = next.save(f) {
-                eprintln!("[prism-secretd] {name}: saving the new password: {e}");
-            }
-        }
-        c.data = if was_open {
-            Data::Open(next)
-        } else {
-            match next.lock() {
-                Ok(l) => Data::Locked(l),
-                Err(e) => {
-                    eprintln!("[prism-secretd] {name}: {e}");
-                    continue;
+        for _attempt in 0..3 {
+            match change_one(d, &name, old, new) {
+                Change::Done => {
+                    changed += 1;
+                    break;
                 }
+                Change::Skip => break,
+                Change::Retry => continue,
             }
-        };
-        changed += 1;
+        }
     }
     eprintln!("[prism-secretd] login password changed: {changed} keyring(s) follow it");
     changed
 }
 
-fn unreachable_locked() -> LockedKeyring {
-    let k = Keyring::create("", b"", Params { memory_kib: 8, passes: 1, lanes: 1 }, 0).expect("empty keyring");
-    LockedKeyring::parse(k.to_bytes().expect("bytes")).expect("parses")
+enum Change {
+    Done,
+    /// Does not open with the old password, or could not be saved.
+    Skip,
+    /// Locked or unlocked meanwhile: what was re-keyed may be older than what it holds now.
+    Retry,
+}
+
+fn change_one(d: &Daemon, name: &str, old: &[u8], new: &[u8]) -> Change {
+    // The current bytes, whether open or locked: opened with the old password here.
+    let (bytes, was_open) = {
+        let st = d.state();
+        let Some(c) = st.colls.get(name) else { return Change::Skip };
+        match &c.data {
+            Data::Open(k) => match k.to_bytes() {
+                Ok(b) => (b, true),
+                Err(_) => return Change::Skip,
+            },
+            Data::Locked(l) => (l.bytes().to_vec(), false),
+        }
+    };
+    let Ok(mut k) = LockedKeyring::parse(bytes.clone()).and_then(|l| l.unlock(old)) else { return Change::Skip };
+    if k.change_password(new, d.params).is_err() {
+        return Change::Skip;
+    }
+    let mut st = d.state();
+    let Some(c) = st.colls.get_mut(name) else { return Change::Skip };
+    let Some(file) = c.file.clone() else { return Change::Skip };
+    match &mut c.data {
+        // Still open: keep what it holds now (it may have changed while Argon2 ran) and take
+        // over only the new keys.
+        Data::Open(cur) if was_open => {
+            let before = cur.keys_snapshot();
+            cur.take_keys_from(&k);
+            if let Err(e) = cur.save_replacing_backup(&file) {
+                eprintln!("[prism-secretd] {name}: saving the new password: {e}");
+                cur.restore_keys(before);
+                return Change::Skip;
+            }
+            Change::Done
+        }
+        // Still locked with the same bytes: what was re-keyed is what it holds.
+        Data::Locked(l) if !was_open && l.bytes() == bytes.as_slice() => {
+            let locked = match k.to_bytes().and_then(LockedKeyring::parse) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("[prism-secretd] {name}: {e}");
+                    return Change::Skip;
+                }
+            };
+            if let Err(e) = store::write_atomic(&file, locked.bytes()).and_then(|_| store::replace_backup(&file)) {
+                eprintln!("[prism-secretd] {name}: saving the new password: {e}");
+                return Change::Skip;
+            }
+            c.data = Data::Locked(locked);
+            Change::Done
+        }
+        _ => Change::Retry,
+    }
 }

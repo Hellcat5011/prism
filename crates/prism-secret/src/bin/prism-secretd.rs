@@ -5,6 +5,11 @@
 //! copying the passwords back into gnome-keyring when asked.
 //! `--login-unlock` / `--change-password`: run by pam_prism_keyring.so as the user, with the
 //! login password (or "old\0new") on stdin.
+//! `--access` / `--forget-access <app id>`: the apps with a remembered answer for the default
+//! keyring (id, allow/deny, name; tab-separated), and forgetting one (Settings does the same).
+//!
+//! org.prism.Secret answers only Prism's own programs, prism-secretd among them, so these run
+//! through it rather than through any other tool.
 
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -105,6 +110,40 @@ fn change_password() -> i32 {
     if n > 0 { 0 } else { 5 }
 }
 
+const DEFAULT: &str = "/org/freedesktop/secrets/aliases/default";
+
+fn access(forget: Option<&str>) -> i32 {
+    let conn = match zbus::blocking::Connection::session() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("prism-secretd: {e}");
+            return 1;
+        }
+    };
+    let path = zbus::zvariant::OwnedObjectPath::try_from(DEFAULT).expect("path");
+    let r = match forget {
+        None => conn
+            .call_method(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", Some("org.prism.Secret"), "ListAccess", &(path,))
+            .and_then(|m| m.body().deserialize::<Vec<(String, String, bool)>>())
+            .map(|list| {
+                for (id, name, allowed) in list {
+                    println!("{id}\t{}\t{name}", if allowed { "allow" } else { "deny" });
+                }
+            }),
+        Some(id) => conn
+            .call_method(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", Some("org.prism.Secret"), "ForgetAccess", &(path, id))
+            .and_then(|m| m.body().deserialize::<bool>())
+            .map(|b| println!("{}", if b { "forgotten" } else { "no answer for it" })),
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("prism-secretd: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -117,6 +156,14 @@ fn main() {
             prism_secret::secmem::harden_process();
             std::process::exit(change_password());
         }
+        Some("--access") => std::process::exit(access(None)),
+        Some("--forget-access") => match args.get(1) {
+            Some(id) => std::process::exit(access(Some(id))),
+            None => {
+                eprintln!("prism-secretd: --forget-access <app id>");
+                std::process::exit(2);
+            }
+        },
         Some("--status") => {
             let on = setup::is_on();
             let who = zbus::blocking::Connection::session().map(|c| setup::provider(&c).describe()).unwrap_or_else(|e| format!("unknown ({e})"));
@@ -145,7 +192,7 @@ fn main() {
             }
         }
         Some(a) => {
-            eprintln!("prism-secretd: unknown option {a} (--status, --switch-off [--copy-back])");
+            eprintln!("prism-secretd: unknown option {a} (--status, --access, --forget-access <app id>, --switch-off [--copy-back])");
             std::process::exit(2);
         }
     }

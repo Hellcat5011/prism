@@ -17,10 +17,15 @@
 //! password change rewrites 48 bytes of key material, not the items. The body holds labels,
 //! attributes, secrets and the extra `meta` map; nothing of it is readable without the
 //! password. The index lets a locked keyring answer searches (the Secret Service asks before
-//! it unlocks): it shows which items share an attribute value, never the values (the hash key
-//! is random per file, so hashes cannot be compared across files or looked up in a table made
-//! in advance). Every header byte is authenticated by the body's AAD, so a changed byte fails
-//! the unlock. While locked, a changed index can only change search results.
+//! it unlocks): it shows which items share an attribute, not the names or values as text. The
+//! hash key is random per file (hashes cannot be compared across files or looked up in a table
+//! made in advance) but it is stored in the clear, since a locked keyring must hash the
+//! attributes it is asked for: whoever has the file can still confirm a guessed name and value
+//! (a user name, a host). Every header byte is authenticated by the body's AAD, so a changed
+//! byte fails the unlock. While locked, a changed index can only change search results.
+//!
+//! A password change makes a new data key and hash key (the body is encrypted again on every
+//! save anyway), so the old password and an old copy of the file never open a newer one.
 //!
 //! Secrets, keys and every buffer that holds plaintext live in `SecureVec` (locked in RAM,
 //! out of core dumps, wiped on drop); buffers are sized before they are filled so no growing
@@ -109,11 +114,21 @@ impl Params {
 
     fn derive(&self, password: &[u8], salt: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
         self.check()?;
+        // One derivation at a time in a process: each takes `memory_kib` (256 MiB by default),
+        // so many at once (callers hammering an unlock) would exhaust the memory.
+        static KDF: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = KDF.lock().unwrap_or_else(|e| e.into_inner());
         let p = argon2::Params::new(self.memory_kib, self.passes, self.lanes, Some(32))
             .map_err(|_| Error::Format("key derivation settings out of range"))?;
         let mut key = Zeroizing::new([0u8; 32]);
+        // The working memory holds values derived from the password: kept out of core dumps
+        // and wiped afterwards (`Scratch`), not in the ordinary heap.
+        let n = p.block_count();
+        let mut mem = crate::secmem::Scratch::new(n * argon2::Block::SIZE);
+        // SAFETY: Block is 128 u64s (valid for any bytes), 64-byte aligned, and `mem` holds n.
+        let blocks: &mut [argon2::Block] = unsafe { mem.as_mut_slice_of(n) };
         Argon2::new(Algorithm::Argon2id, Version::V0x13, p)
-            .hash_password_into(password, salt, &mut *key)
+            .hash_password_into_with_memory(password, salt, &mut *key, blocks)
             .map_err(|_| Error::Format("key derivation failed"))?;
         Ok(key)
     }
@@ -295,10 +310,16 @@ impl Keyring {
         Ok(Keyring { keys, data_key, collection: Collection::new(label, now) })
     }
 
-    /// Protect the keyring with a new password (and cost). The items are not re-encrypted; the
-    /// data key is wrapped again with a new salt.
+    /// Protect the keyring with a new password (and cost): a new data key and hash key, wrapped
+    /// with a new salt. The old password and an older copy of the file (its `.bak`, a backup)
+    /// open only what that copy held, never what is saved after this. Save with
+    /// `save_replacing_backup` so the `.bak` is not left under the old password.
     pub fn change_password(&mut self, new_password: &[u8], params: Params) -> Result<(), Error> {
-        self.keys = Keys::wrap(self.keys.file_id, self.keys.hash_key, params, new_password, &self.data_key)?;
+        let mut raw = Zeroizing::new(random::<32>()?);
+        let data_key = SecureVec::from_slice(&*raw);
+        raw.zeroize();
+        self.keys = Keys::wrap(self.keys.file_id, random()?, params, new_password, &data_key)?;
+        self.data_key = data_key;
         Ok(())
     }
 
@@ -358,10 +379,33 @@ impl Keyring {
         write_atomic(path, &self.to_bytes()?)
     }
 
+    /// Save after a password change: like `save`, then the `.bak` becomes a copy of the new
+    /// file, so the old password opens no copy left beside it.
+    pub fn save_replacing_backup(&self, path: &Path) -> Result<(), Error> {
+        self.save(path)?;
+        replace_backup(path)
+    }
+
+    /// The current keys, to put back with `restore_keys` when saving new ones fails.
+    pub fn keys_snapshot(&self) -> KeysSnapshot {
+        KeysSnapshot { keys: self.keys.clone(), data_key: self.data_key.clone() }
+    }
+
+    pub fn restore_keys(&mut self, s: KeysSnapshot) {
+        self.keys = s.keys;
+        self.data_key = s.data_key;
+    }
+
     /// Lock: the same file as `to_bytes`, without the data key.
     pub fn lock(self) -> Result<LockedKeyring, Error> {
         LockedKeyring::parse(self.to_bytes()?)
     }
+}
+
+/// Keys put aside by `Keyring::keys_snapshot`.
+pub struct KeysSnapshot {
+    keys: Keys,
+    data_key: SecureVec,
 }
 
 /// A keyring as read from its file, before the password.
@@ -697,6 +741,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Make `<path>.bak` a copy of `path` (after a password change: no copy under the old one).
+pub fn replace_backup(path: &Path) -> Result<(), Error> {
+    let bak_tmp = sibling(path, ".bak.tmp");
+    let _ = std::fs::remove_file(&bak_tmp);
+    std::fs::hard_link(path, &bak_tmp)?;
+    std::fs::rename(&bak_tmp, backup_path(path))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Seconds since 1970.
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -719,9 +774,37 @@ pub fn change_password_in_files(dir: &Path, old: &[u8], new: &[u8]) -> usize {
         }
         let Ok(mut k) = LockedKeyring::read(&p).and_then(|l| l.unlock(old)) else { continue };
         let params = k.params();
-        if k.change_password(new, params).is_ok() && k.save(&p).is_ok() {
+        if k.change_password(new, params).is_ok() && k.save_replacing_backup(&p).is_ok() {
             n += 1;
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derivation_matches_the_plain_argon2id() {
+        // Files written before the working memory moved to `Scratch` must still open.
+        let p = Params { memory_kib: 256, passes: 2, lanes: 2 };
+        let salt = [7u8; 32];
+        let mut plain = [0u8; 32];
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2::Params::new(256, 2, 2, Some(32)).unwrap())
+            .hash_password_into(b"pw", &salt, &mut plain)
+            .unwrap();
+        assert_eq!(*p.derive(b"pw", &salt).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_password_change_makes_new_keys() {
+        let fast = Params { memory_kib: 64, passes: 1, lanes: 1 };
+        let mut k = Keyring::create("x", b"old", fast, 1).unwrap();
+        let (data, hash, file) = (k.data_key.clone(), k.keys.hash_key, k.keys.file_id);
+        k.change_password(b"new", fast).unwrap();
+        assert!(k.data_key != data, "the data key is new");
+        assert_ne!(k.keys.hash_key, hash, "the hash key is new");
+        assert_eq!(k.keys.file_id, file, "the same keyring");
+    }
 }

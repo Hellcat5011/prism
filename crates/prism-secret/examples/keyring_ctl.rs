@@ -1,5 +1,6 @@
 //! Manual checks against the keyring (also used by the PAM stage B container):
-//! `keyring_ctl lock` | `unlock` (password on stdin) | `status` | `locked` (the login keyring:
+//! `keyring_ctl lock` | `unlock` (password on stdin; through `prism-secretd --login-unlock`,
+//! since only Prism's own programs may unlock with a password) | `status` | `locked` (the login keyring:
 //! "locked"/"unlocked") | `create` (a login keyring with one item, password on stdin, in the
 //! default folder) | `verify` (whether the password on stdin opens the files: "opens"/"no").
 
@@ -34,7 +35,15 @@ fn main() {
             let conn = zbus::blocking::Connection::session().expect("session bus");
             match cmd.as_str() {
                 "lock" => println!("{:?}", prism_secret::client::lock_all(&conn)),
-                "unlock" => println!("{:?}", prism_secret::client::unlock_all_with_password(&conn, stdin().as_bytes())),
+                "unlock" => {
+                    // The prism-secretd built beside this example (target/release), else the installed one.
+                    let built = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.parent()?.join("prism-secretd"))).filter(|p| p.exists());
+                    let bin = built.or_else(prism_secret::setup::find_bin).expect("prism-secretd not found");
+                    let mut child = std::process::Command::new(bin).arg("--login-unlock").stdin(std::process::Stdio::piped()).spawn().expect("prism-secretd");
+                    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin().as_bytes()).expect("password");
+                    let code = child.wait().expect("prism-secretd").code();
+                    println!("{}", if code == Some(0) { "unlocked" } else { "not unlocked" });
+                }
                 "locked" => {
                     let v: zbus::zvariant::OwnedValue = conn
                         .call_method(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets/collection/login", Some("org.freedesktop.DBus.Properties"), "Get", &("org.freedesktop.Secret.Collection", "Locked"))

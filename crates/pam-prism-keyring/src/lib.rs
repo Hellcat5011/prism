@@ -179,6 +179,45 @@ fn places(u: &User) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (home, runtime, helper)
 }
 
+/// The largest unit file read.
+const MAX_UNIT: usize = 16 * 1024;
+
+/// The contents of `path` if it is a regular file owned by `uid` (or root), at most
+/// `MAX_UNIT` bytes. The file is the user's and this runs as root: opened without following a
+/// symlink at its end and without blocking (a FIFO), checked on the open file (not by name, so
+/// it cannot be swapped after the check), and read no further than the limit.
+fn read_owned(path: &[u8], uid: libc::uid_t) -> Option<Vec<u8>> {
+    let c = CString::new(path).ok()?;
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY) };
+    if fd < 0 {
+        return None;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::fstat(fd, &mut st) } == 0
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (st.st_uid == uid || st.st_uid == 0)
+        && (st.st_size as u64) <= MAX_UNIT as u64;
+    let mut out = Vec::new();
+    if ok {
+        let mut buf = vec![0u8; MAX_UNIT + 1];
+        let mut n = 0;
+        while n < buf.len() {
+            let k = unsafe { libc::read(fd, buf[n..].as_mut_ptr() as *mut c_void, buf.len() - n) };
+            if k > 0 {
+                n += k as usize;
+            } else if k < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+                continue;
+            } else {
+                break;
+            }
+        }
+        buf.truncate(n);
+        out = buf;
+    }
+    unsafe { libc::close(fd) };
+    (ok && out.len() <= MAX_UNIT).then_some(out)
+}
+
 /// /usr/bin/prism-secretd, else the ExecStart of the user's prism-secretd unit (written by the
 /// switch; only ever run with the user's own ids).
 fn helper_path(u: &User) -> Vec<u8> {
@@ -186,10 +225,7 @@ fn helper_path(u: &User) -> Vec<u8> {
         return HELPER.as_bytes().to_vec();
     }
     let unit = join(&u.home, "/.config/systemd/user/prism-secretd.service");
-    if !owned_file(&unit, u.uid) {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read(std::ffi::OsStr::new(std::str::from_utf8(&unit).unwrap_or(""))) else { return Vec::new() };
+    let Some(text) = read_owned(&unit, u.uid) else { return Vec::new() };
     text.split(|b| *b == b'\n')
         .find_map(|l| l.strip_prefix(b"ExecStart="))
         .map(|v| v.split(|b| *b == b' ').next().unwrap_or(b"").to_vec())
@@ -265,7 +301,13 @@ fn spawn_helper(user: &[u8], mode: &CStr, payload: &[u8]) {
                 libc::_exit(0);
             }
             libc::sigprocmask(libc::SIG_SETMASK, &empty, null_mut());
-            if libc::dup2(r, 0) < 0 {
+            // The pipe onto stdin. When it already is fd 0 (the host had stdin closed), dup2
+            // would leave its close-on-exec flag set: clear it instead.
+            if r == 0 {
+                if libc::fcntl(0, libc::F_SETFD, 0) < 0 {
+                    libc::_exit(1);
+                }
+            } else if libc::dup2(r, 0) < 0 {
                 libc::_exit(1);
             }
             let nul = libc::open(devnull.as_ptr(), libc::O_WRONLY);
@@ -356,4 +398,32 @@ pub unsafe extern "C" fn pam_sm_acct_mgmt(_pamh: *mut PamHandle, _flags: c_int, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pam_sm_chauthtok(pamh: *mut PamHandle, flags: c_int, _argc: c_int, _argv: *const *const c_char) -> c_int {
     guard(|| chauthtok(pamh, flags))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_file_read_safely() {
+        let dir = std::env::temp_dir().join(format!("pam-prism-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = unsafe { libc::getuid() };
+        let path = |n: &str| std::os::unix::ffi::OsStrExt::as_bytes(dir.join(n).as_os_str()).to_vec();
+        std::fs::write(dir.join("unit"), "ExecStart=/usr/bin/prism-secretd\n").unwrap();
+        assert_eq!(read_owned(&path("unit"), me).as_deref(), Some(&b"ExecStart=/usr/bin/prism-secretd\n"[..]));
+        // Not another user's file.
+        assert!(read_owned(&path("unit"), me + 1).is_none() || me == 0);
+        // Not through a symlink at the end, not past the size limit.
+        std::os::unix::fs::symlink(dir.join("unit"), dir.join("link")).unwrap();
+        assert!(read_owned(&path("link"), me).is_none());
+        std::fs::write(dir.join("big"), vec![b'x'; MAX_UNIT + 1]).unwrap();
+        assert!(read_owned(&path("big"), me).is_none());
+        // A FIFO neither blocks nor counts.
+        let fifo = CString::new(path("fifo")).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_owned(&path("fifo"), me).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

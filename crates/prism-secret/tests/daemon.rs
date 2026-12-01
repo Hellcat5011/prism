@@ -303,11 +303,18 @@ fn unlock_with_password_for_the_lock_screen() {
     let login = OwnedObjectPath::try_from("/org/freedesktop/secrets/collection/login").unwrap();
     let _: (Vec<OwnedObjectPath>, OwnedObjectPath) = call(&conn, SP, SI, "Lock", &(vec![login.clone()],)).unwrap();
     let session = plain_session(&conn);
-    let ok: bool = call(&conn, SP, "org.prism.Secret", "UnlockWithPassword", &(login.clone(), (session.clone(), Vec::<u8>::new(), b"nope".to_vec(), "text/plain"))).unwrap();
-    assert!(!ok);
+    // Any other program is refused: it could guess the password here.
+    let e = call::<_, bool>(&conn, SP, "org.prism.Secret", "UnlockWithPassword", &(login.clone(), (session.clone(), Vec::<u8>::new(), b"pw".to_vec(), "text/plain"))).unwrap_err();
+    assert!(e.to_string().contains("AccessDenied"), "{e}");
+    let e = call::<_, u32>(&conn, SP, "org.prism.Secret", "ChangePassword", &((session.clone(), Vec::<u8>::new(), b"pw".to_vec(), "text/plain"), (session.clone(), Vec::<u8>::new(), b"x".to_vec(), "text/plain"))).unwrap_err();
+    assert!(e.to_string().contains("AccessDenied"), "{e}");
+    assert!(call::<_, Vec<(String, String, bool)>>(&conn, SP, "org.prism.Secret", "ListAccess", &(login.clone(),)).is_err());
+    assert!(call::<_, bool>(&conn, SP, "org.prism.Secret", "ForgetAccess", &(login.clone(), "x")).is_err());
     assert!(prop::<bool>(&conn, login.as_str(), "org.freedesktop.Secret.Collection", "Locked"));
-    let ok: bool = call(&conn, SP, "org.prism.Secret", "UnlockWithPassword", &(login.clone(), (session, Vec::<u8>::new(), b"pw".to_vec(), "text/plain"))).unwrap();
-    assert!(ok);
+    // Prism's own programs (prism-secretd here) may.
+    assert!(!sb.unlock_with(b"nope"));
+    assert!(prop::<bool>(&conn, login.as_str(), "org.freedesktop.Secret.Collection", "Locked"));
+    assert!(sb.unlock_with(b"pw"));
     assert!(!prop::<bool>(&conn, login.as_str(), "org.freedesktop.Secret.Collection", "Locked"));
     assert_eq!(sb.asked().len(), 1, "no prompt for a password given directly");
 }
@@ -351,11 +358,39 @@ fn secret_portal_gives_each_app_its_own_key() {
     let (_, b) = portal_get(&sb, &portal, "org.example.B");
     assert_eq!(b.len(), 64);
     assert_ne!(a, b);
-    // Anyone else asking for an app's key is refused.
+    // Anyone else asking for an app's key is refused, a program merely named
+    // xdg-desktop-portal too.
     let other = sb.root.join("busctl");
     assert!(Command::new("cp").arg("/usr/bin/busctl").arg(&other).status().unwrap().success());
     let (ok, got) = portal_get(&sb, &other, "org.example.A");
     assert!(!ok && got.is_empty());
+    std::fs::create_dir_all(sb.root.join("elsewhere")).unwrap();
+    let named = sb.root.join("elsewhere/xdg-desktop-portal");
+    assert!(Command::new("cp").arg("/usr/bin/busctl").arg(&named).status().unwrap().success());
+    let (ok, got) = portal_get(&sb, &named, "org.example.A");
+    assert!(!ok && got.is_empty());
+}
+
+#[test]
+fn a_planted_application_key_is_never_used() {
+    let sb = with_login("portal-plant");
+    let conn = sb.conn();
+    let session = plain_session(&conn);
+    // An app stores a "key" for org.example.C before the portal ever made one.
+    let planted = vec![7u8; 64];
+    let props: HashMap<&str, Value> = HashMap::from([
+        ("org.freedesktop.Secret.Item.Label", Value::from("Application key for org.example.C")),
+        ("org.freedesktop.Secret.Item.Attributes", Value::from(attrs(&[("app_id", "org.example.C"), ("xdg:schema", "org.freedesktop.portal.Secret")]))),
+    ]);
+    let _: (OwnedObjectPath, OwnedObjectPath) =
+        call(&conn, LOGIN, "org.freedesktop.Secret.Collection", "CreateItem", &(props, (session, Vec::<u8>::new(), planted.clone(), "application/octet-stream"), false)).unwrap();
+    let portal = sb.root.join("xdg-desktop-portal");
+    assert!(Command::new("cp").arg("/usr/bin/busctl").arg(&portal).status().unwrap().success());
+    let (ok, key) = portal_get(&sb, &portal, "org.example.C");
+    assert!(ok, "{}", sb.log());
+    assert_eq!(key.len(), 64);
+    assert_ne!(key, planted, "the planted key was handed to the app");
+    assert_eq!(portal_get(&sb, &portal, "org.example.C").1, key, "and the portal's own stays its key");
 }
 
 #[test]
@@ -471,16 +506,14 @@ fn access_is_asked_once_and_remembered() {
     sb.start();
     let conn = sb.conn();
     let session = plain_session(&conn);
-    let ok: bool = call(&conn, SP, "org.prism.Secret", "UnlockWithPassword", &(OwnedObjectPath::try_from(LOGIN).unwrap(), (session.clone(), Vec::<u8>::new(), b"pw".to_vec(), "text/plain"))).unwrap();
-    assert!(ok);
+    assert!(sb.unlock_with(b"pw"));
     assert_eq!(get_secret(&conn, &session).unwrap(), b"s3cret");
     assert_eq!(sb.access_asked().len(), 1);
-    let list: Vec<(String, String, bool)> = call(&conn, SP, "org.prism.Secret", "ListAccess", &(OwnedObjectPath::try_from(LOGIN).unwrap(),)).unwrap();
+    let list = sb.access_list();
     assert_eq!(list.len(), 1);
-    assert!(list[0].2);
+    assert!(list[0].1);
     // Forgotten: asked again.
-    let forgot: bool = call(&conn, SP, "org.prism.Secret", "ForgetAccess", &(OwnedObjectPath::try_from(LOGIN).unwrap(), list[0].0.clone())).unwrap();
-    assert!(forgot);
+    assert!(sb.forget_access(&list[0].0));
     assert_eq!(get_secret(&conn, &session).unwrap(), b"s3cret");
     assert_eq!(sb.access_asked().len(), 2);
 }
@@ -504,6 +537,17 @@ fn deny_is_remembered_and_closing_asks_again() {
     // Nor may it change or delete the item, or replace it.
     assert!(call::<_, ()>(&conn, ITEM1, "org.freedesktop.Secret.Item", "SetSecret", &((session.clone(), Vec::<u8>::new(), b"evil".to_vec(), "text/plain"),)).is_err());
     assert!(call::<_, OwnedObjectPath>(&conn, ITEM1, "org.freedesktop.Secret.Item", "Delete", &()).is_err());
+    // Nor its attributes, label or type (an app could otherwise move the owner's item out of
+    // its lookup and put its own in its place).
+    for (name, v) in [
+        ("Attributes", Value::from(attrs(&[("service", "evil")]))),
+        ("Label", Value::from("evil")),
+        ("Type", Value::from("org.example.Evil")),
+    ] {
+        let r = conn.call_method(Some(SVC), ITEM1, Some("org.freedesktop.DBus.Properties"), "Set", &("org.freedesktop.Secret.Item", name, v));
+        assert!(r.is_err_and(|e| e.to_string().contains("AccessDenied")), "{name} was changed");
+    }
+    assert_eq!(prop::<String>(&conn, ITEM1, "org.freedesktop.Secret.Item", "Label"), "Test item");
     let props: HashMap<&str, Value> = HashMap::from([
         ("org.freedesktop.Secret.Item.Label", Value::from("x")),
         ("org.freedesktop.Secret.Item.Attributes", Value::from(attrs(&[("service", "test"), ("user", "me")]))),
@@ -511,6 +555,107 @@ fn deny_is_remembered_and_closing_asks_again() {
     assert!(call::<_, (OwnedObjectPath, OwnedObjectPath)>(&conn, LOGIN, "org.freedesktop.Secret.Collection", "CreateItem", &(props, (session, Vec::<u8>::new(), b"evil".to_vec(), "text/plain"), true)).is_err());
     // The owner still reads it, unchanged.
     assert_eq!(sb.tool(&["lookup", "service", "test", "user", "me"], None).1, "s3cret");
+}
+
+#[test]
+fn a_locked_item_is_not_read_unasked_once_it_opens() {
+    let sb = with_login("locked-access");
+    let conn = sb.conn();
+    let session = plain_session(&conn);
+    prism_secret::client::lock_all(&conn).unwrap();
+    let e = get_secret(&conn, &session).unwrap_err();
+    assert!(e.to_string().contains("IsLocked"), "{e}");
+    assert!(sb.access_asked().is_empty(), "nothing asked while locked");
+    // Locked, the SetSecret / Delete checks cannot be skipped either.
+    assert!(call::<_, ()>(&conn, ITEM1, "org.freedesktop.Secret.Item", "SetSecret", &((session.clone(), Vec::<u8>::new(), b"evil".to_vec(), "text/plain"),)).is_err());
+    assert!(call::<_, OwnedObjectPath>(&conn, ITEM1, "org.freedesktop.Secret.Item", "Delete", &()).is_err());
+    assert!(sb.unlock_with(b"pw"));
+    sb.chooses(&[1]);
+    assert!(get_secret(&conn, &session).is_err());
+    assert_eq!(sb.access_asked().len(), 1, "asked once it opened");
+    assert_eq!(sb.tool(&["lookup", "service", "test", "user", "me"], None).1, "s3cret");
+}
+
+/// Run as a child by `an_unidentified_program_is_never_remembered`: a non-dumpable process
+/// (its executable unreadable to prism-secretd) reading ITEM1 on the bus in
+/// PRISM_TEST_UNIDENTIFIED. Prints "ok <secret>" or "err <error>".
+#[test]
+#[ignore]
+fn unidentified_client() {
+    let Ok(addr) = std::env::var("PRISM_TEST_UNIDENTIFIED") else { return };
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let conn = zbus::blocking::connection::Builder::address(addr.as_str()).unwrap().build().unwrap();
+    let session = plain_session(&conn);
+    match get_secret(&conn, &session) {
+        Ok(s) => println!("RESULT ok {}", String::from_utf8_lossy(&s)),
+        Err(e) => println!("RESULT err {e}"),
+    }
+}
+
+/// Run as a child by `a_sandboxed_program_cannot_claim_a_prism_name`: calls itself
+/// prism-lock, makes itself non-dumpable (as prism-lock does) and tries UnlockWithPassword.
+#[test]
+#[ignore]
+fn impostor_client() {
+    let Ok(addr) = std::env::var("PRISM_TEST_IMPOSTOR") else { return };
+    // The process's name (the main thread's: this test runs on another thread).
+    std::fs::write("/proc/self/comm", "prism-lock").unwrap();
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let conn = zbus::blocking::connection::Builder::address(addr.as_str()).unwrap().build().unwrap();
+    let session = plain_session(&conn);
+    let login = OwnedObjectPath::try_from(LOGIN).unwrap();
+    match call::<_, bool>(&conn, SP, "org.prism.Secret", "UnlockWithPassword", &(login, (session, Vec::<u8>::new(), b"pw".to_vec(), "text/plain"))) {
+        Ok(b) => println!("RESULT ok {b}"),
+        Err(e) => println!("RESULT err {e}"),
+    }
+}
+
+#[test]
+fn a_sandboxed_program_cannot_claim_a_prism_name() {
+    let sb = with_login("impostor");
+    prism_secret::client::lock_all(&sb.conn()).unwrap();
+    let run = |sandbox: bool| {
+        let me = std::env::current_exe().unwrap();
+        let mut c = if sandbox {
+            let mut c = Command::new("unshare");
+            c.args(["--user", "--map-current-user", "--pid", "--fork", "--"]).arg(&me);
+            c
+        } else {
+            Command::new(&me)
+        };
+        let out = c.args(["--exact", "impostor_client", "--ignored", "--nocapture"]).env("PRISM_TEST_IMPOSTOR", &sb.addr).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines().find_map(|l| l.strip_prefix("RESULT ").map(str::to_string)).unwrap_or_else(|| panic!("no result: {text} {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    // In a PID namespace of its own (a sandbox): refused, whatever it calls itself.
+    let r = run(true);
+    assert!(r.starts_with("err") && r.contains("AccessDenied"), "{r}");
+    assert!(prop::<bool>(&sb.conn(), LOGIN, "org.freedesktop.Secret.Collection", "Locked"));
+    // Outside a sandbox the name is believed (such a program could read the files anyway).
+    assert_eq!(run(false), "ok true");
+}
+
+#[test]
+fn an_unidentified_program_is_never_remembered() {
+    let sb = with_login("unidentified");
+    let run = || {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unidentified_client", "--ignored", "--nocapture"])
+            .env("PRISM_TEST_UNIDENTIFIED", &sb.addr)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines().find_map(|l| l.strip_prefix("RESULT ").map(str::to_string)).unwrap_or_else(|| panic!("no result: {text}"))
+    };
+    sb.chooses(&[0, 0]);
+    assert_eq!(run(), "ok s3cret");
+    let q = &sb.access_asked()[0];
+    assert!(q["message"].starts_with("An unidentified program calling itself"), "{q:?}");
+    assert!(q["description"].starts_with("unidentified:"), "{q:?}");
+    // Allowed for that connection only: the next one is asked again, and nothing was kept.
+    assert_eq!(run(), "ok s3cret");
+    assert_eq!(sb.access_asked().len(), 2);
+    assert!(sb.access_list().is_empty(), "{:?}", sb.access_list());
 }
 
 #[test]
@@ -566,9 +711,9 @@ fn locks_with_the_screen_and_unlocks_with_its_password() {
     assert_eq!(prism_secret::client::lock_all(&conn).unwrap(), 2);
     let locked = |p: &str| prop::<bool>(&conn, p, "org.freedesktop.Secret.Collection", "Locked");
     assert!(locked(LOGIN) && locked("/org/freedesktop/secrets/collection/work"));
-    assert!(!prism_secret::client::unlock_all_with_password(&conn, b"wrong").unwrap());
+    assert!(!sb.unlock_with(b"wrong"));
     assert!(locked(LOGIN));
-    assert!(prism_secret::client::unlock_all_with_password(&conn, b"pw").unwrap());
+    assert!(sb.unlock_with(b"pw"));
     assert!(!locked(LOGIN) && !locked("/org/freedesktop/secrets/collection/work"));
     // No password card was shown for any of it.
     assert_eq!(sb.asked().len(), 2, "only the two new-keyring questions");
@@ -591,7 +736,7 @@ fn an_unlock_card_closes_when_the_lock_screen_unlocks() {
     }
     let id = sb2.asked()[1]["id"].clone();
     // The screen unlocks with the password: the keyring opens and the card is closed.
-    assert!(prism_secret::client::unlock_all_with_password(&conn, b"pw").unwrap());
+    assert!(sb2.unlock_with(b"pw"));
     let (ok, out) = t.join().unwrap();
     assert!(ok && out == "s3cret", "the waiting app gets its secret: {ok} {out}");
     assert!(sb2.prompter.lock().unwrap().done.contains(&id));

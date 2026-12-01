@@ -346,20 +346,20 @@ fn password_change_follows_with_the_keyring_running() {
     c.pam.change(b"pw", b"new-pw");
     std::thread::sleep(Duration::from_secs(3));
     assert!(locked(&c.sb), "a locked keyring stays locked");
-    assert!(!prism_secret::client::unlock_all_with_password(&conn, b"pw").unwrap(), "the old password still opens it");
-    assert!(prism_secret::client::unlock_all_with_password(&conn, b"new-pw").unwrap());
+    assert!(!c.sb.unlock_with(b"pw"), "the old password still opens it");
+    assert!(c.sb.unlock_with(b"new-pw"));
     // And again while it is open: still open, items intact.
     c.pam.change(b"new-pw", b"third");
     std::thread::sleep(Duration::from_secs(3));
     assert!(!locked(&c.sb));
     assert_eq!(c.sb.tool(&["lookup", "service", "test", "user", "me"], None).1, "s3cret");
     prism_secret::client::lock_all(&conn).unwrap();
-    assert!(prism_secret::client::unlock_all_with_password(&conn, b"third").unwrap());
+    assert!(c.sb.unlock_with(b"third"));
     // A wrong old password changes nothing.
     c.pam.change(b"wrong", b"fourth");
     std::thread::sleep(Duration::from_secs(2));
     prism_secret::client::lock_all(&conn).unwrap();
-    assert!(prism_secret::client::unlock_all_with_password(&conn, b"third").unwrap());
+    assert!(c.sb.unlock_with(b"third"));
 }
 
 #[test]

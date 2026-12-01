@@ -51,19 +51,50 @@ impl Provider {
     }
 }
 
+/// Who owns org.freedesktop.secrets.
+///
+/// Prism's keyring is told by its name (`comm`: readable even for a process that is not
+/// dumpable, as prism-secretd is, but any process can set it) and, where the user's systemd
+/// knows prism-secretd.service, by being that unit's main process: the lock screen and the PAM
+/// helper send the login password to it, so a program that only calls itself prism-secretd
+/// must not pass.
 pub fn provider(conn: &Connection) -> Provider {
     let dbus = |m: &str| conn.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), m, &(SVC,));
     let Ok(pid) = dbus("GetConnectionUnixProcessID").and_then(|r| r.body().deserialize::<u32>()) else { return Provider::Nothing };
-    // comm is readable even for a process that is not dumpable (prism-secretd).
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
     if comm.starts_with("gnome-keyring") {
         Provider::GnomeKeyring(pid)
     } else if comm == "prism-secretd" {
-        Provider::Prism
+        match unit_main_pid(conn) {
+            // No unit (no systemd, or not switched on through it): the name is all there is.
+            None => Provider::Prism,
+            Some(main) if main == pid => Provider::Prism,
+            Some(_) => Provider::Other(format!("a program calling itself prism-secretd (pid {pid}) that is not {UNIT}")),
+        }
     } else {
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
         Provider::Other(exe.unwrap_or(comm))
     }
+}
+
+/// The main process of the user's prism-secretd.service (0 while it is not running), or None
+/// when the user's systemd is not on this bus or has no such unit.
+fn unit_main_pid(conn: &Connection) -> Option<u32> {
+    const SD: &str = "org.freedesktop.systemd1";
+    let unit: OwnedObjectPath = conn
+        .call_method(Some(SD), "/org/freedesktop/systemd1", Some("org.freedesktop.systemd1.Manager"), "LoadUnit", &(UNIT,))
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()?;
+    let prop = |iface: &str, name: &str| -> Option<OwnedValue> {
+        conn.call_method(Some(SD), unit.as_str(), Some("org.freedesktop.DBus.Properties"), "Get", &(iface, name)).ok()?.body().deserialize().ok()
+    };
+    let state = prop("org.freedesktop.systemd1.Unit", "LoadState").and_then(|v| String::try_from(v).ok())?;
+    if state != "loaded" {
+        return None;
+    }
+    prop("org.freedesktop.systemd1.Service", "MainPID").and_then(|v| u32::try_from(v).ok())
 }
 
 // ── Reading and writing a keyring over the bus ──────────────────────────
