@@ -2072,7 +2072,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, WidgetId> for Desk {
                 ls.ack_configure(serial);
                 if let Some(i) = d.widget_at(*id) {
                     let w = &mut d.widgets[i];
-                    w.size = (width.max(1) as i32, height.max(1) as i32);
+                    let size = (width.max(1) as i32, height.max(1) as i32);
+                    // Mango configures every layer surface again whenever another one changes
+                    // (each frame of a card's open/close): same size, nothing to redraw.
+                    if w.configured && w.size == size {
+                        return;
+                    }
+                    w.size = size;
                     w.configured = true;
                     w.dirty = true;
                     if *id == WidgetId::Mpris {

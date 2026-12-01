@@ -790,7 +790,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, PanelId> for Desk {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 ls.ack_configure(serial);
                 let Some(p) = d.panel_mut(*id) else { return };
-                p.size = (width.max(1) as i32, height.max(1) as i32);
+                let size = (width.max(1) as i32, height.max(1) as i32);
+                // Mango configures every layer surface again whenever another one changes
+                // (each frame of a card's open/close): same size, nothing to redraw.
+                if p.configured && p.size == size {
+                    return;
+                }
+                p.size = size;
                 p.configured = true;
                 p.frame_cb = None;
                 d.mark_panel(*id, qh);

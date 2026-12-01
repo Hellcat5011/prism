@@ -1472,6 +1472,9 @@ pub struct SettingsView {
     bg_tx: Sender<(String, bool)>,
     bg_rx: Receiver<(String, bool)>,
     waker: Waker,
+    /// `wallpaper-depth.py status` asked this time (it starts Python and nvidia-smi: only
+    /// when the row can be seen).
+    depth_asked: bool,
     /// The Calendars row's state.
     cals: crate::settings_calendars::Calendars,
     pending_edit_mode: bool,
@@ -1503,7 +1506,6 @@ impl SettingsView {
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
         let (hide_tx, hide_rx) = std::sync::mpsc::channel();
-        refresh_depth_status(waker.clone());
         refresh_index_time(waker.clone());
         SettingsView {
             rows: rows(),
@@ -1531,6 +1533,7 @@ impl SettingsView {
             pill_drag: None,
             content_h: 0.0,
             search: Default::default(),
+            depth_asked: false,
             search_focus: false,
             search_rect: Rect::default(),
             last_palette: None,
@@ -1575,6 +1578,11 @@ impl SettingsView {
     }
 
     pub fn poll(&mut self) -> bool {
+        // The depth status row lives on the Wallpaper tab (and shows in searches).
+        if !self.depth_asked && self.config.depth_enabled && (self.tab == 1 || !self.search.text.is_empty()) {
+            self.depth_asked = true;
+            refresh_depth_status(self.waker.clone());
+        }
         let mut changed = DEPTH_STATUS_NEW.swap(false, std::sync::atomic::Ordering::SeqCst);
         let tab = PENDING_TAB.swap(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         if tab < TABS.len() {
