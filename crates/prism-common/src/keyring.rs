@@ -141,9 +141,16 @@ pub fn unlock() -> Result<bool, String> {
 
 /// Unlock the default collection with a password the user just typed (the lock screen's,
 /// when `keyring_unlock_with_lock` is on), without a prompt. gnome-keyring's
-/// `UnlockWithMasterPassword` (what Seahorse uses); other keyrings do not have it. True when
+/// `UnlockWithMasterPassword` (what Seahorse uses); Prism's keyring: every collection with
+/// org.prism.Secret.UnlockWithPassword; other keyrings have neither. True when
 /// the collection is unlocked afterwards (false: a different password, or not gnome-keyring).
 pub fn unlock_with_password(password: &str) -> Result<bool, String> {
+    // Prism's keyring: every collection, through its own interface.
+    if let Ok(conn) = Connection::session() {
+        if prism_secret::client::is_prism(&conn) {
+            return prism_secret::client::unlock_all_with_password(&conn, password.as_bytes());
+        }
+    }
     let ring = Ring::open()?;
     let c = ring.default_collection()?;
     if !ring.proxy(c.as_str(), COLLECTION)?.get_property::<bool>("Locked").map_err(err)? {
@@ -162,6 +169,17 @@ pub fn unlock_with_password(password: &str) -> Result<bool, String> {
     }
     let locked = ring.proxy(c.as_str(), COLLECTION)?.get_property::<bool>("Locked").map_err(err)?;
     Ok(!locked)
+}
+
+/// Lock every collection when Prism's keyring provides the service (the screen locked). Other
+/// keyrings are never locked from here: their own unlock would not follow the lock screen.
+/// Ok(false) when it is not Prism's keyring.
+pub fn lock_with_screen() -> Result<bool, String> {
+    let conn = Connection::session().map_err(err)?;
+    if !prism_secret::client::is_prism(&conn) {
+        return Ok(false);
+    }
+    prism_secret::client::lock_all(&conn).map(|_| true)
 }
 
 // ── Unlocking at login (greetd + pam_gnome_keyring) ─────────────────────────────────────────

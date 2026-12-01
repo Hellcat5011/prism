@@ -172,8 +172,12 @@ pub fn unlock_asking(d: &Daemon, name: &str) -> bool {
             ("id", id.clone()),
         ];
         asked = true;
-        match ask::password(d.conn(), &props, false) {
-            ask::Answer::Dismissed => return false,
+        d.state().unlock_cards.insert(name.to_string(), id.clone());
+        let answer = ask::password(d.conn(), &props, false);
+        d.state().unlock_cards.remove(name);
+        match answer {
+            // Closed: by the user, or because the keyring opened meanwhile (the lock screen).
+            ask::Answer::Dismissed => return d.state().colls.get(name).is_some_and(|c| !c.locked()),
             ask::Answer::Secret(pw) => {
                 if try_unlock(d, name, &pw) {
                     ask::done(d.conn(), &id);
@@ -232,6 +236,11 @@ pub fn try_unlock(d: &Daemon, name: &str, pw: &[u8]) -> bool {
         }
     }
     announce_lock_state(d, name, false);
+    // An unlock card still open for it (behind the lock screen) has nothing left to ask.
+    let card = d.state().unlock_cards.get(name).cloned();
+    if let Some(id) = card {
+        ask::done(d.conn(), &id);
+    }
     true
 }
 

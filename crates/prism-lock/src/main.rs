@@ -1372,7 +1372,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
 impl Dispatch<ExtSessionLockV1, ()> for App {
     fn event(app: &mut Self, _: &ExtSessionLockV1, ev: ext_session_lock_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match ev {
-            ext_session_lock_v1::Event::Locked => eprintln!("[prism-lock] session locked"),
+            ext_session_lock_v1::Event::Locked => {
+                eprintln!("[prism-lock] session locked");
+                if app.mode == Mode::Lock {
+                    lock_keyring();
+                }
+            }
             ext_session_lock_v1::Event::Finished => {
                 // Denied (another locker is active) or revoked: nothing we can do.
                 eprintln!("[prism-lock] compositor ended the lock");
@@ -1498,8 +1503,23 @@ ignore!(wl_compositor::WlCompositor, wl_subcompositor::WlSubcompositor, wl_subsu
 
 // ── Main ─────────────────────────────────────────────────────────────────
 
+/// Settings > Lock Screen > Unlock Keyring Too, with Prism's keyring: the keyring locks with
+/// the screen (unlocked again by `unlock_keyring`). Never another keyring: its unlock would not
+/// follow this lock screen. On a thread: the lock never waits for the keyring.
+fn lock_keyring() {
+    if !prism_common::Config::load().keyring_unlock_with_lock {
+        return;
+    }
+    std::thread::spawn(|| match prism_common::keyring::lock_with_screen() {
+        Ok(true) => eprintln!("[prism-lock] keyring locked with the screen"),
+        Ok(false) => {}
+        Err(e) => eprintln!("[prism-lock] keyring: {e}"),
+    });
+}
+
 /// Settings > Lock Screen > Unlock Keyring Too: hand the accepted password to the keyring.
-/// At most 2 s, so a stuck keyring never holds up unlocking; the copy is wiped either way.
+/// At most 3 s (Argon2 per collection with Prism's keyring), so a stuck keyring never holds up
+/// unlocking; the copy is wiped either way.
 fn unlock_keyring(password: &str) {
     if !prism_common::Config::load().keyring_unlock_with_lock {
         return;
@@ -1511,7 +1531,7 @@ fn unlock_keyring(password: &str) {
         prism_common::secret::wipe(&mut pw);
         let _ = tx.send(r);
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok(Ok(true)) => eprintln!("[prism-lock] keyring unlocked"),
         Ok(Ok(false)) => eprintln!("[prism-lock] keyring still locked (its password differs from yours)"),
         Ok(Err(e)) => eprintln!("[prism-lock] keyring: {e}"),

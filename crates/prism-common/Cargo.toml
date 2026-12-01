@@ -9,6 +9,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zbus = "5"
+prism-secret = { path = "../prism-secret" }
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true

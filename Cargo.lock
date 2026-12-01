@@ -1157,6 +1157,7 @@ name = "prism-common"
 version = "0.2.5"
 dependencies = [
  "libc",
+ "prism-secret",
  "serde",
  "serde_json",
  "wayland-client",

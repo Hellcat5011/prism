@@ -550,3 +550,49 @@ fn an_app_reads_its_own_items_without_asking() {
     assert!(!sb.tool(&["lookup", "mine", "1"], None).0);
     assert_eq!(sb.access_asked().len(), 1);
 }
+
+// ── With the lock screen ────────────────────────────────────────────────
+
+#[test]
+fn locks_with_the_screen_and_unlocks_with_its_password() {
+    let sb = with_login("screen");
+    let conn = sb.conn();
+    // A second keyring too: every one locks and unlocks.
+    sb.passwords(&[Some("pw")]);
+    let props: HashMap<&str, Value> = HashMap::from([("org.freedesktop.Secret.Collection.Label", Value::from("Work"))]);
+    let (_, prompt): (OwnedObjectPath, OwnedObjectPath) = call(&conn, SP, SI, "CreateCollection", &(props, "")).unwrap();
+    assert!(!run_prompt(&conn, &prompt).0);
+    assert!(prism_secret::client::is_prism(&conn));
+    assert_eq!(prism_secret::client::lock_all(&conn).unwrap(), 2);
+    let locked = |p: &str| prop::<bool>(&conn, p, "org.freedesktop.Secret.Collection", "Locked");
+    assert!(locked(LOGIN) && locked("/org/freedesktop/secrets/collection/work"));
+    assert!(!prism_secret::client::unlock_all_with_password(&conn, b"wrong").unwrap());
+    assert!(locked(LOGIN));
+    assert!(prism_secret::client::unlock_all_with_password(&conn, b"pw").unwrap());
+    assert!(!locked(LOGIN) && !locked("/org/freedesktop/secrets/collection/work"));
+    // No password card was shown for any of it.
+    assert_eq!(sb.asked().len(), 2, "only the two new-keyring questions");
+}
+
+#[test]
+fn an_unlock_card_closes_when_the_lock_screen_unlocks() {
+    let sb = with_login("stale");
+    let conn = sb.conn();
+    prism_secret::client::lock_all(&conn).unwrap();
+    sb.prompter.lock().unwrap().hold = true;
+    // An app asks while the screen is locked: its card waits behind the lock screen.
+    let sb2 = Arc::new(sb);
+    let s3 = sb2.clone();
+    let t = std::thread::spawn(move || s3.tool(&["lookup", "service", "test", "user", "me"], None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sb2.asked().len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "the unlock card was never asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let id = sb2.asked()[1]["id"].clone();
+    // The screen unlocks with the password: the keyring opens and the card is closed.
+    assert!(prism_secret::client::unlock_all_with_password(&conn, b"pw").unwrap());
+    let (ok, out) = t.join().unwrap();
+    assert!(ok && out == "s3cret", "the waiting app gets its secret: {ok} {out}");
+    assert!(sb2.prompter.lock().unwrap().done.contains(&id));
+}

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use prism_secret::dh::{Dh, Group};
 
-use crate::prompt::{self, Choice, Field, Request, Session, Verdict};
+use crate::prompt::{self, Canceller, Choice, Field, Request, Session, Verdict};
 
 const NAME: &str = "org.prism.SecretPrompter";
 const PATH: &str = "/org/prism/SecretPrompter";
@@ -25,6 +25,9 @@ const VERDICT_WAIT: Duration = Duration::from_secs(30);
 
 /// Cards waiting for the keyring's verdict, by "<caller>/<id>", with a generation number.
 static OPEN: Mutex<Option<HashMap<String, (u64, Session)>>> = Mutex::new(None);
+/// Cards with an id still waiting for their answer: `Done` closes them (the keyring opened
+/// another way meanwhile, e.g. from the lock screen).
+static WAITING: Mutex<Option<HashMap<String, Canceller>>> = Mutex::new(None);
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CONN: OnceLock<zbus::blocking::Connection> = OnceLock::new();
 
@@ -97,22 +100,31 @@ fn ask_password(caller: String, props: HashMap<String, String>, public: Vec<u8>)
             s
         }
     };
-    loop {
-        let Ok(Some(mut vals)) = session.answers.recv() else { return DISMISSED };
+    if !id.is_empty() {
+        WAITING.lock().unwrap().get_or_insert_with(HashMap::new).insert(slot.clone(), session.canceller());
+    }
+    let answer = (|| loop {
+        let Ok(Some(vals)) = session.answers.recv() else { return None };
         if new && vals.first() != vals.get(1) {
+            let mut vals = vals;
             prism_common::secret::wipe_all(&mut vals);
             session.verdict(Verdict::Retry("The passwords do not match.".into()));
             continue;
         }
-        let (iv, ct) = key.encrypt(vals.first().map(String::as_bytes).unwrap_or_default());
-        prism_common::secret::wipe_all(&mut vals);
-        if id.is_empty() {
-            session.verdict(Verdict::Done);
-        } else {
-            park(slot, session);
-        }
-        return (false, dh.public(), iv.to_vec(), ct);
+        return Some(vals);
+    })();
+    if let Some(m) = WAITING.lock().unwrap().as_mut() {
+        m.remove(&slot);
     }
+    let Some(mut vals) = answer else { return DISMISSED };
+    let (iv, ct) = key.encrypt(vals.first().map(String::as_bytes).unwrap_or_default());
+    prism_common::secret::wipe_all(&mut vals);
+    if id.is_empty() {
+        session.verdict(Verdict::Done);
+    } else {
+        park(slot, session);
+    }
+    (false, dh.public(), iv.to_vec(), ct)
 }
 
 fn confirm(caller: String, props: HashMap<String, String>) -> bool {
@@ -179,10 +191,13 @@ impl Prompter {
         blocking::unblock(move || choose(caller, props, choices)).await
     }
 
-    /// The keyring accepted the answer to `id`: close its card.
+    /// The keyring accepted the answer to `id`, or no longer needs it: close its card.
     async fn done(&self, id: String, #[zbus(header)] hdr: zbus::message::Header<'_>) {
-        if let Some(s) = take(&format!("{}/{id}", sender(&hdr))) {
+        let slot = format!("{}/{id}", sender(&hdr));
+        if let Some(s) = take(&slot) {
             s.verdict(Verdict::Done);
+        } else if let Some(c) = WAITING.lock().unwrap().as_mut().and_then(|m| m.remove(&slot)) {
+            c.cancel();
         }
     }
 }

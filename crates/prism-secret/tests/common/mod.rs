@@ -46,26 +46,46 @@ pub struct Script {
     pub access_asked: Vec<HashMap<String, String>>,
     /// Seconds to wait before answering an access question.
     pub choose_delay: u64,
+    /// Password questions with an id wait until Done(id), then answer "closed".
+    pub hold: bool,
+}
+
+fn answer_password(script: &Arc<Mutex<Script>>, props: HashMap<String, String>, public: Vec<u8>) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (delay, hold) = {
+        let s = script.lock().unwrap();
+        (s.delay, s.hold)
+    };
+    if hold {
+        if let Some(id) = props.get("id").cloned() {
+            script.lock().unwrap().asked.push(props);
+            let t = Instant::now();
+            while !script.lock().unwrap().done.contains(&id) && t.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return (true, Vec::new(), Vec::new(), Vec::new());
+        }
+    }
+    std::thread::sleep(Duration::from_secs(delay));
+    let mut s = script.lock().unwrap();
+    s.asked.push(props);
+    match s.passwords.pop_front().flatten() {
+        Some(pw) => {
+            let dh = Dh::new(Group::Modp1536);
+            let key = dh.derive(&public).expect("daemon public key");
+            let (iv, ct) = key.encrypt(pw.as_bytes());
+            (false, dh.public(), iv.to_vec(), ct)
+        }
+        None => (true, Vec::new(), Vec::new(), Vec::new()),
+    }
 }
 
 struct Prompter(Arc<Mutex<Script>>);
 
 #[zbus::interface(name = "org.prism.SecretPrompter")]
 impl Prompter {
-    pub fn ask_password(&self, props: HashMap<String, String>, public: Vec<u8>) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let delay = self.0.lock().unwrap().delay;
-        std::thread::sleep(Duration::from_secs(delay));
-        let mut s = self.0.lock().unwrap();
-        s.asked.push(props);
-        match s.passwords.pop_front().flatten() {
-            Some(pw) => {
-                let dh = Dh::new(Group::Modp1536);
-                let key = dh.derive(&public).expect("daemon public key");
-                let (iv, ct) = key.encrypt(pw.as_bytes());
-                (false, dh.public(), iv.to_vec(), ct)
-            }
-            None => (true, Vec::new(), Vec::new(), Vec::new()),
-        }
+    pub async fn ask_password(&self, props: HashMap<String, String>, public: Vec<u8>) -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let script = self.0.clone();
+        blocking::unblock(move || answer_password(&script, props, public)).await
     }
 
     pub fn choose(&self, props: HashMap<String, String>, choices: Vec<String>) -> i32 {

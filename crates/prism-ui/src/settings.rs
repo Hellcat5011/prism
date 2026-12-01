@@ -1012,7 +1012,7 @@ fn rows() -> Vec<Row> {
             control: Switch(|c| c.show_lockscreen_session_controls, |c, v| c.show_lockscreen_session_controls = v) },
         note(10, THEME_FILTER_NOTE),
         heading(10, "Idle & Lock"),
-        Row { tab: 10, title: "Unlock Keyring Too", subtitle: "When the lock screen accepts your password, it also unlocks your keyring with it, so calendars and apps that keep passwords there need no second password. Works when the keyring's password is your login password (gnome-keyring).", visible: always,
+        Row { tab: 10, title: "Unlock Keyring Too", subtitle: "When the lock screen accepts your password, it also unlocks your keyring with it, so calendars and apps that keep passwords there need no second password. Works when the keyring's password is your login password. With Prism's keyring (Settings > System), the keyring is also locked while the screen is locked.", visible: always,
             control: Switch(|c| c.keyring_unlock_with_lock, |c, v| c.keyring_unlock_with_lock = v) },
         Row { tab: 10, title: "Lock When Idle", subtitle: "Lock the screen automatically when the system is idle.", visible: always,
             control: Switch(|c| c.manage_idle, |c, v| c.manage_idle = v) },
