@@ -380,3 +380,62 @@ pub fn watch_owners(d: Arc<Daemon>) {
         })
         .ok();
 }
+
+/// Re-wrap every saved collection that opens with `old` under `new` (Argon2 runs without the
+/// state lock; a collection changed meanwhile is skipped). Returns how many changed.
+pub fn change_password(d: &Daemon, old: &[u8], new: &[u8]) -> u32 {
+    let names: Vec<String> = d.state().colls.iter().filter(|(_, c)| c.file.is_some()).map(|(n, _)| n.clone()).collect();
+    let mut changed = 0;
+    for name in names {
+        // The current bytes, whether open or locked: opened with the old password here.
+        let bytes = {
+            let st = d.state();
+            let Some(c) = st.colls.get(&name) else { continue };
+            match &c.data {
+                Data::Open(k) => k.to_bytes().ok(),
+                Data::Locked(l) => Some(l.bytes().to_vec()),
+            }
+        };
+        let Some(bytes) = bytes else { continue };
+        let Ok(mut k) = LockedKeyring::parse(bytes).and_then(|l| l.unlock(old)) else { continue };
+        if k.change_password(new, d.params).is_err() {
+            continue;
+        }
+        let mut st = d.state();
+        let Some(c) = st.colls.get_mut(&name) else { continue };
+        let was_open = !c.locked();
+        // Keep what the collection holds now (it may have changed while Argon2 ran): only the
+        // new wrapping is taken over.
+        let next = match std::mem::replace(&mut c.data, Data::Locked(LockedKeyring::parse(k.to_bytes().unwrap_or_default()).unwrap_or_else(|_| unreachable_locked()))) {
+            Data::Open(mut cur) => {
+                cur.take_keys_from(&k);
+                cur
+            }
+            Data::Locked(_) => k,
+        };
+        if let Some(f) = &c.file {
+            if let Err(e) = next.save(f) {
+                eprintln!("[prism-secretd] {name}: saving the new password: {e}");
+            }
+        }
+        c.data = if was_open {
+            Data::Open(next)
+        } else {
+            match next.lock() {
+                Ok(l) => Data::Locked(l),
+                Err(e) => {
+                    eprintln!("[prism-secretd] {name}: {e}");
+                    continue;
+                }
+            }
+        };
+        changed += 1;
+    }
+    eprintln!("[prism-secretd] login password changed: {changed} keyring(s) follow it");
+    changed
+}
+
+fn unreachable_locked() -> LockedKeyring {
+    let k = Keyring::create("", b"", Params { memory_kib: 8, passes: 1, lanes: 1 }, 0).expect("empty keyring");
+    LockedKeyring::parse(k.to_bytes().expect("bytes")).expect("parses")
+}

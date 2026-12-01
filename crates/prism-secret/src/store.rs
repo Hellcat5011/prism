@@ -302,6 +302,16 @@ impl Keyring {
         Ok(())
     }
 
+    /// Take `other`'s password wrapping (same keyring, re-wrapped by `change_password`): its
+    /// data key, salt and cost; this keyring's contents stay. Nothing happens for another
+    /// keyring (a different file id).
+    pub fn take_keys_from(&mut self, other: &Keyring) {
+        if self.keys.file_id == other.keys.file_id {
+            self.keys = other.keys.clone();
+            self.data_key = other.data_key.clone();
+        }
+    }
+
     /// Whether `password` opens this keyring (as saved: the current wrapped key).
     pub fn check_password(&self, password: &[u8]) -> bool {
         self.keys.unwrap(password).is_ok_and(|k| k == self.data_key)
@@ -695,4 +705,23 @@ pub fn now() -> u64 {
 /// Wipe a password the caller is done with.
 pub fn wipe(s: &mut String) {
     s.zeroize();
+}
+
+/// Re-wrap every `<name>.pkr` in `dir` that opens with `old` under `new` (keeping its cost
+/// settings). For when no prism-secretd runs. Returns how many changed.
+pub fn change_password_in_files(dir: &Path, old: &[u8], new: &[u8]) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("pkr") {
+            continue;
+        }
+        let Ok(mut k) = LockedKeyring::read(&p).and_then(|l| l.unlock(old)) else { continue };
+        let params = k.params();
+        if k.change_password(new, params).is_ok() && k.save(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }

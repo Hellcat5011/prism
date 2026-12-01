@@ -1031,6 +1031,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pam-prism-keyring"
+version = "0.2.5"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

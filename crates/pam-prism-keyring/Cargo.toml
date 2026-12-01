@@ -1,0 +1,23 @@
+[package]
+name = "pam-prism-keyring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pam_prism_keyring"
+crate-type = ["cdylib"]
+
+[features]
+# Only for the tests: paths from the environment. Never in a build that is installed: an
+# environment variable given to a setuid program (su, sudo) could redirect a password.
+test-hooks = []
+
+[dependencies]
+libc.workspace = true
+
+# Test-only PAM module: asks the application for the password(s) and sets PAM_AUTHTOK /
+# PAM_OLDAUTHTOK, as pam_unix would after checking them.
+[[example]]
+name = "pam_test_authtok"
+crate-type = ["cdylib"]

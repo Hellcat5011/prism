@@ -63,3 +63,26 @@ pub fn unlock_all_with_password(conn: &Connection, password: &[u8]) -> Result<bo
     let _ = conn.call_method(Some(SVC), session.as_str(), Some("org.freedesktop.Secret.Session"), "Close", &());
     Ok(all_open)
 }
+
+/// Re-wrap every collection that opens with `old` under `new` (the login password changed).
+/// Returns how many changed.
+pub fn change_password(conn: &Connection, old: &[u8], new: &[u8]) -> Result<u32, String> {
+    if !is_prism(conn) {
+        return Err("Prism's keyring is not running".into());
+    }
+    let dh = Dh::new(Group::Ietf1024);
+    let (out, session): (OwnedValue, OwnedObjectPath) = conn
+        .call_method(Some(SVC), SP, Some(SI), "OpenSession", &("dh-ietf1024-sha256-aes128-cbc-pkcs7", Value::from(dh.public())))
+        .and_then(|m| m.body().deserialize())
+        .map_err(|e| e.to_string())?;
+    let peer: Vec<u8> = Vec::try_from(out).map_err(|_| "the key exchange answer has an unexpected type".to_string())?;
+    let key = dh.derive(&peer).ok_or("the keyring's public key is not usable")?;
+    let (iv1, ct1) = key.encrypt(old);
+    let (iv2, ct2) = key.encrypt(new);
+    let n: u32 = conn
+        .call_method(Some(SVC), SP, Some("org.prism.Secret"), "ChangePassword", &((session.clone(), iv1.to_vec(), ct1, "text/plain"), (session.clone(), iv2.to_vec(), ct2, "text/plain")))
+        .and_then(|m| m.body().deserialize())
+        .map_err(|e| e.to_string())?;
+    let _ = conn.call_method(Some(SVC), session.as_str(), Some("org.freedesktop.Secret.Session"), "Close", &());
+    Ok(n)
+}

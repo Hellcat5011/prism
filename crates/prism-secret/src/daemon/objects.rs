@@ -753,6 +753,23 @@ impl PrismObj {
         Ok(changed)
     }
 
+    /// Change the password of every collection that opens with `old` (the login password
+    /// changed: pam_prism_keyring through `prism-secretd --change-password`). Both through one
+    /// of the caller's sessions. Collections stay locked or unlocked as they were. Returns how
+    /// many changed.
+    async fn change_password(&self, old: WireSecret, new: WireSecret, #[zbus(header)] hdr: Header<'_>) -> Result<u32, Error> {
+        let caller = sender(&hdr);
+        let (old, new) = {
+            let st = self.d.state();
+            (decode(&st, &caller, &old)?, decode(&st, &caller, &new)?)
+        };
+        if new.is_empty() {
+            return Err(invalid("the new password is empty"));
+        }
+        let d = self.d.clone();
+        Ok(blocking::unblock(move || prompt::change_password(&d, &old, &new)).await)
+    }
+
     /// Unlock `collection` with a password the caller already has (the lock screen's), sent
     /// through one of the caller's sessions like any secret. True when it is unlocked now.
     async fn unlock_with_password(&self, collection: OwnedObjectPath, password: WireSecret, #[zbus(header)] hdr: Header<'_>) -> Result<bool, Error> {
