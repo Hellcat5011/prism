@@ -20,6 +20,7 @@ mod displays;
 mod downloads;
 mod drives;
 mod gamma;
+mod goa_watch;
 mod idle;
 mod mpd;
 mod notifd;
@@ -1828,6 +1829,7 @@ fn main() {
     dl::init();
     tighten_private_files();
     calendar::apply(&cfg);
+    goa_watch::start();
     recording::apply_replay(&cfg);
     displays::apply(&cfg);
     let state = Arc::new(Mutex::new(DaemonState {
