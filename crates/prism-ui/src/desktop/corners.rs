@@ -15,6 +15,8 @@ use super::Desk;
 
 /// Size of a corner's target (the pointer stops at the screen edge, so a few px is plenty).
 const SIZE: u32 = 2;
+/// A leave and enter of the same corner closer together than this is a focus refresh.
+const REFOCUS: Duration = Duration::from_millis(400);
 
 struct Corner {
     surface: wl_surface::WlSurface,
@@ -43,6 +45,10 @@ pub struct Corners {
     slots: [Option<Corner>; 4],
     /// The corner the pointer is in, since when, and whether its action already ran.
     inside: Option<(usize, Instant, bool)>,
+    /// The corner whose action ran and when the pointer left it: a quick leave and enter of
+    /// the same corner is the compositor re-sending focus (Mango does when its overview
+    /// opens), not the user coming back, so it must not run the action again.
+    left_fired: Option<(usize, Instant)>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,7 +128,22 @@ impl Desk {
 
     /// The pointer came into corner `i` (Some) or left it (None).
     pub(super) fn corner_pointer(&mut self, i: Option<usize>) {
-        self.corners.inside = i.map(|i| (i, Instant::now(), false));
+        let c = &mut self.corners;
+        match i {
+            None => {
+                if let Some((j, _, true)) = c.inside {
+                    c.left_fired = Some((j, Instant::now()));
+                }
+                c.inside = None;
+            }
+            Some(i) => {
+                if c.inside.is_some_and(|(j, _, _)| j == i) {
+                    return;
+                }
+                let refocus = c.left_fired.take().is_some_and(|(j, t)| j == i && t.elapsed() < REFOCUS);
+                c.inside = Some((i, Instant::now(), refocus));
+            }
+        }
     }
 
     /// Run the action of the corner the pointer rests in once its delay is over; returns ms
