@@ -24,6 +24,7 @@ mod osd;
 mod phone;
 mod phone_client;
 mod keyring_prompter;
+mod secret_prompter;
 mod notes;
 mod event_card;
 mod calendar_card;
@@ -2598,6 +2599,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
     let mut config_seq = desktop.as_ref().map(|d| d.config_seq()).unwrap_or(0);
     if daemon {
         prompt::init(waker.clone());
+        secret_prompter::start();
         xdp::init(waker.clone());
         apps_watch::start(waker.clone());
         apply_agents(&prism_common::Config::load());

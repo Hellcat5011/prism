@@ -1,0 +1,23 @@
+[package]
+name = "prism-secret"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+zeroize = { version = "1", features = ["std"] }
+libc.workspace = true
+num-bigint = "0.4"
+hkdf = "0.12"
+aes = "0.8"
+cbc = "0.1"
+zbus = "5"
+blocking = "1"
+
+[dev-dependencies]
+serde = { workspace = true }

@@ -8,6 +8,7 @@ members = [
     "crates/prism-lock",
     "crates/prism-phone",
     "crates/prism-rec",
+    "crates/prism-secret",
     "crates/prismd",
     "crates/prism-ui",
     "crates/prism-video",
