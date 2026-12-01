@@ -8,6 +8,7 @@
 
 -- prismd is started by the systemd user unit (deploy/prismd.service); do not
 -- also exec it here (a second launcher orphaned a duplicate desktop layer).
+-- Without systemd, start scripts/prism-session.sh once at start instead (docs/INSTALL.md).
 
 -- ── Blur Rules for Layer Surfaces ─────────────────────────────────────────
 -- Only card-sized surfaces are blurred. prism-scrim (full-screen dim),

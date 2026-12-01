@@ -148,6 +148,27 @@ Run it again to update (after `git pull`): it restarts `prismd` when it is runni
 the greeter when it is installed. `prismd` starts `prism-ui` itself. Do not also start `prismd` from the compositor
 config.
 
+## Without systemd (OpenRC, runit, s6)
+
+Prism runs without systemd. The installer notices when systemd is not the init system (or use
+`./deploy/install.sh --no-systemd`) and installs no user unit. Start Prism from your compositor once at login
+instead, with `prism-session.sh` (`~/.local/share/prism/scripts/`, or `/usr/share/prism/scripts/` with the
+package):
+
+```
+exec-once=~/.local/share/prism/scripts/prism-session.sh          # MangoWM
+spawn-at-startup "~/.local/share/prism/scripts/prism-session.sh" // Niri
+```
+
+It does what `prismd.service` does: restarts prismd if it fails (together with its helpers), hands the session's
+environment and `~/.local/share` to D-Bus activated services (for the screenshot and screen sharing portal), and
+logs to `~/.local/state/prism/prismd.log`. Restart Prism with `pkill -x prismd`.
+
+Suspend, hibernate, reboot and power off go through `loginctl`, so **elogind** is needed (Artix, Gentoo and
+Void ship it; the polkit agent and the power menu also ask it what this computer can do). Apps launched from
+Prism run directly instead of in their own systemd scope; they still stay open when prismd restarts. Enable
+greetd for the greeter with your init system (`rc-update add greetd default` on OpenRC).
+
 ## Uninstall
 
 Uninstalling stops `prismd` and removes what the installer put in place. It asks before each step that needs

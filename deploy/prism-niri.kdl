@@ -7,6 +7,7 @@
 
 // prismd is started by the systemd user unit (deploy/prismd.service); do not
 // also spawn it here (a second launcher orphaned a duplicate desktop layer).
+// Without systemd, start scripts/prism-session.sh here instead (docs/INSTALL.md).
 
 binds {
     // ── Shell Overlays ────────────────────────────────────────────────────

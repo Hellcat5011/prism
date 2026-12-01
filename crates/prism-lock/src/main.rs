@@ -654,8 +654,8 @@ impl App {
         self.last_input = Instant::now();
         match self.hover {
             Some(Hit::Go) => self.submit(),
-            Some(Hit::Shutdown) => spawn_detached(&["systemctl", "poweroff"]),
-            Some(Hit::Reboot) => spawn_detached(&["systemctl", "reboot"]),
+            Some(Hit::Shutdown) => spawn_detached(&prism_common::power::power_command("poweroff")),
+            Some(Hit::Reboot) => spawn_detached(&prism_common::power::power_command("reboot")),
             Some(Hit::Session) if self.mode == Mode::Greeter && !self.sessions.is_empty() => self.cycle_session(),
             // Greeter: clicking the name steps to the next user.
             Some(Hit::User) if self.mode == Mode::Greeter => self.cycle_user(),

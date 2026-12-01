@@ -72,6 +72,31 @@ pub fn detect_compositor_logout_cmd() -> (&'static str, &'static [&'static str])
     }
 }
 
+/// Whether systemd is the init system (sd_booted: this directory exists only then).
+pub fn systemd_booted() -> bool {
+    std::path::Path::new("/run/systemd/system").is_dir()
+}
+
+/// The command for a logind power verb (`suspend`, `hybrid-sleep`, `hibernate`, `reboot`,
+/// `poweroff`): `systemctl` under systemd, else `loginctl` (elogind on OpenRC, runit, s6
+/// and the like offers the same verbs).
+pub fn power_command(verb: &str) -> [&str; 2] {
+    if systemd_booted() { ["systemctl", verb] } else { ["loginctl", verb] }
+}
+
+/// Runs a logind power verb and waits for it; the other tool is tried when the first is
+/// missing.
+fn system_power(verb: &str) -> Result<(), String> {
+    let [first, _] = power_command(verb);
+    let other = if first == "systemctl" { "loginctl" } else { "systemctl" };
+    let status = match Command::new(first).arg(verb).status() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new(other).arg(verb).status(),
+        r => r,
+    }
+    .map_err(|e| format!("Failed to run {first} {verb}: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{verb} failed ({status})")) }
+}
+
 /// Execute a system power or session management action
 pub fn execute_power(action: PowerAction) -> Result<String, String> {
     match action {
@@ -104,7 +129,7 @@ pub fn execute_power(action: PowerAction) -> Result<String, String> {
                         return Ok("Session logout initiated via hyprctl".to_string());
                     }
                 }
-                // 4. Universal systemd logout fallback
+                // 4. Universal logind logout fallback (systemd-logind or elogind)
                 if let Ok(status) = Command::new("loginctl").args(["terminate-session", "self"]).status() {
                     if status.success() {
                         return Ok("Session logout initiated via loginctl fallback".to_string());
@@ -132,66 +157,11 @@ pub fn execute_power(action: PowerAction) -> Result<String, String> {
                 Err(format!("Compositor logout '{}' returned exit code {:?}", cmd, status.code()))
             }
         }
-        PowerAction::Suspend => {
-            let status = Command::new("systemctl")
-                .arg("suspend")
-                .status()
-                .map_err(|e| format!("Failed to run systemctl suspend: {}", e))?;
-
-            if status.success() {
-                Ok("Suspending system...".to_string())
-            } else {
-                Err("systemctl suspend failed".to_string())
-            }
-        }
-        PowerAction::Sleep => {
-            let status = Command::new("systemctl")
-                .arg("hybrid-sleep")
-                .status()
-                .map_err(|e| format!("Failed to run systemctl hybrid-sleep: {}", e))?;
-
-            if status.success() {
-                Ok("Going to sleep...".to_string())
-            } else {
-                Err("systemctl hybrid-sleep failed".to_string())
-            }
-        }
-        PowerAction::Hibernate => {
-            let status = Command::new("systemctl")
-                .arg("hibernate")
-                .status()
-                .map_err(|e| format!("Failed to run systemctl hibernate: {}", e))?;
-
-            if status.success() {
-                Ok("Hibernating system...".to_string())
-            } else {
-                Err("systemctl hibernate failed".to_string())
-            }
-        }
-        PowerAction::Reboot => {
-            let status = Command::new("systemctl")
-                .arg("reboot")
-                .status()
-                .map_err(|e| format!("Failed to run systemctl reboot: {}", e))?;
-
-            if status.success() {
-                Ok("Rebooting system...".to_string())
-            } else {
-                Err("systemctl reboot failed".to_string())
-            }
-        }
-        PowerAction::Shutdown => {
-            let status = Command::new("systemctl")
-                .arg("poweroff")
-                .status()
-                .map_err(|e| format!("Failed to run systemctl poweroff: {}", e))?;
-
-            if status.success() {
-                Ok("Powering off system...".to_string())
-            } else {
-                Err("systemctl poweroff failed".to_string())
-            }
-        }
+        PowerAction::Suspend => system_power("suspend").map(|_| "Suspending system...".to_string()),
+        PowerAction::Sleep => system_power("hybrid-sleep").map(|_| "Going to sleep...".to_string()),
+        PowerAction::Hibernate => system_power("hibernate").map(|_| "Hibernating system...".to_string()),
+        PowerAction::Reboot => system_power("reboot").map(|_| "Rebooting system...".to_string()),
+        PowerAction::Shutdown => system_power("poweroff").map(|_| "Powering off system...".to_string()),
         PowerAction::Toggle | PowerAction::Open | PowerAction::Close => {
             Ok("Power menu window action dispatched".to_string())
         }

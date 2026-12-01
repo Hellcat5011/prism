@@ -8,6 +8,9 @@
 #   ./deploy/install.sh --greeter     also set up the greetd greeter without asking
 #   ./deploy/install.sh --no-greeter  never touch the greeter, and do not ask
 #   ./deploy/install.sh --yes         answer yes to every question (PATH, OCR, PAM, greeter)
+#   ./deploy/install.sh --no-systemd  set up for a session without systemd (OpenRC, runit, s6...):
+#                                     no user unit; the compositor starts prism-session.sh
+#                                     (found by itself when systemd is not the init system)
 #   ./deploy/install.sh --uninstall   remove everything this script installed (asks about sudo
 #                                     parts, and whether to keep your settings and data)
 #   ./deploy/install.sh --purge       --uninstall, and delete your settings and data too
@@ -48,6 +51,11 @@ fi
 
 GREETER=ask
 YES=0
+# Whether systemd runs this computer (sd_booted): it starts prismd as a user unit. Elsewhere
+# (OpenRC, runit, s6) the compositor starts scripts/prism-session.sh, and power actions go
+# through elogind's loginctl.
+SYSTEMD=0
+[ -d /run/systemd/system ] && SYSTEMD=1
 UNINSTALL=0
 PURGE=0
 for arg in "$@"; do
@@ -57,7 +65,8 @@ for arg in "$@"; do
         -y|--yes) YES=1 ;;
         --uninstall) UNINSTALL=1 ;;
         --purge) UNINSTALL=1; PURGE=1 ;;
-        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --no-systemd) SYSTEMD=0 ;;
+        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -535,6 +544,26 @@ install -Dm644 "$REPO_DIR/assets/wallpapers/prism.png" "$SHARE_DIR/wallpapers/pr
 rm -f "$SHARE_DIR/scripts/prism-dbus-notif.py"
 fi
 
+if [ "$SYSTEMD" = 0 ]; then
+echo "[5/11] No systemd: the compositor starts prismd through prism-session.sh..."
+# The line to add is printed at the end. prism-session.sh restarts a failed prismd and logs to
+# ~/.local/state/prism/prismd.log.
+SESSION_SCRIPT="$SHARE_DIR/scripts/prism-session.sh"
+[ "$SYSTEM" = 1 ] && SESSION_SCRIPT=/usr/share/prism/scripts/prism-session.sh
+if [ "$SYSTEM" = 0 ] && [ -e "$SYSTEMD_USER_DIR/prismd.service" ]; then
+    rm -f "$SYSTEMD_USER_DIR/prismd.service"
+    echo "  removed the unused $SYSTEMD_USER_DIR/prismd.service"
+fi
+if pgrep -u "$(id -u)" -x prismd >/dev/null 2>&1; then
+    # prism-session.sh starts it again (a signal is not a clean exit); apps have their own
+    # process groups, so they stay open.
+    pkill -u "$(id -u)" -x prismd || true
+    echo "prismd was running: restarted with the new build (if prism-session.sh started it)."
+fi
+if ! command -v loginctl >/dev/null 2>&1; then
+    echo "  Note: loginctl (elogind) is missing: suspend, reboot and power off from Prism need it." >&2
+fi
+else
 echo "[5/11] Installing the systemd user service..."
 # The package's unit is /usr/lib/systemd/user/prismd.service.
 if [ "$SYSTEM" = 0 ]; then
@@ -550,6 +579,7 @@ if command -v systemctl >/dev/null 2>&1; then
     else
         echo "Enable it once with: systemctl --user enable --now prismd"
     fi
+fi
 fi
 
 echo "[6/11] Desktop portal (screenshots, screen sharing and appearance for apps)..."
@@ -571,7 +601,10 @@ if [ "$SYSTEM" = 0 ]; then
     # installed browsers itself when it starts (dl.rs register_native_host).
     install -Dm644 "$SCRIPT_DIR/portal/prism.portal" "$DATA_HOME/xdg-desktop-portal/portals/prism.portal"
     install -Dm644 "$SCRIPT_DIR/portal/org.freedesktop.impl.portal.desktop.prism.service" "$DATA_HOME/dbus-1/services/org.freedesktop.impl.portal.desktop.prism.service"
-    install -Dm644 "$SCRIPT_DIR/portal/xdg-desktop-portal-prism.conf" "$SYSTEMD_USER_DIR/xdg-desktop-portal.service.d/prism.conf"
+    # Without systemd, prism-session.sh gives the portal ~/.local/share instead.
+    if [ "$SYSTEMD" = 1 ]; then
+        install -Dm644 "$SCRIPT_DIR/portal/xdg-desktop-portal-prism.conf" "$SYSTEMD_USER_DIR/xdg-desktop-portal.service.d/prism.conf"
+    fi
 fi
 # Which portal does what, per desktop (XDG_CURRENT_DESKTOP); an existing file is left alone.
 desktop="$(echo "${XDG_CURRENT_DESKTOP:-mango}" | cut -d: -f1 | tr '[:upper:]' '[:lower:]')"
@@ -726,11 +759,17 @@ if [ "$GREETER" = 1 ]; then
             sed "s|/usr/local/bin/prism-lock|$GREETER_BIN|" "$SCRIPT_DIR/greetd/config.toml" | sudo install -Dm644 /dev/stdin "$GREETD_CONF"
             echo "  installed $GREETD_CONF"
         fi
-        if ! systemctl is-enabled --quiet greetd 2>/dev/null; then
-            echo "  greetd is not enabled. To switch to it, disable your current display manager"
-            echo "  (e.g. 'sudo systemctl disable sddm') and run 'sudo systemctl enable greetd'."
+        if [ "$SYSTEMD" = 1 ]; then
+            if ! systemctl is-enabled --quiet greetd 2>/dev/null; then
+                echo "  greetd is not enabled. To switch to it, disable your current display manager"
+                echo "  (e.g. 'sudo systemctl disable sddm') and run 'sudo systemctl enable greetd'."
+            fi
+            echo "  Test it before rebooting: from a TTY run 'sudo systemctl restart greetd'."
+        else
+            echo "  To switch to greetd, disable your current display manager and enable greetd with"
+            echo "  your init system (OpenRC: 'sudo rc-update add greetd default'; runit: link"
+            echo "  /etc/runit/sv/greetd into your run level). Test it from a TTY before rebooting."
         fi
-        echo "  Test it before rebooting: from a TTY run 'sudo systemctl restart greetd'."
     fi
 fi
 
@@ -758,7 +797,15 @@ echo "     MangoWM:  add 'source=$SCRIPT_DIR/prism-mango.conf' to ~/.config/mang
 echo "     Niri:     add 'include \"$SCRIPT_DIR/prism-niri.kdl\"' to ~/.config/niri/config.kdl"
 echo "     Hyprland: 'ln -s $SCRIPT_DIR/prism-hyprland.lua ~/.config/hypr/prism.lua', then add"
 echo "               'require(\"prism\")' to ~/.config/hypr/hyprland.lua"
-echo "   Do not also start prismd from the compositor config: systemd runs it."
+if [ "$SYSTEMD" = 1 ]; then
+    echo "   Do not also start prismd from the compositor config: systemd runs it."
+else
+    echo " - Start Prism with the compositor (no systemd here), once at login:"
+    echo "     MangoWM:  exec-once=$SESSION_SCRIPT"
+    echo "     Niri:     spawn-at-startup \"$SESSION_SCRIPT\""
+    echo "     Hyprland: run $SESSION_SCRIPT once at start (exec-once)"
+    echo "   Its log: ${XDG_STATE_HOME:-$HOME/.local/state}/prism/prismd.log"
+fi
 echo " - Theme: add the template in $SCRIPT_DIR/matugen/prism-colors.json to"
 echo "   ~/.config/matugen/config.toml as [templates.prism-rust], output ~/.config/prism/colors.json."
 echo " - Phone sync (KDE Connect app): allow UDP 1716 and TCP 1714-1764 through your firewall,"

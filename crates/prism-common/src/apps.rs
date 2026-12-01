@@ -5,9 +5,11 @@ use std::process::{Child, Command};
 
 /// A command for launching a user application in its own systemd scope (app.slice), so it is
 /// not part of Prism's service: restarting or stopping prismd must never kill the user's apps.
-/// Falls back to running the program directly without systemd.
+/// Without systemd (OpenRC, runit...) the program runs directly, in its own process group so
+/// signals meant for Prism do not reach it.
 pub fn app_command(program: &str, args: &[String]) -> Command {
-    if Path::new("/usr/bin/systemd-run").exists() || Path::new("/bin/systemd-run").exists() {
+    let systemd_run = Path::new("/usr/bin/systemd-run").exists() || Path::new("/bin/systemd-run").exists();
+    if systemd_run && crate::power::systemd_booted() {
         let mut cmd = Command::new("systemd-run");
         let name: String = Path::new(program)
             .file_name()
@@ -22,8 +24,9 @@ pub fn app_command(program: &str, args: &[String]) -> Command {
         cmd.arg("--").arg(program).args(args);
         cmd
     } else {
+        use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(program);
-        cmd.args(args);
+        cmd.args(args).process_group(0);
         cmd
     }
 }
