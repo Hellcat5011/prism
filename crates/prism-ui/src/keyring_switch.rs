@@ -150,3 +150,69 @@ pub fn off() -> Result<String, String> {
     }
     Ok(msg)
 }
+
+/// Settings > System > Apps With Keyring Access: the remembered answers of the default
+/// keyring; picking one forgets it (that app is asked again next time).
+pub fn access() {
+    std::thread::spawn(|| {
+        let msg = match access_flow() {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => e,
+        };
+        if let Some(s) = prompt::ask(Request { title: "Keyring access".into(), message: msg, detail: String::new(), icon: "key", fields: Vec::new(), ok_label: "OK".into(), choices: Vec::new() }) {
+            let _ = s.answers.recv();
+            s.verdict(Verdict::Done);
+        }
+    });
+}
+
+fn access_flow() -> Result<Option<String>, String> {
+    use zbus::zvariant::OwnedObjectPath;
+    let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    if setup::provider(&conn) != Provider::Prism {
+        return Err("Prism's keyring is not running.".into());
+    }
+    let default: OwnedObjectPath = conn
+        .call_method(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", Some("org.freedesktop.Secret.Service"), "ReadAlias", &("default",))
+        .and_then(|m| m.body().deserialize())
+        .map_err(|e| e.to_string())?;
+    if default.as_str() == "/" {
+        return Ok(Some("There is no keyring yet.".into()));
+    }
+    if !setup::unlock(&conn, &default, std::time::Duration::from_secs(300))? {
+        return Ok(None);
+    }
+    let list: Vec<(String, String, bool)> = conn
+        .call_method(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", Some("org.prism.Secret"), "ListAccess", &(default.clone(),))
+        .and_then(|m| m.body().deserialize())
+        .map_err(|e| e.to_string())?;
+    if list.is_empty() {
+        return Ok(Some("No app has asked for passwords it did not save itself.".into()));
+    }
+    let Some(session) = prompt::ask(Request {
+        title: "Apps with keyring access".into(),
+        message: "Pick an app to forget its answer; it is asked again.".into(),
+        detail: String::new(),
+        icon: "key",
+        fields: Vec::new(),
+        ok_label: "Forget".into(),
+        choices: list
+            .iter()
+            .map(|(id, name, allowed)| Choice { title: format!("{name} \u{2014} {}", if *allowed { "allowed" } else { "denied" }), detail: id.clone(), icon: if *allowed { "check" } else { "close" } })
+            .collect(),
+    }) else {
+        return Err("The list could not be shown.".into());
+    };
+    let picked = match session.answers.recv() {
+        Ok(Some(v)) => v.first().and_then(|i| i.parse::<usize>().ok()),
+        _ => None,
+    };
+    session.verdict(Verdict::Done);
+    let Some((id, name, _)) = picked.and_then(|i| list.get(i)) else { return Ok(None) };
+    let forgot: bool = conn
+        .call_method(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", Some("org.prism.Secret"), "ForgetAccess", &(default, id.as_str()))
+        .and_then(|m| m.body().deserialize())
+        .map_err(|e| e.to_string())?;
+    Ok(Some(if forgot { format!("{name} is asked again the next time it wants a password.") } else { format!("{name} had no answer kept.") }))
+}

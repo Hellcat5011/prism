@@ -20,8 +20,23 @@ pub struct PortalObj {
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Secret")]
 impl PortalObj {
-    async fn retrieve_secret(&self, handle: OwnedObjectPath, app_id: String, fd: OwnedFd, options: HashMap<String, OwnedValue>) -> (u32, HashMap<String, OwnedValue>) {
+    async fn retrieve_secret(
+        &self,
+        handle: OwnedObjectPath,
+        app_id: String,
+        fd: OwnedFd,
+        options: HashMap<String, OwnedValue>,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> (u32, HashMap<String, OwnedValue>) {
         let _ = (handle, options);
+        // Only the portal itself names the app: any other caller could ask for anyone's key.
+        let caller = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
+        let app = super::access::identify(&self.d, conn, &caller).await;
+        if !app.id.rsplit('/').next().is_some_and(|n| n == "xdg-desktop-portal") {
+            eprintln!("[prism-secretd] Secret portal request from {}, which is not xdg-desktop-portal: refused", app.id);
+            return (2, HashMap::new());
+        }
         let d = self.d.clone();
         let code = blocking::unblock(move || match retrieve(&d, &app_id) {
             Some(key) => {

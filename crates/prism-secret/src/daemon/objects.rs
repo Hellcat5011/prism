@@ -7,6 +7,7 @@ use std::sync::Arc;
 use zbus::message::Header;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use super::access;
 use super::prompt::{self, Job};
 use super::*;
 use crate::dh::{Dh, Group};
@@ -40,6 +41,10 @@ fn fdo(e: zbus::fdo::Error) -> Error {
 
 fn invalid(msg: &str) -> Error {
     fdo(zbus::fdo::Error::InvalidArgs(msg.into()))
+}
+
+fn denied(app: &access::App) -> Error {
+    fdo(zbus::fdo::Error::AccessDenied(format!("{} may not read this keyring", app.name)))
 }
 
 fn failed(msg: String) -> Error {
@@ -211,16 +216,34 @@ impl ServiceObj {
         items: Vec<OwnedObjectPath>,
         session: OwnedObjectPath,
         #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
     ) -> Result<HashMap<OwnedObjectPath, WireSecret>, Error> {
         let caller = sender(&hdr);
-        let st = self.d.state();
-        if !st.sessions.get(session.as_str()).is_some_and(|s| s.owner == caller) {
+        if !self.d.state().sessions.get(session.as_str()).is_some_and(|s| s.owner == caller) {
             return Err(Error::NoSession("no such session for this caller".into()));
         }
+        let app = access::identify(&self.d, conn, &caller).await;
+        // Unlocked items only (locked ones are left out, as the spec says).
+        let wanted: Vec<(OwnedObjectPath, String, u64)> = {
+            let st = self.d.state();
+            items
+                .into_iter()
+                .filter_map(|p| {
+                    let (name, id) = st.resolve(p.as_str())?;
+                    let id = id?;
+                    st.colls[&name].open()?.collection.get(id)?;
+                    Some((p, name, id))
+                })
+                .collect()
+        };
+        let allowed = access::settle(&self.d, &app, wanted.iter().map(|(_, c, i)| (c.clone(), *i)).collect()).await;
+        let st = self.d.state();
         let mut out = HashMap::new();
-        for p in items {
-            let Some((name, Some(id))) = st.resolve(p.as_str()) else { continue };
-            let Some(item) = st.colls[&name].open().and_then(|k| k.collection.get(id)) else { continue };
+        for (p, name, id) in wanted {
+            if !allowed.contains(&(name.clone(), id)) {
+                continue;
+            }
+            let Some(item) = st.colls.get(&name).and_then(|c| c.open()).and_then(|k| k.collection.get(id)) else { continue };
             out.insert(p, encode(&st, &caller, session.as_str(), &item.secret, &item.content_type)?);
         }
         Ok(out)
@@ -397,6 +420,19 @@ impl CollObj {
         let t = properties.get(ITEM_TYPE).and_then(string_of).filter(|t| !t.is_empty()).unwrap_or_else(|| GENERIC.to_string());
         attrs.entry(SCHEMA_ATTR.to_string()).or_insert(t);
         let caller = sender(&hdr);
+        let app = access::identify(&self.d, conn, &caller).await;
+        // Replacing another app's item is using it: the same question as reading it.
+        if replace {
+            let existing = {
+                let st = self.d.state();
+                st.colls.get(&name).and_then(|c| c.open()).and_then(|k| k.collection.items.iter().find(|i| same_item(&i.attributes, &attrs)).map(|i| i.id))
+            };
+            if let Some(id) = existing {
+                if access::settle(&self.d, &app, vec![(name.clone(), id)]).await.is_empty() {
+                    return Err(denied(&app));
+                }
+            }
+        }
         let now = store::now();
         let (id, created) = {
             let mut st = self.d.state();
@@ -414,7 +450,11 @@ impl CollObj {
                     k.collection.modified = now;
                     (id, false)
                 }
-                None => (k.collection.add(&label, attrs, &secret.3, plain, now), true),
+                None => {
+                    let id = k.collection.add(&label, attrs, &secret.3, plain, now);
+                    access::set_owner(k, id, &app);
+                    (id, true)
+                }
             };
             c.save().map_err(|e| failed(format!("saving the keyring: {e}")))?;
             (id, created)
@@ -503,6 +543,18 @@ impl ItemObj {
         Ok(f(item))
     }
 
+    /// The caller may use this item (asks the user when needed). A locked item passes here and
+    /// is refused as locked by the method itself.
+    async fn allowed(&self, conn: &zbus::Connection, hdr: &Header<'_>) -> Result<(), Error> {
+        let app = access::identify(&self.d, conn, &sender(hdr)).await;
+        let locked = self.d.state().colls.get(&self.coll).is_none_or(|c| c.locked());
+        if locked || !access::settle(&self.d, &app, vec![(self.coll.clone(), self.id)]).await.is_empty() {
+            Ok(())
+        } else {
+            Err(denied(&app))
+        }
+    }
+
     fn read<T>(&self, f: impl FnOnce(&store::Item) -> T) -> Option<T> {
         let st = self.d.state();
         st.colls.get(&self.coll)?.open()?.collection.get(self.id).map(f)
@@ -527,7 +579,8 @@ impl ItemObj {
 
 #[zbus::interface(name = "org.freedesktop.Secret.Item")]
 impl ItemObj {
-    async fn delete(&self, #[zbus(connection)] conn: &zbus::Connection) -> Result<OwnedObjectPath, Error> {
+    async fn delete(&self, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &zbus::Connection) -> Result<OwnedObjectPath, Error> {
+        self.allowed(conn, &hdr).await?;
         {
             let mut st = self.d.state();
             let c = st.colls.get_mut(&self.coll).ok_or_else(|| Error::NoSuchObject("no such item".into()))?;
@@ -557,7 +610,8 @@ impl ItemObj {
     }
 
     /// One `(oayays)` value: a bare tuple would be sent as four values.
-    async fn get_secret(&self, session: OwnedObjectPath, #[zbus(header)] hdr: Header<'_>) -> Result<(WireSecret,), Error> {
+    async fn get_secret(&self, session: OwnedObjectPath, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &zbus::Connection) -> Result<(WireSecret,), Error> {
+        self.allowed(conn, &hdr).await?;
         let caller = sender(&hdr);
         let st = self.d.state();
         let c = st.colls.get(&self.coll).ok_or_else(|| Error::NoSuchObject("no such item".into()))?;
@@ -566,7 +620,8 @@ impl ItemObj {
         Ok((encode(&st, &caller, session.as_str(), &item.secret, &item.content_type)?,))
     }
 
-    async fn set_secret(&self, secret: WireSecret, #[zbus(header)] hdr: Header<'_>) -> Result<(), Error> {
+    async fn set_secret(&self, secret: WireSecret, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &zbus::Connection) -> Result<(), Error> {
+        self.allowed(conn, &hdr).await?;
         let caller = sender(&hdr);
         let plain = decode(&self.d.state(), &caller, &secret)?;
         let ct = secret.3.clone();
@@ -676,6 +731,28 @@ pub struct PrismObj {
 
 #[zbus::interface(name = "org.prism.Secret")]
 impl PrismObj {
+    /// The apps with a remembered answer for an unlocked collection: (id, name, allowed).
+    async fn list_access(&self, collection: OwnedObjectPath) -> Result<Vec<(String, String, bool)>, Error> {
+        let st = self.d.state();
+        let Some((name, None)) = st.resolve(collection.as_str()) else { return Err(Error::NoSuchObject("no such collection".into())) };
+        let k = st.colls[&name].open().ok_or_else(|| Error::IsLocked("the collection is locked".into()))?;
+        Ok(access::list(k))
+    }
+
+    /// Forget the answer for app `id` (it is asked again next time). No call can grant access:
+    /// only the user's answer to the card does.
+    async fn forget_access(&self, collection: OwnedObjectPath, id: String) -> Result<bool, Error> {
+        let mut st = self.d.state();
+        let Some((name, None)) = st.resolve(collection.as_str()) else { return Err(Error::NoSuchObject("no such collection".into())) };
+        let c = st.colls.get_mut(&name).expect("resolved");
+        let k = c.open_mut().ok_or_else(|| Error::IsLocked("the collection is locked".into()))?;
+        let changed = access::forget(k, &id);
+        if changed {
+            c.save().map_err(|e| failed(format!("saving the keyring: {e}")))?;
+        }
+        Ok(changed)
+    }
+
     /// Unlock `collection` with a password the caller already has (the lock screen's), sent
     /// through one of the caller's sessions like any secret. True when it is unlocked now.
     async fn unlock_with_password(&self, collection: OwnedObjectPath, password: WireSecret, #[zbus(header)] hdr: Header<'_>) -> Result<bool, Error> {

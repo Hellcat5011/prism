@@ -40,6 +40,12 @@ pub struct Script {
     pub asked: Vec<HashMap<String, String>>,
     /// Ids closed with Done.
     pub done: Vec<String>,
+    /// Answers to access questions (index, -1 closed); "Allow" (0) when none are queued.
+    pub choose: VecDeque<i32>,
+    /// The access questions asked.
+    pub access_asked: Vec<HashMap<String, String>>,
+    /// Seconds to wait before answering an access question.
+    pub choose_delay: u64,
 }
 
 struct Prompter(Arc<Mutex<Script>>);
@@ -60,6 +66,15 @@ impl Prompter {
             }
             None => (true, Vec::new(), Vec::new(), Vec::new()),
         }
+    }
+
+    pub fn choose(&self, props: HashMap<String, String>, choices: Vec<String>) -> i32 {
+        assert_eq!(choices, vec!["Allow".to_string(), "Deny".to_string()]);
+        let delay = self.0.lock().unwrap().choose_delay;
+        std::thread::sleep(Duration::from_secs(delay));
+        let mut s = self.0.lock().unwrap();
+        s.access_asked.push(props);
+        s.choose.pop_front().unwrap_or(0)
     }
 
     pub fn done(&self, id: String) {
@@ -183,6 +198,14 @@ impl Sandbox {
 
     pub fn confirms(&self, answers: &[bool]) {
         self.prompter.lock().unwrap().confirms.extend(answers);
+    }
+
+    pub fn access_asked(&self) -> Vec<HashMap<String, String>> {
+        self.prompter.lock().unwrap().access_asked.clone()
+    }
+
+    pub fn chooses(&self, answers: &[i32]) {
+        self.prompter.lock().unwrap().choose.extend(answers);
     }
 
     pub fn asked(&self) -> Vec<HashMap<String, String>> {

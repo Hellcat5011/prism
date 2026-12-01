@@ -140,7 +140,8 @@ fn prompt(conn: &Connection, path: &OwnedObjectPath, limit: Duration) -> Result<
     rx.recv_timeout(limit).map_err(|_| "nobody answered the keyring's prompt".to_string())
 }
 
-fn unlock(conn: &Connection, path: &OwnedObjectPath, limit: Duration) -> Result<bool, String> {
+/// Unlock collection `path` through the keyring's own prompt; true when it is unlocked.
+pub fn unlock(conn: &Connection, path: &OwnedObjectPath, limit: Duration) -> Result<bool, String> {
     if !get::<bool>(conn, path.as_str(), "org.freedesktop.Secret.Collection", "Locked")? {
         return Ok(true);
     }

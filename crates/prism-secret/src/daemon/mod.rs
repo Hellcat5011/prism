@@ -9,6 +9,7 @@
 //! Method handlers run on zbus's executor and never wait: anything that takes long (asking the
 //! user, Argon2) runs on its own thread. The state is one mutex, never held across an await.
 
+mod access;
 mod ask;
 mod objects;
 mod portal;
@@ -124,6 +125,8 @@ pub struct State {
     pub aliases: BTreeMap<String, String>,
     pub sessions: HashMap<String, Session>,
     pub prompts: HashMap<String, prompt::Pending>,
+    /// The app behind each bus name seen (until it leaves the bus).
+    pub apps: HashMap<String, access::App>,
     pub counter: u64,
 }
 
@@ -300,7 +303,7 @@ pub fn run() -> i32 {
     let d = Arc::new(Daemon {
         dir,
         params: Params::DEFAULT,
-        st: Mutex::new(State { colls, aliases, sessions: HashMap::new(), prompts: HashMap::new(), counter: 0 }),
+        st: Mutex::new(State { colls, aliases, sessions: HashMap::new(), prompts: HashMap::new(), apps: HashMap::new(), counter: 0 }),
         conn: OnceLock::new(),
     });
     let built = (|| -> zbus::Result<zbus::blocking::Connection> {

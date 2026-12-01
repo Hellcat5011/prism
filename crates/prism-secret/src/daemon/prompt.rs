@@ -358,6 +358,7 @@ pub fn watch_owners(d: Arc<Daemon>) {
                         st.sessions.remove(s);
                     }
                     let prompts: Vec<String> = st.prompts.iter().filter(|(_, p)| p.owner == name).map(|(p, _)| p.clone()).collect();
+                    st.apps.remove(&name);
                     (sessions, prompts)
                 };
                 for s in sessions {

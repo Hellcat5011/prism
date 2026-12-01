@@ -5,7 +5,7 @@
 //! password goes back encrypted with a key agreed for this question (prism_secret::dh, RFC 3526
 //! group 5). With an "id", the card stays open after the answer while the keyring checks it:
 //! the same id asked again shows its "warning" on that card (a wrong password), `Done(id)`
-//! closes it. `Confirm(a{ss} props) -> b`.
+//! closes it. `Confirm(a{ss} props) -> b`. `Choose(a{ss} props, as choices) -> i` (-1: closed).
 //!
 //! Only the current owner of org.freedesktop.secrets is answered, so no other program can
 //! collect the user's password through these cards.
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use prism_secret::dh::{Dh, Group};
 
-use crate::prompt::{self, Field, Request, Session, Verdict};
+use crate::prompt::{self, Choice, Field, Request, Session, Verdict};
 
 const NAME: &str = "org.prism.SecretPrompter";
 const PATH: &str = "/org/prism/SecretPrompter";
@@ -131,6 +131,31 @@ fn confirm(caller: String, props: HashMap<String, String>) -> bool {
     yes
 }
 
+/// One of `choices` (Allow / Deny for an app's access): its index, -1 when closed.
+fn choose(caller: String, props: HashMap<String, String>, choices: Vec<String>) -> i32 {
+    if !is_keyring(&caller) || choices.is_empty() {
+        return -1;
+    }
+    let title = Some(text(&props, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| "Keyring".into());
+    let icon = |c: &str| if c == "Deny" { "close" } else { "check" };
+    let req = Request {
+        title,
+        message: text(&props, "message"),
+        detail: text(&props, "description"),
+        icon: "key",
+        fields: Vec::new(),
+        ok_label: "Choose".into(),
+        choices: choices.iter().map(|c| Choice { title: c.clone(), detail: String::new(), icon: icon(c) }).collect(),
+    };
+    let Some(s) = prompt::ask(req) else { return -1 };
+    let picked = match s.answers.recv() {
+        Ok(Some(v)) => v.first().and_then(|i| i.parse::<i32>().ok()).filter(|i| (*i as usize) < choices.len()).unwrap_or(-1),
+        _ => -1,
+    };
+    s.verdict(Verdict::Done);
+    picked
+}
+
 struct Prompter;
 
 fn sender(hdr: &zbus::message::Header<'_>) -> String {
@@ -147,6 +172,11 @@ impl Prompter {
     async fn confirm(&self, props: HashMap<String, String>, #[zbus(header)] hdr: zbus::message::Header<'_>) -> bool {
         let caller = sender(&hdr);
         blocking::unblock(move || confirm(caller, props)).await
+    }
+
+    async fn choose(&self, props: HashMap<String, String>, choices: Vec<String>, #[zbus(header)] hdr: zbus::message::Header<'_>) -> i32 {
+        let caller = sender(&hdr);
+        blocking::unblock(move || choose(caller, props, choices)).await
     }
 
     /// The keyring accepted the answer to `id`: close its card.

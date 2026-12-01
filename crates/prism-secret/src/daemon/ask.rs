@@ -3,7 +3,8 @@
 //! `AskPassword(a{ss} properties, ay public) -> (b dismissed, ay public, ay iv, ay secret)`:
 //! the password comes back encrypted with a key agreed for this one question (RFC 3526 group 5,
 //! HKDF-SHA256, AES-128-CBC), so it never crosses the bus in the clear.
-//! `Confirm(a{ss} properties) -> b`. `Done(s id)`.
+//! `Confirm(a{ss} properties) -> b`. `Choose(a{ss} properties, as choices) -> i` (-1: closed).
+//! `Done(s id)`.
 //!
 //! Properties: title, message, description, warning (shown in red), continue (the button's
 //! label), new ("true": a new password, typed twice), id (the card stays open after the
@@ -60,6 +61,17 @@ pub fn password(conn: &zbus::blocking::Connection, props: &[(&str, String)], new
 /// The answer to question `id` was right: close its card.
 pub fn done(conn: &zbus::blocking::Connection, id: &str) {
     let _ = conn.call_method(Some(DEST), PATH, Some(IFACE), "Done", &(id,));
+}
+
+/// Pick one of `choices`: its index, or None when the card was closed.
+pub fn choose(conn: &zbus::blocking::Connection, props: &[(&str, String)], choices: &[&str]) -> Option<usize> {
+    match conn.call_method(Some(DEST), PATH, Some(IFACE), "Choose", &(props_map(props, false), choices)) {
+        Ok(m) => m.body().deserialize::<i32>().ok().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < choices.len()),
+        Err(e) => {
+            eprintln!("[prism-secretd] cannot ask: {e}");
+            None
+        }
+    }
 }
 
 pub fn confirm(conn: &zbus::blocking::Connection, props: &[(&str, String)]) -> bool {

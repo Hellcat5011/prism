@@ -312,32 +312,50 @@ fn unlock_with_password_for_the_lock_screen() {
     assert_eq!(sb.asked().len(), 1, "no prompt for a password given directly");
 }
 
+/// RetrieveSecret through a copy of busctl named xdg-desktop-portal (the only caller the
+/// backend answers), passing a pipe as fd 3. Returns (exit ok, bytes read).
+fn portal_get(sb: &Sandbox, exe: &Path, app: &str) -> (bool, Vec<u8>) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (r, w) = std::io::pipe().unwrap();
+    let wfd = w.as_raw_fd();
+    let mut c = Command::new(exe);
+    c.args([&format!("--address={}", sb.addr), "call", "org.freedesktop.impl.portal.desktop.prism.secret", "/org/freedesktop/portal/desktop", "org.freedesktop.impl.portal.Secret", "RetrieveSecret", "osha{sv}", "/r/1", app, "3", "0"]);
+    c.stdout(Stdio::piped()).stderr(Stdio::null());
+    unsafe {
+        c.pre_exec(move || {
+            if libc::dup2(wfd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = c.output().unwrap();
+    drop(w);
+    let mut b = Vec::new();
+    std::io::Read::read_to_end(&mut { r }, &mut b).unwrap();
+    (out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 0"), b)
+}
+
 #[test]
 fn secret_portal_gives_each_app_its_own_key() {
     let sb = with_login("portal");
-    let conn = sb.conn();
-    let get = |app: &str| -> Vec<u8> {
-        let (r, mut w) = std::io::pipe().unwrap();
-        let fd = zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(w.try_clone().unwrap()));
-        drop(w.flush());
-        let (code, _): (u32, HashMap<String, OwnedValue>) = conn
-            .call_method(Some("org.freedesktop.impl.portal.desktop.prism.secret"), "/org/freedesktop/portal/desktop", Some("org.freedesktop.impl.portal.Secret"), "RetrieveSecret", &(OwnedObjectPath::try_from("/r/1").unwrap(), app, fd, HashMap::<&str, Value>::new()))
-            .unwrap()
-            .body()
-            .deserialize()
-            .unwrap();
-        assert_eq!(code, 0);
-        drop(w);
-        let mut b = Vec::new();
-        std::io::Read::read_to_end(&mut { r }, &mut b).unwrap();
-        b
-    };
-    let a = get("org.example.A");
+    let portal = sb.root.join("xdg-desktop-portal");
+    // Copied by cp: a copy written here could still be open in a child another test forks
+    // meanwhile, and running it would fail with "Text file busy".
+    assert!(Command::new("cp").arg("/usr/bin/busctl").arg(&portal).status().unwrap().success());
+    let (ok, a) = portal_get(&sb, &portal, "org.example.A");
+    assert!(ok, "{}", sb.log());
     assert_eq!(a.len(), 64);
-    assert_eq!(get("org.example.A"), a);
-    let b = get("org.example.B");
+    assert_eq!(portal_get(&sb, &portal, "org.example.A").1, a);
+    let (_, b) = portal_get(&sb, &portal, "org.example.B");
     assert_eq!(b.len(), 64);
     assert_ne!(a, b);
+    // Anyone else asking for an app's key is refused.
+    let other = sb.root.join("busctl");
+    assert!(Command::new("cp").arg("/usr/bin/busctl").arg(&other).status().unwrap().success());
+    let (ok, got) = portal_get(&sb, &other, "org.example.A");
+    assert!(!ok && got.is_empty());
 }
 
 #[test]
@@ -421,4 +439,114 @@ fn slow_answer() {
     child.stdin.take().unwrap().write_all(b"v").unwrap();
     let out = wait_timeout(child, Duration::from_secs(60));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+// ── Per-app access ──────────────────────────────────────────────────────
+
+const ITEM1: &str = "/org/freedesktop/secrets/collection/login/1";
+const LOGIN: &str = "/org/freedesktop/secrets/collection/login";
+
+fn get_secret(conn: &zbus::blocking::Connection, session: &OwnedObjectPath) -> zbus::Result<Vec<u8>> {
+    call::<_, (WireSecret,)>(conn, ITEM1, "org.freedesktop.Secret.Item", "GetSecret", &(session.clone(),)).map(|(s,)| s.2)
+}
+
+#[test]
+fn access_is_asked_once_and_remembered() {
+    let mut sb = with_login("access");
+    let conn = sb.conn();
+    let session = plain_session(&conn);
+    // secret-tool made the item: it reads it without a question.
+    assert_eq!(sb.tool(&["lookup", "service", "test", "user", "me"], None).1, "s3cret");
+    assert!(sb.access_asked().is_empty());
+    // This test program is another app: asked once, then remembered.
+    assert_eq!(get_secret(&conn, &session).unwrap(), b"s3cret");
+    assert_eq!(sb.access_asked().len(), 1);
+    let q = &sb.access_asked()[0];
+    assert!(q["message"].contains("wants to read passwords saved in your keyring “Default keyring”"), "{q:?}");
+    assert_eq!(q["description"], std::env::current_exe().unwrap().to_string_lossy());
+    assert_eq!(get_secret(&conn, &session).unwrap(), b"s3cret");
+    assert_eq!(sb.access_asked().len(), 1);
+    // Kept in the keyring: still allowed after a restart.
+    sb.stop();
+    sb.start();
+    let conn = sb.conn();
+    let session = plain_session(&conn);
+    let ok: bool = call(&conn, SP, "org.prism.Secret", "UnlockWithPassword", &(OwnedObjectPath::try_from(LOGIN).unwrap(), (session.clone(), Vec::<u8>::new(), b"pw".to_vec(), "text/plain"))).unwrap();
+    assert!(ok);
+    assert_eq!(get_secret(&conn, &session).unwrap(), b"s3cret");
+    assert_eq!(sb.access_asked().len(), 1);
+    let list: Vec<(String, String, bool)> = call(&conn, SP, "org.prism.Secret", "ListAccess", &(OwnedObjectPath::try_from(LOGIN).unwrap(),)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].2);
+    // Forgotten: asked again.
+    let forgot: bool = call(&conn, SP, "org.prism.Secret", "ForgetAccess", &(OwnedObjectPath::try_from(LOGIN).unwrap(), list[0].0.clone())).unwrap();
+    assert!(forgot);
+    assert_eq!(get_secret(&conn, &session).unwrap(), b"s3cret");
+    assert_eq!(sb.access_asked().len(), 2);
+}
+
+#[test]
+fn deny_is_remembered_and_closing_asks_again() {
+    let sb = with_login("deny");
+    let conn = sb.conn();
+    let session = plain_session(&conn);
+    sb.chooses(&[-1, 1]);
+    let e = get_secret(&conn, &session).unwrap_err();
+    assert!(e.to_string().contains("AccessDenied"), "{e}");
+    assert_eq!(sb.access_asked().len(), 1);
+    // Closed is not remembered: asked again, and denied for good.
+    assert!(get_secret(&conn, &session).is_err());
+    assert_eq!(sb.access_asked().len(), 2);
+    assert!(get_secret(&conn, &session).is_err());
+    let got: HashMap<OwnedObjectPath, WireSecret> = call(&conn, SP, SI, "GetSecrets", &(vec![OwnedObjectPath::try_from(ITEM1).unwrap()], session.clone())).unwrap();
+    assert!(got.is_empty(), "denied items are left out");
+    assert_eq!(sb.access_asked().len(), 2);
+    // Nor may it change or delete the item, or replace it.
+    assert!(call::<_, ()>(&conn, ITEM1, "org.freedesktop.Secret.Item", "SetSecret", &((session.clone(), Vec::<u8>::new(), b"evil".to_vec(), "text/plain"),)).is_err());
+    assert!(call::<_, OwnedObjectPath>(&conn, ITEM1, "org.freedesktop.Secret.Item", "Delete", &()).is_err());
+    let props: HashMap<&str, Value> = HashMap::from([
+        ("org.freedesktop.Secret.Item.Label", Value::from("x")),
+        ("org.freedesktop.Secret.Item.Attributes", Value::from(attrs(&[("service", "test"), ("user", "me")]))),
+    ]);
+    assert!(call::<_, (OwnedObjectPath, OwnedObjectPath)>(&conn, LOGIN, "org.freedesktop.Secret.Collection", "CreateItem", &(props, (session, Vec::<u8>::new(), b"evil".to_vec(), "text/plain"), true)).is_err());
+    // The owner still reads it, unchanged.
+    assert_eq!(sb.tool(&["lookup", "service", "test", "user", "me"], None).1, "s3cret");
+}
+
+#[test]
+fn one_question_for_many_requests() {
+    let sb = Arc::new(with_login("burst"));
+    sb.prompter.lock().unwrap().choose_delay = 1;
+    let mut ts = Vec::new();
+    for _ in 0..6 {
+        let sb = sb.clone();
+        ts.push(std::thread::spawn(move || {
+            let conn = sb.conn();
+            let session = plain_session(&conn);
+            get_secret(&conn, &session).unwrap()
+        }));
+    }
+    for t in ts {
+        assert_eq!(t.join().unwrap(), b"s3cret");
+    }
+    assert_eq!(sb.access_asked().len(), 1);
+}
+
+#[test]
+fn an_app_reads_its_own_items_without_asking() {
+    let sb = with_login("own");
+    let conn = sb.conn();
+    let session = plain_session(&conn);
+    let props: HashMap<&str, Value> = HashMap::from([
+        ("org.freedesktop.Secret.Item.Label", Value::from("mine")),
+        ("org.freedesktop.Secret.Item.Attributes", Value::from(attrs(&[("mine", "1")]))),
+    ]);
+    let (item, _): (OwnedObjectPath, OwnedObjectPath) = call(&conn, LOGIN, "org.freedesktop.Secret.Collection", "CreateItem", &(props, (session.clone(), Vec::<u8>::new(), b"own".to_vec(), "text/plain"), true)).unwrap();
+    let (s,): (WireSecret,) = call(&conn, item.as_str(), "org.freedesktop.Secret.Item", "GetSecret", &(session,)).unwrap();
+    assert_eq!(s.2, b"own");
+    assert!(sb.access_asked().is_empty());
+    // secret-tool is another app for this item.
+    sb.chooses(&[1]);
+    assert!(!sb.tool(&["lookup", "mine", "1"], None).0);
+    assert_eq!(sb.access_asked().len(), 1);
 }

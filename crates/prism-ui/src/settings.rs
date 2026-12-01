@@ -48,6 +48,7 @@ const TAB_H: f64 = 34.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
+    KeyringAccess,
     EditMode,
     ResetLayout,
     RebuildIndex,
@@ -1193,6 +1194,8 @@ fn rows() -> Vec<Row> {
             control: Switch(|c| c.polkit_agent_enabled, |c, v| c.polkit_agent_enabled = v) },
         Row { tab: 18, title: "Use Prism's Keyring", subtitle: "Prism keeps your saved passwords (browsers, email, online accounts, Wi-Fi apps) in its own keyring instead of gnome-keyring: Argon2id and authenticated encryption, secrets locked in memory. Turning it on copies your passwords over and turns gnome-keyring off; turning it off brings gnome-keyring back and can copy them back. Never used while another keyring (KeePassXC, KWallet) provides the service.", visible: always,
             control: Switch(|c| c.prism_keyring, |c, v| c.prism_keyring = v) },
+        Row { tab: 18, title: "Apps With Keyring Access", subtitle: "An app reads the passwords it saved itself; for any other it asks you first, once, and keeps your answer. See the answers and forget one.", visible: |c| c.prism_keyring,
+            control: Buttons(&[("Apps\u{2026}", Action::KeyringAccess, ButtonKind::Primary)]) },
         Row { tab: 18, title: "Keyring Prompts", subtitle: "Ask for the keyring password (gnome-keyring) in a Prism card. Replaces gcr-prompter; restart Prism after turning it off.", visible: always,
             control: Switch(|c| c.keyring_prompter_enabled, |c, v| c.keyring_prompter_enabled = v) },
         heading(18, "Updates"),
@@ -3114,6 +3117,7 @@ impl SettingsView {
         match action {
             Action::CalendarAccounts => crate::settings_accounts::accounts(),
             Action::CalendarList => crate::settings_accounts::calendars(),
+            Action::KeyringAccess => crate::keyring_switch::access(),
             Action::FirefoxExtension => {
                 // Settings closes so the browser is not under it; a failure stays to be read.
                 return match prism_common::apps::app_command("xdg-open", &[FIREFOX_EXTENSION_URL.to_string()]).spawn() {
