@@ -21,3 +21,7 @@ libc.workspace = true
 [[example]]
 name = "pam_test_authtok"
 crate-type = ["cdylib"]
+
+# Stage B: a root-run PAM login through a real service stack (what login and greetd call).
+[[example]]
+name = "pam_login"
