@@ -906,6 +906,7 @@ pub(crate) fn translate_key(xkb: Option<&xkbcommon::xkb::State>, key: u32) -> (u
         0xff50 => Some(102),         // Home
         0xff57 => Some(107),         // End
         0xffff => Some(111),         // Delete
+        0xffbe => Some(59),          // F1
         _ => None,
     };
     if let Some(code) = special {

@@ -358,7 +358,6 @@ fn guide_title(tab: usize, title: &'static str) -> &'static str {
     }
 }
 
-/// A row's subtitle; the depth status row shows the last runtime status.
 const CAL_LINE_H: f64 = 44.0;
 const CAL_GAP: f64 = 6.0;
 
@@ -525,31 +524,39 @@ fn valid_hhmm(v: &str) -> bool {
     v.trim().split_once(':').is_some_and(|(h, m)| h.trim().parse::<u32>().is_ok_and(|h| h < 24) && m.trim().len() == 2 && m.trim().parse::<u32>().is_ok_and(|m| m < 60))
 }
 
+/// A note's text (the window switcher's note is live).
 fn row_subtitle(r: &Row) -> std::borrow::Cow<'static, str> {
-    if r.title == DEPTH_STATUS_ROW {
-        let s = DEPTH_STATUS.lock().unwrap();
-        if !s.is_empty() {
-            return s.clone().into();
-        }
-    }
-    if r.title == VIDEO_WALLPAPER_ROW {
-        let name = VIDEO_NAME.lock().unwrap();
-        if !name.is_empty() {
-            return format!("{} Wallpaper filters do not apply to it.", name.as_str()).into();
-        }
-    }
     if r.title == SWITCHER_ROW {
         let s = SWITCHER_STATUS.lock().unwrap();
         if !s.is_empty() {
             return s.clone().into();
         }
     }
-    if r.title == INDEX_ROW {
-        if let Some(t) = INDEX_LAST.lock().unwrap().as_ref() {
-            return format!("{} \u{2022} Last indexed: {t}", r.subtitle).into();
-        }
-    }
     r.subtitle.into()
+}
+
+/// A row's live status, shown under its title (the description itself is behind the (i)).
+fn row_status(r: &Row) -> Option<String> {
+    if r.title == DEPTH_STATUS_ROW {
+        let s = DEPTH_STATUS.lock().unwrap();
+        return Some(if s.is_empty() { r.subtitle.to_string() } else { s.clone() });
+    }
+    if r.title == VIDEO_WALLPAPER_ROW {
+        let name = VIDEO_NAME.lock().unwrap();
+        return (!name.is_empty()).then(|| name.clone());
+    }
+    if r.title == INDEX_ROW {
+        return INDEX_LAST.lock().unwrap().as_ref().map(|t| format!("Last indexed: {t}"));
+    }
+    None
+}
+
+/// The text behind a row's (i) button ("" for none).
+fn row_info(r: &Row) -> &'static str {
+    if r.title == DEPTH_STATUS_ROW {
+        return "";
+    }
+    r.subtitle
 }
 
 impl Control {
@@ -1268,6 +1275,8 @@ enum Hit {
     Button(usize, usize),
     Reset(usize),
     Browse(usize),
+    /// The (i) after a row's title: its description in a popover.
+    Info(usize),
 }
 
 pub enum Effect {
@@ -1460,6 +1469,9 @@ pub struct SettingsView {
     editing: Option<(usize, crate::launcher::Query)>,
     invalid: Option<usize>,
     combo: Option<(usize, Dropdown)>,
+    /// The row whose description popover is open, and where the popover was drawn.
+    info: Option<usize>,
+    info_rect: Option<Rect>,
     drag: Option<usize>,
     hover: Option<Hit>,
     /// Keyboard focus: a Control or Button hit. Drawn only after keyboard navigation.
@@ -1547,6 +1559,8 @@ impl SettingsView {
             editing: None,
             invalid: None,
             combo: None,
+            info: None,
+            info_rect: None,
             drag: None,
             hover: None,
             focus: None,
@@ -1901,8 +1915,11 @@ impl SettingsView {
                 heights.push(wrapped(cr, &row_subtitle(r), &TextStyle { family: &p.family, px: 11.5, bold: false, color: p.fg }, list.w, None) + 28.0);
                 continue;
             }
-            let sub = row_subtitle(r);
-            let th = 20.0 + if sub.is_empty() { 0.0 } else { 4.0 + wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles) { list.w } else { text_w }, None) };
+            let status = row_status(r);
+            let th = 20.0 + match &status {
+                Some(sub) => 4.0 + wrapped(cr, sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles) { list.w } else { text_w }, None),
+                None => 0.0,
+            };
             let ctl_h = match r.control {
                 Control::Buttons(_) | Control::Pills { .. } => th + 12.0 + flow_height(&flow(cr, &button_labels(r, &draft), &p.family, list.w)),
                 Control::BarModules => th + 12.0 + board_height(&self.config.bar),
@@ -1943,6 +1960,7 @@ impl SettingsView {
         }
         let mut y = list.y - scroll;
         let mut open_combo_anchor = None;
+        let mut info_anchor: Option<(usize, Rect)> = None;
         self.focus_order.clear();
         self.board.chips.clear();
         self.board.zones.clear();
@@ -1993,10 +2011,27 @@ impl SettingsView {
             let r = &self.rows[i];
             let ry = y + 14.0;
             let (_, _, tw, _) = draw_in_box(cr, r.title, &TextStyle { family: &title_fam, px: 15.0, bold: false, color: p.fg }, list.x, ry, text_w, 20.0, Align::Start);
+            let mut after_title = list.x + tw.min(text_w - 6.0) + 8.0;
+            if !row_info(r).is_empty() {
+                // (i): the row's description, in a popover.
+                let ir = Rect { x: after_title, y: ry + 1.0, w: 18.0, h: 18.0 };
+                let open = self.info == Some(i);
+                let ih = self.hover_fade.level(Hit::Info(i), self.hover == Some(Hit::Info(i)) || open, style);
+                if ih > 0.0 {
+                    fill_rounded_rect(cr, ir.x, ir.y, ir.w, ir.h, 9.0, (p.fg.0, p.fg.1, p.fg.2, 0.14 * ih));
+                }
+                stroke_rounded_rect(cr, ir.x + 0.5, ir.y + 0.5, ir.w - 1.0, ir.h - 1.0, 8.5, (p.fg.0, p.fg.1, p.fg.2, 0.35 + 0.35 * ih), 1.2);
+                draw_in_box(cr, "i", &TextStyle { family: &format!("{} Semi-Bold", p.family), px: 11.5, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6 + 0.4 * ih) }, ir.x, ir.y, ir.w, ir.h, Align::Center);
+                self.hits.push((Hit::Info(i), Rect { x: ir.x - 5.0, y: ir.y - 5.0, w: ir.w + 10.0, h: ir.h + 10.0 }));
+                if open {
+                    info_anchor = Some((i, ir));
+                }
+                after_title = ir.x + ir.w + 8.0;
+            }
             let modified = r.control.value(&draft) != r.control.value(&self.baseline);
             if modified {
                 // Changed-this-session marker after the title, and a revert button.
-                fill_rounded_rect(cr, list.x + tw.min(text_w - 6.0) + 8.0, ry + 7.0, 6.0, 6.0, 3.0, p.accent);
+                fill_rounded_rect(cr, after_title, ry + 7.0, 6.0, 6.0, 3.0, p.accent);
                 let rr = Rect { x: list.x + list.w - CONTROL_W - 36.0, y: y + h / 2.0 - 14.0, w: 28.0, h: 28.0 };
                 let rh = self.hover_fade.level(Hit::Reset(i), self.hover == Some(Hit::Reset(i)), style);
                 if rh > 0.0 {
@@ -2006,8 +2041,7 @@ impl SettingsView {
                 draw_in_box(cr, "\u{21BA}", &TextStyle { family: &p.family, px: 16.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, a) }, rr.x, rr.y, rr.w, rr.h, Align::Center);
                 self.hits.push((Hit::Reset(i), rr));
             }
-            let sub = row_subtitle(r);
-            if !sub.is_empty() {
+            if let Some(sub) = row_status(r) {
                 let sw = if matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles) { list.w } else { text_w };
                 wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, sw, Some((list.x, ry + 24.0)));
             }
@@ -2197,6 +2231,29 @@ impl SettingsView {
             }
         }
 
+        // The open (i) popover: the row's description, below the button (above when it would not
+        // fit), inside the settings pane.
+        self.info_rect = None;
+        if let Some((i, ir)) = info_anchor {
+            let text = row_info(&self.rows[i]);
+            let st = TextStyle { family: &p.family, px: 12.5, bold: false, color: p.fg };
+            let w = (list.w * 0.8).min(440.0);
+            let th = wrapped(cr, text, &st, w - 28.0, None);
+            let h = th + 24.0;
+            let x = (ir.x - 14.0).clamp(list.x, (list.x + list.w - w).max(list.x));
+            let below = ir.y + ir.h + 8.0;
+            let y = if below + h <= list.y + list.h || ir.y - 8.0 - h < list.y { below } else { ir.y - 8.0 - h };
+            let bg = (p.card.0, p.card.1, p.card.2, 0.98);
+            drop_shadow(cr, x, y, w, h, 12.0, 14.0, 4.0, 0.45);
+            fill_rounded_rect(cr, x, y, w, h, 12.0, bg);
+            stroke_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 12.0, p.outline, 1.0);
+            wrapped(cr, text, &st, w - 28.0, Some((x + 14.0, y + 12.0)));
+            self.info_rect = Some(Rect { x, y, w, h });
+        } else if self.info.is_some() {
+            // Its row scrolled out of view or was hidden.
+            self.info = None;
+        }
+
         // Open dropdown on top of everything else in the card.
         if let (Some(anchor), Some((ci, dd))) = (open_combo_anchor, self.combo.as_mut()) {
             if let Control::Combo { options, get, fonts, .. } = &self.rows[*ci].control {
@@ -2311,6 +2368,7 @@ impl SettingsView {
         }
         if self.pane.contains(x, y) {
             self.combo = None;
+            self.info = None;
             return self.scroll.by(delta);
         }
         if self.tab_area.contains(x, y) {
@@ -2351,6 +2409,17 @@ impl SettingsView {
     }
 
     pub fn press(&mut self, x: f64, y: f64) -> Effect {
+        // An open (i) popover: a click inside it keeps it, any other click closes it (and still
+        // does what it does; its own (i) only closes it).
+        if let Some(open) = self.info {
+            if self.info_rect.is_some_and(|r| r.contains(x, y)) {
+                return Effect::Redraw;
+            }
+            self.info = None;
+            if self.hit_at(x, y) == Some(Hit::Info(open)) {
+                return Effect::Redraw;
+            }
+        }
         // An open dropdown takes the click first.
         if let Some((ci, dd)) = self.combo.as_ref() {
             let ci = *ci;
@@ -2389,6 +2458,7 @@ impl SettingsView {
                 }
             }
             Hit::Tab(t) => {
+                self.info = None;
                 if t != self.tab {
                     self.tab_entrance();
                 }
@@ -2408,6 +2478,10 @@ impl SettingsView {
                 self.message = Some((format!("\u{201C}{}\u{201D} reverted", self.rows[i].title), true));
             }
             Hit::Browse(i) => self.browse(i),
+            Hit::Info(i) => {
+                self.combo = None;
+                self.info = Some(i);
+            }
             Hit::Undo => self.undo(),
             Hit::Redo => self.redo(),
             Hit::Button(i, b) => {
@@ -2493,6 +2567,23 @@ impl SettingsView {
         const DOWN: u32 = 108;
         const PGDN: u32 = 109;
 
+        if special == ESC && self.info.take().is_some() {
+            return Effect::Redraw;
+        }
+        // F1: the focused row's description (its (i) popover).
+        const F1: u32 = 59;
+        if special == F1 {
+            let row = match self.focus {
+                Some(Hit::Control(i)) | Some(Hit::Button(i, _)) | Some(Hit::Browse(i)) => Some(i),
+                _ => None,
+            };
+            self.info = match (row, self.info) {
+                (Some(i), Some(open)) if i == open => None,
+                (Some(i), _) if !row_info(&self.rows[i]).is_empty() => Some(i),
+                _ => None,
+            };
+            return Effect::Redraw;
+        }
         if special == ESC {
             if self.combo.is_none() && self.editing.is_none() && !self.search.text.is_empty() {
                 self.search.clear();
