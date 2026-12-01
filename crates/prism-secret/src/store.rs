@@ -380,10 +380,12 @@ impl Keyring {
     }
 
     /// Save after a password change: like `save`, then the `.bak` becomes a copy of the new
-    /// file, so the old password opens no copy left beside it.
+    /// file, so the old password opens no copy left beside it. Fails only when the file itself
+    /// was not saved: once it is, the change has happened (`retire_backup`).
     pub fn save_replacing_backup(&self, path: &Path) -> Result<(), Error> {
         self.save(path)?;
-        replace_backup(path)
+        retire_backup(path);
+        Ok(())
     }
 
     /// The current keys, to put back with `restore_keys` when saving new ones fails.
@@ -739,6 +741,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     std::fs::rename(&tmp, path)?;
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// After a password change has been saved to `path`: no `.bak` under the old password is left.
+/// It becomes a copy of the new file, else it is removed. Never an error, because the new file
+/// is already in place: a caller that rolled back here would keep the old keys in memory while
+/// the file has the new ones.
+pub fn retire_backup(path: &Path) {
+    if let Err(e) = replace_backup(path) {
+        let bak = backup_path(path);
+        match std::fs::remove_file(&bak) {
+            Ok(()) => eprintln!("[prism-secret] {}: backup not renewed ({e}); the old one is removed", path.display()),
+            Err(r) if r.kind() == std::io::ErrorKind::NotFound => {}
+            Err(r) => eprintln!("[prism-secret] {}: the backup under the old password stays: {e}; {r}", path.display()),
+        }
+    }
 }
 
 /// Make `<path>.bak` a copy of `path` (after a password change: no copy under the old one).

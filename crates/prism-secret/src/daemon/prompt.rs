@@ -461,10 +461,11 @@ fn change_one(d: &Daemon, name: &str, old: &[u8], new: &[u8]) -> Change {
                     return Change::Skip;
                 }
             };
-            if let Err(e) = store::write_atomic(&file, locked.bytes()).and_then(|_| store::replace_backup(&file)) {
+            if let Err(e) = store::write_atomic(&file, locked.bytes()) {
                 eprintln!("[prism-secretd] {name}: saving the new password: {e}");
                 return Change::Skip;
             }
+            store::retire_backup(&file);
             c.data = Data::Locked(locked);
             Change::Done
         }
