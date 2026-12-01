@@ -25,6 +25,7 @@ mod phone;
 mod phone_client;
 mod keyring_prompter;
 mod secret_prompter;
+mod keyring_switch;
 mod notes;
 mod event_card;
 mod calendar_card;

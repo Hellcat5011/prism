@@ -187,7 +187,7 @@ fn unlock() -> Result<bool, String> {
 }
 
 /// PAM check of the user's password through `prism-lock --check-auth` (password on its stdin).
-fn check_password(pw: &str) -> bool {
+pub(crate) fn check_password(pw: &str) -> bool {
     use std::io::Write;
     if pw.is_empty() {
         return false;

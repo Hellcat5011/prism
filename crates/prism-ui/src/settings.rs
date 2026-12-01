@@ -1191,6 +1191,8 @@ fn rows() -> Vec<Row> {
         heading(18, "Authentication"),
         Row { tab: 18, title: "Polkit Agent", subtitle: "Ask for your password when an app needs administrator rights. Replaces polkit-gnome (stop it first: only one agent per session).", visible: always,
             control: Switch(|c| c.polkit_agent_enabled, |c, v| c.polkit_agent_enabled = v) },
+        Row { tab: 18, title: "Use Prism's Keyring", subtitle: "Prism keeps your saved passwords (browsers, email, online accounts, Wi-Fi apps) in its own keyring instead of gnome-keyring: Argon2id and authenticated encryption, secrets locked in memory. Turning it on copies your passwords over and turns gnome-keyring off; turning it off brings gnome-keyring back and can copy them back. Never used while another keyring (KeePassXC, KWallet) provides the service.", visible: always,
+            control: Switch(|c| c.prism_keyring, |c, v| c.prism_keyring = v) },
         Row { tab: 18, title: "Keyring Prompts", subtitle: "Ask for the keyring password (gnome-keyring) in a Prism card. Replaces gcr-prompter; restart Prism after turning it off.", visible: always,
             control: Switch(|c| c.keyring_prompter_enabled, |c, v| c.keyring_prompter_enabled = v) },
         heading(18, "Updates"),
@@ -1498,8 +1500,10 @@ impl SettingsView {
         // Unlock Keyring at Login shows what greetd's PAM service does (changed outside Prism too).
         let mut synced = config.clone();
         let pam = prism_common::keyring::greeter_unlocks();
-        if synced.keyring_unlock_at_login != pam {
+        let own = prism_secret::setup::is_on();
+        if synced.keyring_unlock_at_login != pam || synced.prism_keyring != own {
             synced.keyring_unlock_at_login = pam;
+            synced.prism_keyring = own;
             let _ = synced.save();
         }
         let config = &synced;
@@ -2944,6 +2948,30 @@ impl SettingsView {
     // ── Changes, undo & actions ───────────────────────────────────────
 
     /// Apply one user change: persist it, record it for undo, run follow-up work.
+    /// Use Prism's Keyring changed: switch on a thread (crate::keyring_switch); when it fails or
+    /// is cancelled the switch goes back to what is in effect.
+    fn prism_keyring_follow_up(&mut self, on: bool) {
+        let (tx, waker) = (self.bg_tx.clone(), self.waker.clone());
+        self.message = Some((if on { "Switching to Prism's keyring\u{2026}" } else { "Switching back from Prism's keyring\u{2026}" }.into(), true));
+        std::thread::spawn(move || {
+            let result = if on { crate::keyring_switch::on() } else { crate::keyring_switch::off() };
+            let msg = match result {
+                Ok(m) => (m, true),
+                Err(e) => (e, false),
+            };
+            let own = prism_secret::setup::is_on();
+            let mut c = prism_common::Config::load();
+            if c.prism_keyring != own || c.keyring_unlock_at_login != prism_common::keyring::greeter_unlocks() {
+                c.prism_keyring = own;
+                c.keyring_unlock_at_login = prism_common::keyring::greeter_unlocks();
+                let _ = c.save();
+                RELOAD_CONFIG.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = tx.send(msg);
+            waker.wake();
+        });
+    }
+
     /// Unlock Keyring at Login changed: rename the keyring (on) and edit greetd's PAM service
     /// through pkexec, on a thread. When that fails or is cancelled the switch goes back.
     fn keyring_login_follow_up(&mut self, on: bool) {
@@ -3049,6 +3077,9 @@ impl SettingsView {
         self.video_follow_up(before, after);
         if before.keyring_unlock_at_login != after.keyring_unlock_at_login {
             self.keyring_login_follow_up(after.keyring_unlock_at_login);
+        }
+        if before.prism_keyring != after.prism_keyring {
+            self.prism_keyring_follow_up(after.prism_keyring);
         }
         let palette_changed = before.matugen_mode != after.matugen_mode || before.matugen_scheme != after.matugen_scheme;
         self.config = merged;

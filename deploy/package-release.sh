@@ -10,7 +10,7 @@
 # (.github/workflows/release.yml does, for every v* tag). A .sha256 file is written next to it.
 set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video)
+BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd)
 
 BUILD=1
 for arg in "$@"; do

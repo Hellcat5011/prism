@@ -25,7 +25,7 @@ SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 SHARE_DIR="$DATA_HOME/prism"
-BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video)
+BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd)
 GREETER_BIN=/usr/local/bin/prism-lock
 GREETD_CONF=/etc/greetd/config.toml
 # Three ways to be run: from the prism-shell pacman package (/usr/share/prism/deploy, binaries in
@@ -140,6 +140,25 @@ uninstall() {
             break
         fi
     done
+    # Prism's keyring (Settings > System > Use Prism's Keyring): give the keyring back to
+    # gnome-keyring before prism-secretd goes. Its files in ~/.local/share/prism/keyring stay
+    # (--purge removes them with the rest of the data).
+    if [ -e "${XDG_STATE_HOME:-$HOME/.local/state}/prism/keyring-switch" ]; then
+        local secretd
+        for secretd in "$BIN_DIR/prism-secretd" "$OUT_DIR/prism-secretd" "$(command -v prism-secretd 2>/dev/null || true)"; do
+            [ -x "$secretd" ] && break
+        done
+        if [ -x "$secretd" ]; then
+            echo "Prism's keyring keeps your saved passwords now; gnome-keyring comes back."
+            if ask "Copy the passwords in Prism's keyring back into gnome-keyring first?" y; then
+                "$secretd" --switch-off --copy-back || "$secretd" --switch-off || true
+            else
+                "$secretd" --switch-off || true
+            fi
+        else
+            echo "  prism-secretd is missing: turn the keyring back by hand (systemctl --user unmask gnome-keyring-daemon.socket gnome-keyring-daemon.service)." >&2
+        fi
+    fi
     echo "[1/5] Stopping prismd and removing the files in your home folder..."
     remove_user_files
     # Written by prismd for the Prism Downloads extension.
@@ -214,12 +233,15 @@ uninstall() {
         echo "  none left."
     else
         printf '  %s\n' "${present[@]}"
+        if compgen -G "$SHARE_DIR/keyring/*.pkr" >/dev/null; then
+            echo "  $SHARE_DIR/keyring holds Prism's keyring: saved passwords not copied back to another keyring are lost with it."
+        fi
         # Never with --yes alone: only --purge, or a "y" typed here.
         local delete=0 reply=""
         if [ "$PURGE" = 1 ]; then
             delete=1
         elif [ -t 0 ]; then
-            read -r -p "Delete these too (settings, notes, phone pairing, downloads list, caches)? This cannot be undone. [y/N] " reply || reply=""
+            read -r -p "Delete these too (settings, notes, phone pairing, downloads list, Prism's keyring, caches)? This cannot be undone. [y/N] " reply || reply=""
             case "$reply" in [yY]*) delete=1 ;; esac
         fi
         if [ "$delete" = 1 ]; then

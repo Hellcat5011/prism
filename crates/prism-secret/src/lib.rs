@@ -4,4 +4,5 @@
 pub mod daemon;
 pub mod dh;
 pub mod secmem;
+pub mod setup;
 pub mod store;

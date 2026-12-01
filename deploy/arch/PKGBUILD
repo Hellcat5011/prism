@@ -68,7 +68,7 @@ build() {
 package() {
     cd "prism-$pkgver"
     local b
-    for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video; do
+    for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd; do
         install -Dm755 "target/release/$b" "$pkgdir/usr/bin/$b"
     done
     # Per-user setup and removal for the package's Prism.

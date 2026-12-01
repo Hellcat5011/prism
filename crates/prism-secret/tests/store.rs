@@ -346,3 +346,15 @@ fn default_cost() {
     l.unlock(b"pw").unwrap();
     eprintln!("create {created:?}, unlock {:?} ({:?})", t.elapsed(), Params::DEFAULT);
 }
+
+#[test]
+fn same_item_ignores_a_missing_schema() {
+    use prism_secret::store::same_item;
+    let a = attrs(&[("app", "git"), ("host", "x")]);
+    let b = attrs(&[("app", "git"), ("host", "x"), ("xdg:schema", "org.freedesktop.Secret.Generic")]);
+    let c = attrs(&[("app", "git"), ("host", "x"), ("xdg:schema", "org.other")]);
+    assert!(same_item(&a, &b) && same_item(&b, &a) && same_item(&a, &c));
+    assert!(!same_item(&b, &c));
+    assert!(!same_item(&a, &attrs(&[("app", "git")])));
+    assert!(!same_item(&a, &attrs(&[("app", "git"), ("host", "y")])));
+}

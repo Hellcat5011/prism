@@ -142,6 +142,22 @@ impl fmt::Debug for Item {
     }
 }
 
+/// The attribute that names an item's schema; gnome-keyring does not always report it.
+pub const SCHEMA_ATTR: &str = "xdg:schema";
+/// The schema of items stored without one.
+pub const GENERIC_SCHEMA: &str = "org.freedesktop.Secret.Generic";
+
+/// Whether two attribute sets name the same item: equal, with xdg:schema compared only when
+/// both have it.
+pub fn same_item(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> bool {
+    let rest = |m: &BTreeMap<String, String>| m.iter().filter(|(k, _)| *k != SCHEMA_ATTR).map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>();
+    let schemas_agree = match (a.get(SCHEMA_ATTR), b.get(SCHEMA_ATTR)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    };
+    schemas_agree && rest(a) == rest(b)
+}
+
 /// The contents of an unlocked keyring.
 #[derive(Clone)]
 pub struct Collection {

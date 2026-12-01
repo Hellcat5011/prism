@@ -15,6 +15,10 @@ use crate::secmem::SecureVec;
 const DH_ALGORITHM: &str = "dh-ietf1024-sha256-aes128-cbc-pkcs7";
 const ITEM_LABEL: &str = "org.freedesktop.Secret.Item.Label";
 const ITEM_ATTRIBUTES: &str = "org.freedesktop.Secret.Item.Attributes";
+/// libsecret sends the schema name here; like gnome-keyring it is kept as the xdg:schema
+/// attribute (so items match whichever way they were stored).
+const ITEM_TYPE: &str = "org.freedesktop.Secret.Item.Type";
+use crate::store::{same_item, GENERIC_SCHEMA as GENERIC, SCHEMA_ATTR};
 const COLL_LABEL: &str = "org.freedesktop.Secret.Collection.Label";
 
 /// A secret on the wire: (session, parameters, value, content type).
@@ -384,10 +388,14 @@ impl CollObj {
     ) -> Result<(OwnedObjectPath, OwnedObjectPath), Error> {
         let name = self.resolve()?;
         let label = properties.get(ITEM_LABEL).and_then(string_of).unwrap_or_default();
-        let attrs = match properties.get(ITEM_ATTRIBUTES) {
+        let mut attrs = match properties.get(ITEM_ATTRIBUTES) {
             Some(v) => attrs_of(v).ok_or_else(|| invalid("attributes must be a{ss}"))?,
             None => BTreeMap::new(),
         };
+        // As gnome-keyring does: the type (default Generic) is the xdg:schema attribute, so an
+        // item stored by either keyring is the same item to a later replace.
+        let t = properties.get(ITEM_TYPE).and_then(string_of).filter(|t| !t.is_empty()).unwrap_or_else(|| GENERIC.to_string());
+        attrs.entry(SCHEMA_ATTR.to_string()).or_insert(t);
         let caller = sender(&hdr);
         let now = store::now();
         let (id, created) = {
@@ -395,7 +403,7 @@ impl CollObj {
             let plain = decode(&st, &caller, &secret)?;
             let c = st.colls.get_mut(&name).ok_or_else(|| Error::NoSuchObject("no such collection".into()))?;
             let k = c.open_mut().ok_or_else(|| Error::IsLocked("the collection is locked".into()))?;
-            let existing = if replace { k.collection.items.iter().find(|i| i.attributes == attrs).map(|i| i.id) } else { None };
+            let existing = if replace { k.collection.items.iter().find(|i| same_item(&i.attributes, &attrs)).map(|i| i.id) } else { None };
             let (id, created) = match existing {
                 Some(id) => {
                     let i = k.collection.get_mut(id).expect("found above");
@@ -590,6 +598,25 @@ impl ItemObj {
     #[zbus(property)]
     async fn label(&self) -> String {
         self.read(|i| i.label.clone()).unwrap_or_default()
+    }
+
+    /// The schema name (the xdg:schema attribute).
+    #[zbus(property, name = "Type")]
+    async fn item_type(&self) -> String {
+        self.read(|i| i.attributes.get(SCHEMA_ATTR).cloned().unwrap_or_default()).unwrap_or_default()
+    }
+
+    #[zbus(property, name = "Type")]
+    async fn set_item_type(&mut self, value: String) -> zbus::fdo::Result<()> {
+        self.with(move |i| {
+            if value.is_empty() {
+                i.attributes.remove(SCHEMA_ATTR);
+            } else {
+                i.attributes.insert(SCHEMA_ATTR.to_string(), value);
+            }
+        })
+        .map_err(|_| zbus::fdo::Error::AccessDenied("the item is locked".into()))?;
+        self.save_changed(store::now()).map_err(|e| zbus::fdo::Error::Failed(format!("{e:?}")))
     }
 
     #[zbus(property)]
