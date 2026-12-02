@@ -318,16 +318,18 @@ pub fn set_login_pam(greeter: LoginUnlock, passwd: bool) -> Result<(), String> {
 
 /// Settings > Greeter > Unlock Keyring at Login: the keyring in use is unlocked at login
 /// (Prism's when it is on and its PAM module is installed, else gnome-keyring's), or none.
-/// passwd's line stays as it is.
+/// passwd's line follows Prism's keyring either way (so a keyring switched on before the
+/// module was installed gets it here too).
 pub fn set_greeter_unlocks(on: bool) -> Result<(), String> {
+    let prism = prism_secret::setup::is_on() && prism_pam_installed();
     let mode = if !on {
         LoginUnlock::Off
-    } else if prism_secret::setup::is_on() && prism_pam_installed() {
+    } else if prism {
         LoginUnlock::Prism
     } else {
         LoginUnlock::Gnome
     };
-    set_login_pam(mode, passwd_follows())
+    set_login_pam(mode, prism)
 }
 
 fn keyrings_dir() -> std::path::PathBuf {
