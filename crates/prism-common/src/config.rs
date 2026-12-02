@@ -318,6 +318,9 @@ pub struct Config {
     /// Notify when package updates are available (Arch: checkupdates, yay/paru -Qua).
     #[serde(default = "default_true")]
     pub update_notifications: bool,
+    /// Notify when a newer Prism release is tagged on GitHub (prismd's `release_check.rs`).
+    #[serde(default = "default_true")]
+    pub release_notifications: bool,
     /// Tray icon while updates are available.
     #[serde(default = "default_true")]
     pub updates_tray: bool,
@@ -379,6 +382,10 @@ pub struct Config {
     /// set up by Settings; the file is the truth, this follows it).
     #[serde(default)]
     pub keyring_unlock_at_login: bool,
+    /// Prism's own keyring (prism-secretd) replaces gnome-keyring (Settings > System; the
+    /// switch's state file is the truth, this follows it).
+    #[serde(default)]
+    pub prism_keyring: bool,
     /// Remind this many minutes before timed events (0 = no reminders).
     #[serde(default = "default_calendar_reminder")]
     pub calendar_reminder_minutes: u32,
@@ -1294,6 +1301,7 @@ impl Default for Config {
             privacy_indicator: true,
             keyring_prompter_enabled: true,
             update_notifications: true,
+            release_notifications: true,
             updates_tray: true,
             drives_tray: true,
             window_switcher: false,
@@ -1320,6 +1328,7 @@ impl Default for Config {
             calendars_changed: 0,
             keyring_unlock_with_lock: false,
             keyring_unlock_at_login: false,
+            prism_keyring: false,
             calendar_reminder_minutes: default_calendar_reminder(),
             calendar_hidden: Vec::new(),
             calendar_default: String::new(),

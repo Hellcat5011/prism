@@ -261,7 +261,10 @@ impl CardView for PromptView {
         draw_in_box(cr, &self.req.title, &TextStyle { family: &bold, px: 18.0, bold: false, color: p.fg }, x + 54.0, y, w - 54.0, 40.0, Align::Start);
         y += 40.0 + 12.0;
         let body = TextStyle { family: &p.family, px: 13.0, bold: false, color: p.fg };
-        cb::draw_pango_text_wrapped(cr, x, y, &self.req.message, &format!("{} 13px", p.family), p.fg, w as i32, Some(2));
+        // One paragraph: Pango's line limit counts per paragraph, so a message with line breaks
+        // (polkit's for a multi-line command) would run into the line below.
+        let message = self.req.message.split_whitespace().collect::<Vec<_>>().join(" ");
+        cb::draw_pango_text_wrapped(cr, x, y, &message, &format!("{} 13px", p.family), p.fg, w as i32, Some(2));
         y += 44.0;
         if !self.req.detail.is_empty() {
             draw_in_box(cr, &self.req.detail, &TextStyle { color: (p.fg.0, p.fg.1, p.fg.2, 0.6), px: 11.5, ..body }, x, y, w, 18.0, Align::Start);

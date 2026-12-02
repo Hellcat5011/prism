@@ -254,7 +254,8 @@ fn run(rx: std::sync::mpsc::Receiver<Msg>) {
         if due {
             last_read = Some(Instant::now());
             // Locked: offer to unlock once (calendars to read, or old ones to move in).
-            if !asked_unlock && keyring::locked().unwrap_or(false) && (!old_feeds.is_empty() || keyring::count().unwrap_or(0) > 0) {
+            // Not while the screen is locked: the lock screen may unlock the keyring itself.
+            if !asked_unlock && !crate::LOCK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) && keyring::locked().unwrap_or(false) && (!old_feeds.is_empty() || keyring::count().unwrap_or(0) > 0) {
                 asked_unlock = true;
                 ask_unlock();
             }

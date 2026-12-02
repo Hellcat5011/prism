@@ -14,3 +14,16 @@ pre_remove() {
     echo ">>> config, settings) is removed by 'prism-setup --uninstall', which also removes this"
     echo ">>> package and lets you pick which of the programs Prism used to remove."
 }
+
+post_remove() {
+    # pam_prism_keyring.so is gone with the package: the lines Prism added for it in greetd and
+    # passwd go too (gnome-keyring's and anyone else's stay). A missing optional module would
+    # not stop a login, but it would be logged at each one.
+    local f
+    for f in /etc/pam.d/greetd /etc/pam.d/passwd; do
+        if [ -f "$f" ] && grep -q 'pam_prism_keyring\.so$' "$f"; then
+            sed -i -e '/^# prism: keyring$/{N;/pam_prism_keyring\.so$/d}' "$f"
+            echo ">>> Removed Prism's keyring lines from $f"
+        fi
+    done
+}

@@ -73,8 +73,13 @@ Click the picture, the arrows or a thumbnail to go through them.
   clipboard, files and remote input.
 - **Download manager** with the [Prism Downloads](https://addons.mozilla.org/en-US/firefox/addon/prism-downloads/)
   Firefox extension, which also saves the videos a page plays.
+- **Prism's own keyring** (opt-in, Settings > System): a Secret Service that replaces gnome-keyring, with
+  Argon2id and authenticated encryption, per-app access prompts, unlocked when you log in through greetd
+  (`pam_prism_keyring`) and locked and unlocked together with Prism's lock screen. Switching it on copies your passwords over; switching it off brings gnome-keyring back.
 - **Everyday tools**: clipboard history, emoji picker, Alt+Tab switcher, power menu, keybind viewer, calendars,
   blue light filter, idle dimming, game mode, update and drive notifications, polkit and keyring prompts.
+- **New release notifications**: Prism tells you once when a newer release is published here (Settings >
+  System > New Prism Releases); the notification opens the release page and updating stays up to you.
 - **Settings** for all of it, with live apply and undo, and a first-time setup guide.
 
 ## 📦 Install
@@ -82,7 +87,7 @@ Click the picture, the arrows or a thumbnail to go through them.
 **Arch Linux (pacman package):**
 
 ```bash
-VER=0.2.5
+VER=0.3.2
 curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-shell-$VER-1-x86_64.pkg.tar.zst
 sudo pacman -U prism-shell-$VER-1-x86_64.pkg.tar.zst
 prism-setup          # once, as your user

@@ -141,9 +141,16 @@ pub fn unlock() -> Result<bool, String> {
 
 /// Unlock the default collection with a password the user just typed (the lock screen's,
 /// when `keyring_unlock_with_lock` is on), without a prompt. gnome-keyring's
-/// `UnlockWithMasterPassword` (what Seahorse uses); other keyrings do not have it. True when
+/// `UnlockWithMasterPassword` (what Seahorse uses); Prism's keyring: every collection with
+/// org.prism.Secret.UnlockWithPassword; other keyrings have neither. True when
 /// the collection is unlocked afterwards (false: a different password, or not gnome-keyring).
 pub fn unlock_with_password(password: &str) -> Result<bool, String> {
+    // Prism's keyring: every collection, through its own interface.
+    if let Ok(conn) = Connection::session() {
+        if prism_secret::client::is_prism(&conn) {
+            return prism_secret::client::unlock_all_with_password(&conn, password.as_bytes());
+        }
+    }
     let ring = Ring::open()?;
     let c = ring.default_collection()?;
     if !ring.proxy(c.as_str(), COLLECTION)?.get_property::<bool>("Locked").map_err(err)? {
@@ -164,53 +171,187 @@ pub fn unlock_with_password(password: &str) -> Result<bool, String> {
     Ok(!locked)
 }
 
-// ── Unlocking at login (greetd + pam_gnome_keyring) ─────────────────────────────────────────
-
-/// greetd's PAM service. pam_gnome_keyring there unlocks the keyring named "login" with the
-/// password typed into the greeter.
-pub const GREETD_PAM: &str = "/etc/pam.d/greetd";
-/// Marks each line Prism added (so turning it off removes only those).
-const PAM_MARK: &str = "# prism: keyring";
-
-/// Whether greetd's PAM service loads pam_gnome_keyring.
-pub fn greeter_unlocks() -> bool {
-    std::fs::read_to_string(GREETD_PAM).is_ok_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("pam_gnome_keyring.so")))
+/// Lock every collection when Prism's keyring provides the service (the screen locked). Other
+/// keyrings are never locked from here: their own unlock would not follow the lock screen.
+/// Ok(false) when it is not Prism's keyring.
+pub fn lock_with_screen() -> Result<bool, String> {
+    let conn = Connection::session().map_err(err)?;
+    if !prism_secret::client::is_prism(&conn) {
+        return Ok(false);
+    }
+    prism_secret::client::lock_all(&conn).map(|_| true)
 }
 
-/// Add or remove pam_gnome_keyring in greetd's PAM service, as root through pkexec (polkit asks
-/// for the password). Only system programs run as root: tee appends, sed removes Prism's lines.
-pub fn set_greeter_unlocks(on: bool) -> Result<(), String> {
-    use std::io::Write;
-    if !std::path::Path::new(GREETD_PAM).exists() {
-        return Err(format!("{GREETD_PAM} is missing: is greetd installed?"));
+// ── Unlocking at login (greetd + pam_gnome_keyring or pam_prism_keyring) ─────────────────────
+
+/// greetd's PAM service. pam_gnome_keyring there unlocks the keyring named "login" with the
+/// password typed into the greeter; pam_prism_keyring unlocks Prism's keyring.
+pub const GREETD_PAM: &str = "/etc/pam.d/greetd";
+/// passwd's PAM service: pam_prism_keyring there re-wraps Prism's keyring when the login
+/// password changes.
+pub const PASSWD_PAM: &str = "/etc/pam.d/passwd";
+/// Marks each line Prism added (so turning it off removes only those).
+const PAM_MARK: &str = "# prism: keyring";
+/// Where distributions keep PAM modules.
+const PAM_DIRS: [&str; 5] = ["/usr/lib/security", "/lib/security", "/usr/lib64/security", "/lib64/security", "/usr/lib/x86_64-linux-gnu/security"];
+
+/// Which keyring greetd's PAM service unlocks at login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginUnlock {
+    Off,
+    Gnome,
+    Prism,
+}
+
+/// A line of `text` that is not a comment loads `module`.
+fn loads(text: &str, module: &str) -> bool {
+    text.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(module))
+}
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Whether greetd's PAM service unlocks a keyring at login (gnome-keyring's or Prism's).
+pub fn greeter_unlocks() -> bool {
+    greeter_mode() != LoginUnlock::Off
+}
+
+/// What greetd's PAM service unlocks (Prism's module first: with both, Prism's keyring is the
+/// one in use).
+pub fn greeter_mode() -> LoginUnlock {
+    let t = read(GREETD_PAM);
+    if loads(&t, "pam_prism_keyring.so") {
+        LoginUnlock::Prism
+    } else if loads(&t, "pam_gnome_keyring.so") {
+        LoginUnlock::Gnome
+    } else {
+        LoginUnlock::Off
     }
-    if on == greeter_unlocks() {
+}
+
+/// Whether greetd's PAM service loads pam_gnome_keyring in lines Prism added (marked).
+pub fn greeter_gnome_is_prisms() -> bool {
+    let mut marked = false;
+    read(GREETD_PAM).lines().any(|l| {
+        let hit = marked && l.contains("pam_gnome_keyring.so");
+        marked = l == PAM_MARK;
+        hit
+    })
+}
+
+/// Whether passwd's PAM service loads pam_prism_keyring.
+pub fn passwd_follows() -> bool {
+    loads(&read(PASSWD_PAM), "pam_prism_keyring.so")
+}
+
+/// Where install.sh puts the module for a manual install (outside the package's files, so a
+/// later prism-shell package does not conflict with it). PAM loads it by its full path.
+pub const LOCAL_PAM_MODULE: &str = "/usr/local/lib/security/pam_prism_keyring.so";
+
+/// How a PAM line names pam_prism_keyring: by name when it is in the system's module folder
+/// (the prism-shell package), by full path for a manual install. None when not installed.
+pub fn prism_pam_module() -> Option<&'static str> {
+    if PAM_DIRS.iter().any(|d| std::path::Path::new(d).join("pam_prism_keyring.so").is_file()) {
+        Some("pam_prism_keyring.so")
+    } else if std::path::Path::new(LOCAL_PAM_MODULE).is_file() {
+        Some(LOCAL_PAM_MODULE)
+    } else {
+        None
+    }
+}
+
+pub fn prism_pam_installed() -> bool {
+    prism_pam_module().is_some()
+}
+
+/// Run as root through pkexec (polkit asks for the password), with only a fixed script and
+/// fixed arguments: removes every line pair Prism marked in greetd's and passwd's services,
+/// then adds the wanted ones. `$1` = off | gnome | prism (greetd), `$2` = off | prism (passwd),
+/// `$3` = how the lines name pam_prism_keyring (one of two fixed values).
+const PAM_SCRIPT: &str = include_str!("../../../deploy/pam.d/prism-keyring-lines.sh");
+
+/// Root's copies of that script: the package's, and the one install.sh puts beside a manual
+/// install's module. Run by path, polkit's question shows a short command instead of the
+/// whole script.
+const PAM_SCRIPT_FILES: [&str; 2] = ["/usr/share/prism/deploy/pam.d/prism-keyring-lines.sh", "/usr/local/share/prism/prism-keyring-lines.sh"];
+
+/// An installed copy that is exactly this build's script, root's and writable only by root
+/// (the file and every folder above it), so what runs as root is what was checked.
+fn installed_pam_script() -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let safe = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0 && !m.file_type().is_symlink());
+    PAM_SCRIPT_FILES.into_iter().find(|f| {
+        let p = std::path::Path::new(f);
+        safe(p) && p.ancestors().skip(1).all(safe) && std::fs::read(p).is_ok_and(|b| b == PAM_SCRIPT.as_bytes())
+    })
+}
+
+/// Set what greetd's PAM service unlocks and whether passwd's follows a password change into
+/// Prism's keyring, in one pkexec (one password prompt). Appended auth, session and password
+/// lines run after the existing ones of their type, so after the module that checks or
+/// changes the password. Lines Prism did not add are left alone.
+pub fn set_login_pam(greeter: LoginUnlock, passwd: bool) -> Result<(), String> {
+    let greetd = std::path::Path::new(GREETD_PAM).exists();
+    let want_greeter = if greetd { greeter } else { LoginUnlock::Off };
+    let want_passwd = passwd && std::path::Path::new(PASSWD_PAM).exists();
+    let marked = |p: &str| read(p).lines().any(|l| l == PAM_MARK);
+    // Nothing to do: the files already say so and hold no marked lines that should go.
+    let same_greeter = greeter_mode() == want_greeter && (want_greeter != LoginUnlock::Off || !marked(GREETD_PAM));
+    let same_passwd = passwd_follows() == want_passwd && (want_passwd || !marked(PASSWD_PAM));
+    if same_greeter && same_passwd {
         return Ok(());
     }
-    let status = if on {
-        // Order inside the file does not matter across types: appended auth and session lines
-        // run after the existing ones of their type.
-        let lines = format!("{PAM_MARK}\nauth       optional     pam_gnome_keyring.so\n{PAM_MARK}\nsession    optional     pam_gnome_keyring.so auto_start\n");
-        let mut child = std::process::Command::new("pkexec")
-            .args(["/usr/bin/tee", "-a", GREETD_PAM])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("pkexec: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(lines.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        child.wait().map_err(|e| e.to_string())?
-    } else {
-        std::process::Command::new("pkexec").args(["/usr/bin/sed", "-i", "-e", &format!("/^{PAM_MARK}$/,+1d"), GREETD_PAM]).status().map_err(|e| format!("pkexec: {e}"))?
+    if greeter != LoginUnlock::Off && !greetd {
+        return Err(format!("{GREETD_PAM} is missing: is greetd installed?"));
+    }
+    let g = match want_greeter {
+        LoginUnlock::Off => "off",
+        LoginUnlock::Gnome => "gnome",
+        LoginUnlock::Prism => "prism",
     };
+    let module = prism_pam_module();
+    if (want_greeter == LoginUnlock::Prism || want_passwd) && module.is_none() {
+        return Err("pam_prism_keyring.so is not installed".into());
+    }
+    let args = [g, if want_passwd { "prism" } else { "off" }, module.unwrap_or("pam_prism_keyring.so")];
+    let mut cmd = std::process::Command::new("pkexec");
+    match installed_pam_script() {
+        Some(file) => cmd.args(["/bin/sh", file]),
+        None => cmd.args(["/bin/sh", "-c", PAM_SCRIPT, "prism-keyring-lines"]),
+    };
+    let status = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("pkexec: {e}"))?;
     match status.code() {
-        Some(0) if greeter_unlocks() == on => Ok(()),
-        Some(0) => Err(if on { "the change did not take".into() } else { format!("{GREETD_PAM} loads pam_gnome_keyring in lines Prism did not add; remove them there") }),
+        Some(0) if greeter_mode() == want_greeter && passwd_follows() == want_passwd => Ok(()),
+        Some(0) if want_greeter == LoginUnlock::Off && greeter_mode() != LoginUnlock::Off => {
+            Err(format!("{GREETD_PAM} loads a keyring module in lines Prism did not add; remove them there"))
+        }
+        Some(0) => Err("the change did not take".into()),
         Some(126) => Err("cancelled".into()),
         _ => Err("could not change the login setup (no permission?)".into()),
     }
+}
+
+/// Settings > Greeter > Unlock Keyring at Login: the keyring in use is unlocked at login
+/// (Prism's when it is on and its PAM module is installed, else gnome-keyring's), or none.
+/// passwd's line follows Prism's keyring either way (so a keyring switched on before the
+/// module was installed gets it here too).
+pub fn set_greeter_unlocks(on: bool) -> Result<(), String> {
+    let prism = prism_secret::setup::is_on() && prism_pam_installed();
+    let mode = if !on {
+        LoginUnlock::Off
+    } else if prism {
+        LoginUnlock::Prism
+    } else {
+        LoginUnlock::Gnome
+    };
+    set_login_pam(mode, prism)
 }
 
 fn keyrings_dir() -> std::path::PathBuf {
@@ -392,5 +533,53 @@ mod tests {
         assert!(all.iter().any(|(x, a)| x.id == f.id && a == "https://example.invalid/prism-test.ics"));
         remove(&f.id).unwrap();
         assert!(!feeds().unwrap().iter().any(|x| x.id == f.id));
+    }
+}
+
+#[cfg(test)]
+mod pam_script_tests {
+    use super::PAM_SCRIPT;
+
+    /// The root script, pointed at a folder of copies instead of /etc/pam.d.
+    fn run(dir: &std::path::Path, args: &[&str]) -> i32 {
+        let script = PAM_SCRIPT.replace("/etc/pam.d/", &format!("{}/", dir.display()));
+        std::process::Command::new("/bin/sh").arg("-c").arg(&script).arg("t").args(args).status().unwrap().code().unwrap_or(-1)
+    }
+
+    #[test]
+    fn adds_and_removes_only_prisms_lines() {
+        let dir = std::env::temp_dir().join(format!("prism-pam-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let greetd = "#%PAM-1.0\nauth       include      system-local-login\nsession    include      system-local-login";
+        let passwd = "#%PAM-1.0\npassword   include      system-auth\n";
+        std::fs::write(dir.join("greetd"), greetd).unwrap();
+        std::fs::write(dir.join("passwd"), passwd).unwrap();
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+
+        // gnome-keyring at login, as Settings > Greeter did before.
+        assert_eq!(run(&dir, &["gnome", "off", "pam_prism_keyring.so"]), 0);
+        assert_eq!(read("greetd"), format!("{greetd}\n# prism: keyring\nauth       optional     pam_gnome_keyring.so\n# prism: keyring\nsession    optional     pam_gnome_keyring.so auto_start\n"));
+        assert_eq!(read("passwd"), passwd);
+
+        // Prism's keyring: gnome's lines replaced, passwd follows.
+        assert_eq!(run(&dir, &["prism", "prism", "pam_prism_keyring.so"]), 0);
+        assert_eq!(read("greetd"), format!("{greetd}\n# prism: keyring\nauth       optional     pam_prism_keyring.so\n# prism: keyring\nsession    optional     pam_prism_keyring.so\n"));
+        assert_eq!(read("passwd"), format!("{passwd}# prism: keyring\npassword   optional     pam_prism_keyring.so\n"));
+
+        // Again: nothing doubles.
+        assert_eq!(run(&dir, &["prism", "prism", "/usr/local/lib/security/pam_prism_keyring.so"]), 0);
+        assert_eq!(read("passwd"), format!("{passwd}# prism: keyring\npassword   optional     /usr/local/lib/security/pam_prism_keyring.so\n"));
+        assert_eq!(read("greetd").matches("# prism: keyring").count(), 2);
+
+        // Off: the files as they were (plus the newline the first one lacked).
+        assert_eq!(run(&dir, &["off", "off", "pam_prism_keyring.so"]), 0);
+        assert_eq!(read("greetd"), format!("{greetd}\n"));
+        assert_eq!(read("passwd"), passwd);
+
+        // Any other module name is refused before anything changes.
+        assert_eq!(run(&dir, &["prism", "prism", "/tmp/evil.so"]), 2);
+        assert_eq!(read("passwd"), passwd);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

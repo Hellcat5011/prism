@@ -8,13 +8,15 @@ members = [
     "crates/prism-lock",
     "crates/prism-phone",
     "crates/prism-rec",
+    "crates/prism-secret",
+    "crates/pam-prism-keyring",
     "crates/prismd",
     "crates/prism-ui",
     "crates/prism-video",
 ]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.3.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

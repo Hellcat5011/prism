@@ -56,9 +56,10 @@ jobs:
       - name: Pack the archive for ~/.local installs
         run: |
           mkdir -p target/release
-          for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video; do
+          for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd; do
             cp "/tmp/pkg/src/prism-$VERSION/target/release/$b" target/release/
           done
+          cp "/tmp/pkg/src/prism-$VERSION/target/release/libpam_prism_keyring.so" target/release/
           ./deploy/package-release.sh --no-build
       - uses: actions/upload-artifact@v4
         with:

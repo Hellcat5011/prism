@@ -20,11 +20,13 @@ mod displays;
 mod downloads;
 mod drives;
 mod gamma;
+mod goa_watch;
 mod idle;
 mod mpd;
 mod notifd;
 mod obex;
 mod recording;
+mod release_check;
 mod wake;
 
 use bluelight::BlueLight;
@@ -757,6 +759,7 @@ fn apply_config(st: &DaemonState) {
     battery::apply(&st.config);
     drives::apply(&st.config);
     downloads::apply(&st.config);
+    release_check::apply(&st.config);
     calendar::apply(&st.config);
     recording::apply_replay(&st.config);
     displays::apply(&st.config);
@@ -835,7 +838,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                         other => IpcResponse::Error(format!("unknown replay action '{other}'")),
                     },
                     // Record toggles: stop a running recording, else open the overlay in record mode.
-                    A::Record if recording::stop() => IpcResponse::Ok(Some("stopping".into())),
+                    A::Record | A::RecordKind { .. } if recording::stop() => IpcResponse::Ok(Some("stopping".into())),
                     a => match send_ui(&prism_common::UiCommand::Capture(a)) {
                         Ok(_) => IpcResponse::Ok(None),
                         Err(e) => IpcResponse::Error(e),
@@ -1825,9 +1828,11 @@ fn main() {
     battery::apply(&cfg);
     drives::apply(&cfg);
     downloads::apply(&cfg);
+    release_check::apply(&cfg);
     dl::init();
     tighten_private_files();
     calendar::apply(&cfg);
+    goa_watch::start();
     recording::apply_replay(&cfg);
     displays::apply(&cfg);
     let state = Arc::new(Mutex::new(DaemonState {

@@ -24,6 +24,8 @@ mod osd;
 mod phone;
 mod phone_client;
 mod keyring_prompter;
+mod secret_prompter;
+mod keyring_switch;
 mod notes;
 mod event_card;
 mod calendar_card;
@@ -43,6 +45,9 @@ mod power;
 mod prompt;
 mod portal;
 mod settings;
+mod settings_layers;
+mod settings_look;
+mod settings_previews;
 mod settings_calendars;
 mod shadow;
 mod spotlight;
@@ -587,6 +592,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for UiState {
                 if state.nc.as_mut().map(|v| v.leave()).unwrap_or(false) {
                     state.render_and_commit(qh);
                 }
+                if state.settings.as_mut().map(|v| v.leave()).unwrap_or(false) {
+                    state.render_and_commit(qh);
+                }
                 if state.wallpaper.as_mut().map(|v| v.leave()).unwrap_or(false) {
                     state.render_and_commit(qh);
                 }
@@ -904,6 +912,7 @@ pub(crate) fn translate_key(xkb: Option<&xkbcommon::xkb::State>, key: u32) -> (u
         0xff50 => Some(102),         // Home
         0xff57 => Some(107),         // End
         0xffff => Some(111),         // Delete
+        0xffbe => Some(59),          // F1
         _ => None,
     };
     if let Some(code) = special {
@@ -1254,7 +1263,10 @@ impl UiState {
             // Hidden for a polkit dialog: a 1x1 transparent surface (a full-size transparent
             // card would still show the compositor blur).
             UiMode::Settings if self.settings_hidden() => (0, 0, 1, 1),
-            UiMode::Settings => centered(settings::CARD_W, settings::CARD_H),
+            UiMode::Settings => {
+                let (w, h) = settings_look::card_size(sw, sh);
+                centered(w, h)
+            }
             UiMode::NotificationCenter => {
                 let c = nc::card_rect(&self.config.notification_center_position, sw, sh);
                 let (x, y, w, h) = (c.x as i32, c.y as i32, c.w as i32, c.h as i32);
@@ -1776,7 +1788,9 @@ impl Resources {
         }
         if let Some(a) = apps {
             p.running = false;
-            self.apps = Some(a);
+            if self.apps.replace(a).is_none() {
+                settings::warm_fonts(&Style::new(&Config::load(), &Theme::load()).font_family);
+            }
         }
         // Apps were installed or removed. A scan that is already running may have missed the
         // change: this waits for it to finish and scans again.
@@ -2598,6 +2612,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
     let mut config_seq = desktop.as_ref().map(|d| d.config_seq()).unwrap_or(0);
     if daemon {
         prompt::init(waker.clone());
+        secret_prompter::start();
         xdp::init(waker.clone());
         apps_watch::start(waker.clone());
         apply_agents(&prism_common::Config::load());
@@ -2769,7 +2784,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                 let cfg = Config::load();
                 let open = shooter.as_ref().is_some_and(|s| !s.finished());
                 let kind = match action {
-                    A::Toggle if open => {
+                    A::Toggle | A::RecordKind { .. } if open => {
                         shooter.as_mut().unwrap().close();
                         None
                     }
@@ -2783,6 +2798,12 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                     A::Open(k) if k == "text" => Some((capture::Kind::Region, false)),
                     A::Open(k) => Some((capture::Kind::parse(k), false)),
                     A::Record => Some((capture::Kind::parse(&cfg.capture_last_mode), true)),
+                    A::RecordKind { kind, pick: true } => Some((capture::Kind::parse(kind), true)),
+                    A::RecordKind { kind, pick: false } => {
+                        let focused = tracker.as_ref().and_then(|t| t.mru().into_iter().find(|w| w.focused)).map(|w| (w.app_id, w.title));
+                        capture::record_now(capture::Kind::parse(kind), focused, cfg.clone());
+                        None
+                    }
                     A::Screen { save, clipboard } => {
                         let mut cfg = cfg.clone();
                         cfg.capture_copy_to_clipboard &= *clipboard;

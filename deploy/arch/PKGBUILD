@@ -8,7 +8,7 @@
 #
 # The release workflow (.github/workflows/release.yml) builds it for every v* tag.
 pkgname=prism-shell
-pkgver=0.2.5
+pkgver=0.3.2
 pkgrel=1
 pkgdesc='Wayland desktop shell: bar, dock, launcher, notifications, widgets, lock screen and greeter'
 arch=('x86_64')
@@ -68,9 +68,16 @@ build() {
 package() {
     cd "prism-$pkgver"
     local b
-    for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video; do
+    for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd; do
         install -Dm755 "target/release/$b" "$pkgdir/usr/bin/$b"
     done
+    # Unlocks Prism's keyring at login (lines in /etc/pam.d added by Settings > System > Use
+    # Prism's Keyring). Never a build with the test hooks (paths from the environment).
+    if grep -aq PRISM_PAM_TEST target/release/libpam_prism_keyring.so; then
+        echo "libpam_prism_keyring.so was built with test-hooks" >&2
+        return 1
+    fi
+    install -Dm755 target/release/libpam_prism_keyring.so "$pkgdir/usr/lib/security/pam_prism_keyring.so"
     # Per-user setup and removal for the package's Prism.
     printf '#!/bin/sh\nexec /usr/share/prism/deploy/install.sh "$@"\n' | install -Dm755 /dev/stdin "$pkgdir/usr/bin/prism-setup"
 

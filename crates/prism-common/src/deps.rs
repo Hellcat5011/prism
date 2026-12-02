@@ -137,7 +137,7 @@ pub const DEPS: &[Dep] = &[
     },
     Dep { name: "polkit", probe: Probe::Cmd("pkexec"), what: "changes that need your password (Prism is the polkit agent)", arch: "polkit", level: Level::Recommended, applies: always },
     Dep { name: "ffmpeg", probe: Probe::Cmd("ffmpeg"), what: "trimming recordings, GIFs, joining downloaded videos and lyrics stored in music files", arch: "ffmpeg", level: Level::Recommended, applies: always },
-    Dep { name: "curl", probe: Probe::Cmd("curl"), what: "weather, online calendars, sunset times for the night light and online lyrics", arch: "curl", level: Level::Recommended, applies: always },
+    Dep { name: "curl", probe: Probe::Cmd("curl"), what: "weather, online calendars, sunset times for the night light, online lyrics and new Prism releases", arch: "curl", level: Level::Recommended, applies: always },
     Dep { name: "pactl", probe: Probe::Cmd("pactl"), what: "choosing sound devices and ports", arch: "libpulse", level: Level::Recommended, applies: always },
     Dep { name: "brightnessctl", probe: Probe::Cmd("brightnessctl"), what: "screen brightness keys and slider", arch: "brightnessctl", level: Level::Recommended, applies: has_backlight },
     Dep { name: "ddcutil", probe: Probe::Cmd("ddcutil"), what: "brightness of external monitors", arch: "ddcutil", level: Level::Optional, applies: always },

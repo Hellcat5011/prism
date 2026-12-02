@@ -1372,7 +1372,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
 impl Dispatch<ExtSessionLockV1, ()> for App {
     fn event(app: &mut Self, _: &ExtSessionLockV1, ev: ext_session_lock_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match ev {
-            ext_session_lock_v1::Event::Locked => eprintln!("[prism-lock] session locked"),
+            ext_session_lock_v1::Event::Locked => {
+                eprintln!("[prism-lock] session locked");
+                if app.mode == Mode::Lock {
+                    lock_keyring();
+                }
+            }
             ext_session_lock_v1::Event::Finished => {
                 // Denied (another locker is active) or revoked: nothing we can do.
                 eprintln!("[prism-lock] compositor ended the lock");
@@ -1498,8 +1503,23 @@ ignore!(wl_compositor::WlCompositor, wl_subcompositor::WlSubcompositor, wl_subsu
 
 // ── Main ─────────────────────────────────────────────────────────────────
 
+/// Settings > Lock Screen > Unlock Keyring Too, with Prism's keyring: the keyring locks with
+/// the screen (unlocked again by `unlock_keyring`). Never another keyring: its unlock would not
+/// follow this lock screen. On a thread: the lock never waits for the keyring.
+fn lock_keyring() {
+    if !prism_common::Config::load().keyring_unlock_with_lock {
+        return;
+    }
+    std::thread::spawn(|| match prism_common::keyring::lock_with_screen() {
+        Ok(true) => eprintln!("[prism-lock] keyring locked with the screen"),
+        Ok(false) => {}
+        Err(e) => eprintln!("[prism-lock] keyring: {e}"),
+    });
+}
+
 /// Settings > Lock Screen > Unlock Keyring Too: hand the accepted password to the keyring.
-/// At most 2 s, so a stuck keyring never holds up unlocking; the copy is wiped either way.
+/// At most 3 s (Argon2 per collection with Prism's keyring), so a stuck keyring never holds up
+/// unlocking; the copy is wiped either way.
 fn unlock_keyring(password: &str) {
     if !prism_common::Config::load().keyring_unlock_with_lock {
         return;
@@ -1511,7 +1531,7 @@ fn unlock_keyring(password: &str) {
         prism_common::secret::wipe(&mut pw);
         let _ = tx.send(r);
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok(Ok(true)) => eprintln!("[prism-lock] keyring unlocked"),
         Ok(Ok(false)) => eprintln!("[prism-lock] keyring still locked (its password differs from yours)"),
         Ok(Err(e)) => eprintln!("[prism-lock] keyring: {e}"),
@@ -1552,7 +1572,16 @@ fn main() {
     prism_common::secret::harden_process();
     let args: Vec<String> = std::env::args().collect();
     // Never lock on a mistyped or unknown flag: only the bare command locks.
-    const USAGE: &str = "usage: prism-lock [--greeter | --check-auth | --help]\n\n  (no flag)     lock the session\n  --greeter     greetd greeter (preview window outside greetd)\n  --check-auth  check your password against PAM from a terminal";
+    const USAGE: &str = "usage: prism-lock [--greeter | --check-auth | --render MODE WxH FILE | --help]\n\n  (no flag)     lock the session\n  --greeter     greetd greeter (preview window outside greetd)\n  --check-auth  check your password against PAM from a terminal\n  --render      draw the lock screen (MODE lock) or greeter (MODE greeter) into a PNG";
+    if args.get(1).is_some_and(|a| a == "--render") {
+        exit(match render(&args[2..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("prism-lock: {e}\n{USAGE}");
+                2
+            }
+        });
+    }
     for a in &args[1..] {
         match a.as_str() {
             "--greeter" | "--check-auth" => {}
@@ -1579,10 +1608,58 @@ fn main() {
     }
 }
 
-fn run(mode: Mode) -> Result<(), (i32, String)> {
-    let conn = Connection::connect_to_env().map_err(|e| (1, format!("cannot connect to Wayland: {e}")))?;
-    let mut queue: EventQueue<App> = conn.new_event_queue();
-    let qh = queue.handle();
+/// `--render MODE WxH FILE`: the design at rest as a PNG, for Settings' preview. Only draws: no
+/// Wayland, no PAM. The password field is empty.
+fn render(args: &[String]) -> Result<(), String> {
+    let [mode, size, file] = args else { return Err("--render takes MODE WxH FILE".into()) };
+    let mode = match mode.as_str() {
+        "lock" => Mode::Lock,
+        "greeter" => Mode::Greeter,
+        m => return Err(format!("unknown mode '{m}'")),
+    };
+    let (w, h) = size
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
+        .filter(|(w, h)| (64..=8192).contains(w) && (64..=8192).contains(h))
+        .ok_or("the size is WIDTHxHEIGHT")?;
+    let file = std::ffi::CString::new(file.as_str()).map_err(|e| e.to_string())?;
+    let mut app = new_app(mode).map_err(|(_, e)| e)?;
+    // A video plays under the design; its picture stands in for it here.
+    app.look.video = None;
+    if mode == Mode::Greeter {
+        // Colours and picture as they will be synced to the greeter.
+        let lock = Look::load(Mode::Lock);
+        app.look = Look { theme: app.look.theme, right: app.look.right, video: None, ..lock };
+        app.preview = false;
+    }
+    // As it looks a few seconds after it came up.
+    let now = Instant::now();
+    let opened = now.checked_sub(Duration::from_secs(6)).unwrap_or(now);
+    app.opened = opened;
+    app.fx = Fx::new(app.look.theme, opened);
+    unsafe {
+        let surf = cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h);
+        let cr = cb::cairo_create(surf);
+        if app.look.theme == LockTheme::Classic {
+            let bg = render_background(&app.look, w, h);
+            app.paint(cr, bg, w, h);
+            cb::cairo_surface_destroy(bg);
+        } else {
+            let layers = Layers::render(&app.look, w, h);
+            themes::paint(cr, &app.look, &app.scene(), &app.fx, &layers, w, h);
+        }
+        cb::cairo_destroy(cr);
+        let status = cb::cairo_surface_write_to_png(surf, file.as_ptr());
+        cb::cairo_surface_destroy(surf);
+        if status != 0 {
+            return Err(format!("the picture could not be written (cairo status {status})"));
+        }
+    }
+    Ok(())
+}
+
+/// The state a lock screen or greeter starts in.
+fn new_app(mode: Mode) -> Result<App, (i32, String)> {
     let (auth_tx, auth_rx) = channel();
     let mut pipe = [0i32; 2];
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -1623,14 +1700,7 @@ fn run(mode: Mode) -> Result<(), (i32, String)> {
     let now = Instant::now();
     let look = Look::load(mode);
     let theme = look.theme;
-    if mode == Mode::Lock && theme == LockTheme::Sentence {
-        // Off the event path: the history file can be large.
-        std::thread::spawn(|| loop {
-            NOTIFICATIONS.store(prism_common::notifications::NotificationStore::load().notifications.len(), Ordering::Relaxed);
-            std::thread::sleep(Duration::from_secs(15));
-        });
-    }
-    let mut app = App {
+    Ok(App {
         mode,
         look,
         compositor: None,
@@ -1685,7 +1755,21 @@ fn run(mode: Mode) -> Result<(), (i32, String)> {
         auth_rx,
         wake_fd: pipe[0],
         wake_write: pipe[1],
-    };
+    })
+}
+
+fn run(mode: Mode) -> Result<(), (i32, String)> {
+    let conn = Connection::connect_to_env().map_err(|e| (1, format!("cannot connect to Wayland: {e}")))?;
+    let mut queue: EventQueue<App> = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut app = new_app(mode)?;
+    if mode == Mode::Lock && app.look.theme == LockTheme::Sentence {
+        // Off the event path: the history file can be large.
+        std::thread::spawn(|| loop {
+            NOTIFICATIONS.store(prism_common::notifications::NotificationStore::load().notifications.len(), Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(15));
+        });
+    }
 
     let _registry = conn.display().get_registry(&qh, ());
     queue.roundtrip(&mut app).map_err(|e| (1, format!("registry roundtrip: {e}")))?;

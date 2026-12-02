@@ -36,24 +36,32 @@ fn mix(a: Rgba, b: Rgba, t: f64) -> Rgba {
 /// PillSwitch.qml: 50x28 track, knob inset 4 px. `on`: knob position 0 (off) .. 1 (on), may
 /// overshoot slightly while it springs; `hover`: hover level 0..1 (see `ui::Fades`).
 pub fn switch(cr: *mut Cairo, r: Rect, on: f64, hover: f64, p: &Palette) {
+    switch_pressed(cr, r, on, hover, 0.0, p)
+}
+
+/// `switch`, squashed by `press` (0..1, held down).
+pub fn switch_pressed(cr: *mut Cairo, r: Rect, on: f64, hover: f64, press: f64, p: &Palette) {
     let t = on.clamp(0.0, 1.0);
     let off_track = with_alpha(p.fg, 0.18 + 0.07 * hover);
     fill_rounded_rect(cr, r.x, r.y, r.w, r.h, r.h / 2.0, mix(off_track, p.accent, t));
     let d = r.h - 8.0;
     // The knob stretches a little while it travels (wider mid-way), like a drop of liquid.
-    let stretch = 1.0 + 0.25 * (1.0 - (2.0 * t - 1.0).powi(2));
+    let stretch = 1.0 + 0.25 * (1.0 - (2.0 * t - 1.0).powi(2)) + 0.28 * press;
     let kw = d * stretch;
+    let kh = d * (1.0 - 0.14 * press);
     let kx = r.x + 4.0 + (r.w - 8.0 - kw) * on.clamp(-0.05, 1.05);
-    fill_rounded_rect(cr, kx, r.y + 4.0, kw, d, d / 2.0, mix(p.fg, p.on_accent, t));
+    fill_rounded_rect(cr, kx, r.y + (r.h - kh) / 2.0, kw, kh, kh / 2.0, mix(p.fg, p.on_accent, t));
 }
 
 /// Horizontal slider; `t` in 0..1.
-/// `hover`: hover (or drag) level 0..1; the knob grows with it.
-pub fn slider(cr: *mut Cairo, r: Rect, t: f64, hover: f64, p: &Palette) {
+/// `hover`: hover (or drag) level 0..1; the knob grows with it. `held` (0..1, being dragged)
+/// thickens the track.
+pub fn slider(cr: *mut Cairo, r: Rect, t: f64, hover: f64, held: f64, p: &Palette) {
     let t = t.clamp(0.0, 1.0);
     let cy = r.y + r.h / 2.0;
-    fill_rounded_rect(cr, r.x, cy - 3.0, r.w, 6.0, 3.0, with_alpha(p.fg, 0.18));
-    fill_rounded_rect(cr, r.x, cy - 3.0, (r.w * t).max(6.0), 6.0, 3.0, p.accent);
+    let th = 6.0 + 5.0 * held;
+    fill_rounded_rect(cr, r.x, cy - th / 2.0, r.w, th, th / 2.0, with_alpha(p.fg, 0.18));
+    fill_rounded_rect(cr, r.x, cy - th / 2.0, (r.w * t).max(th), th, th / 2.0, p.accent);
     let k = 9.0 + 1.5 * hover;
     fill_rounded_rect(cr, r.x + r.w * t - k, cy - k, 2.0 * k, 2.0 * k, k, p.accent);
     fill_rounded_rect(cr, r.x + r.w * t - k + 3.0, cy - k + 3.0, 2.0 * k - 6.0, 2.0 * k - 6.0, k - 3.0, p.on_accent);
