@@ -318,6 +318,9 @@ pub struct Config {
     /// Notify when package updates are available (Arch: checkupdates, yay/paru -Qua).
     #[serde(default = "default_true")]
     pub update_notifications: bool,
+    /// Notify when a newer Prism release is tagged on GitHub (prismd's `release_check.rs`).
+    #[serde(default = "default_true")]
+    pub release_notifications: bool,
     /// Tray icon while updates are available.
     #[serde(default = "default_true")]
     pub updates_tray: bool,
@@ -1298,6 +1301,7 @@ impl Default for Config {
             privacy_indicator: true,
             keyring_prompter_enabled: true,
             update_notifications: true,
+            release_notifications: true,
             updates_tray: true,
             drives_tray: true,
             window_switcher: false,

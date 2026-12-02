@@ -26,6 +26,7 @@ mod mpd;
 mod notifd;
 mod obex;
 mod recording;
+mod release_check;
 mod wake;
 
 use bluelight::BlueLight;
@@ -758,6 +759,7 @@ fn apply_config(st: &DaemonState) {
     battery::apply(&st.config);
     drives::apply(&st.config);
     downloads::apply(&st.config);
+    release_check::apply(&st.config);
     calendar::apply(&st.config);
     recording::apply_replay(&st.config);
     displays::apply(&st.config);
@@ -1826,6 +1828,7 @@ fn main() {
     battery::apply(&cfg);
     drives::apply(&cfg);
     downloads::apply(&cfg);
+    release_check::apply(&cfg);
     dl::init();
     tighten_private_files();
     calendar::apply(&cfg);

@@ -1206,6 +1206,8 @@ fn rows() -> Vec<Row> {
         Row { tab: 18, title: "Keyring Prompts", subtitle: "Ask for the keyring password (gnome-keyring) in a Prism card. Replaces gcr-prompter; restart Prism after turning it off.", visible: always,
             control: Switch(|c| c.keyring_prompter_enabled, |c, v| c.keyring_prompter_enabled = v) },
         heading(18, "Updates"),
+        Row { tab: 18, title: "New Prism Releases", subtitle: "Asks GitHub every few hours for Prism's latest release and notifies you once about each newer one. Clicking the notification opens the release page; updating is up to you.", visible: always,
+            control: Switch(|c| c.release_notifications, |c, v| c.release_notifications = v) },
         Row { tab: 18, title: "Update Notifications", subtitle: "Checks for package updates when Prism starts (checkupdates, and yay or paru for the AUR). Without updates it keeps checking now and then; once it has told you, it waits until the updates are installed or Prism restarts. The bar's Updates module shows the count.", visible: always,
             control: Switch(|c| c.update_notifications, |c, v| c.update_notifications = v) },
         Row { tab: 18, title: "Updates Tray Icon", subtitle: "A tray icon while updates are available: Update Now and Check Again.", visible: always,
