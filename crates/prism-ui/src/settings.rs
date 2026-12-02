@@ -609,6 +609,13 @@ impl Control {
     }
 }
 
+/// Use Prism's Keyring needs systemd; one already on (the same home under systemd) can still be
+/// turned off.
+fn keyring_offered(c: &Config) -> bool {
+    static SYSTEMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    c.prism_keyring || *SYSTEMD.get_or_init(prism_common::power::systemd_booted)
+}
+
 fn always(_: &Config) -> bool {
     true
 }
@@ -1220,7 +1227,7 @@ fn rows() -> Vec<Row> {
         heading(18, "Authentication"),
         Row { tab: 18, title: "Polkit Agent", subtitle: "Ask for your password when an app needs administrator rights. Replaces polkit-gnome (stop it first: only one agent per session).", visible: always,
             control: Switch(|c| c.polkit_agent_enabled, |c, v| c.polkit_agent_enabled = v) },
-        Row { tab: 18, title: "Use Prism's Keyring", subtitle: "Prism keeps your saved passwords (browsers, email, online accounts, Wi-Fi apps) in its own keyring instead of gnome-keyring: Argon2id and authenticated encryption, secrets locked in memory. Turning it on copies your passwords over and turns gnome-keyring off; with pam_prism_keyring installed it also lets the greeter unlock it at login and keeps it on your login password when you change that (/etc/pam.d/greetd and passwd, one admin prompt). Turning it off brings gnome-keyring back and can copy them back. Never used while another keyring (KeePassXC, KWallet) provides the service.", visible: always,
+        Row { tab: 18, title: "Use Prism's Keyring", subtitle: "Prism keeps your saved passwords (browsers, email, online accounts, Wi-Fi apps) in its own keyring instead of gnome-keyring: Argon2id and authenticated encryption, secrets locked in memory. Turning it on copies your passwords over and turns gnome-keyring off; with pam_prism_keyring installed it also lets the greeter unlock it at login and keeps it on your login password when you change that (/etc/pam.d/greetd and passwd, one admin prompt). Turning it off brings gnome-keyring back and can copy them back. Never used while another keyring (KeePassXC, KWallet) provides the service.", visible: keyring_offered,
             control: Switch(|c| c.prism_keyring, |c, v| c.prism_keyring = v) },
         Row { tab: 18, title: "Apps With Keyring Access", subtitle: "An app reads the passwords it saved itself; for any other it asks you first, once, and keeps your answer. See the answers and forget one.", visible: |c| c.prism_keyring,
             control: Buttons(&[("Apps\u{2026}", Action::KeyringAccess, ButtonKind::Primary)]) },

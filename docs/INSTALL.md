@@ -170,8 +170,8 @@ Void ship it; the polkit agent and the power menu also ask it what this computer
 Prism run directly instead of in their own systemd scope; they still stay open when prismd restarts. Enable
 greetd for the greeter with your init system (`rc-update add greetd default` on OpenRC).
 
-Prism's own keyring (Settings > System > Use Prism's Keyring) needs systemd for now: without it the switch changes
-nothing and your current keyring stays.
+Prism's own keyring (Settings > System > Use Prism's Keyring) needs systemd for now: without it the option is
+hidden and your current keyring stays.
 
 ## Uninstall
 
