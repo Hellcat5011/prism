@@ -99,9 +99,31 @@ strip_path_line() {
     echo "  removed the PATH line from $f"
 }
 
+# Without systemd: ends prism-session.sh first (it would start prismd again), then each prismd
+# with its process group (prism-ui, the recorder...). Apps have their own groups and stay open.
+stop_session() {
+    local uid pid own n
+    uid="$(id -u)"
+    pkill -u "$uid" -f '^[^ ]*sh [^ ]*/prism-session\.sh$' 2>/dev/null || true
+    own="$(ps -o pgid= -p $$ | tr -d ' ')"
+    for pid in $(pgrep -u "$uid" -x prismd 2>/dev/null || true); do
+        if [ "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid" ] && [ "$pid" != "$own" ]; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+        else
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+    for n in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -u "$uid" -x prismd >/dev/null 2>&1 || return 0
+        sleep 0.2
+    done
+    echo "  prismd is still running; end it with: pkill -KILL -x prismd" >&2
+}
+
 # What a manual install put in your home folder (binaries, service, portal, icons...), not your
 # settings and data. Also used when the package replaces a manual install.
 remove_user_files() {
+    [ "$SYSTEMD" = 1 ] || stop_session
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user disable --now prismd >/dev/null 2>&1 || true
     fi
@@ -282,7 +304,8 @@ uninstall() {
 
     echo ""
     echo "Prism is removed. Left for you to undo, if you set them up:"
-    echo " - the Prism lines in your compositor config (prism-mango.conf, prism-niri.kdl or prism.lua),"
+    echo " - the Prism lines in your compositor config (prism-mango.conf, prism-niri.kdl or prism.lua;"
+    echo "   without systemd also the line that starts prism-session.sh),"
     echo "   and the [templates.prism-rust] block in ~/.config/matugen/config.toml;"
     echo " - calendar addresses stay in your keyring, and a keyring renamed to \"login\" keeps that name."
     if [ "$SYSTEM" = 1 ] && pacman -Q prism-shell >/dev/null 2>&1; then
@@ -442,6 +465,7 @@ if [ "$old_install" = 1 ]; then
     if ask "  Remove it so the package's Prism runs (your settings stay)?" y; then
         remove_user_files
         echo "  removed"
+        [ "$SYSTEMD" = 1 ] || echo "  Prism was stopped; the compositor line at the end of this setup starts it at your next login."
     else
         echo "  Kept: it runs instead of the package until removed (prism-setup again, or install.sh --uninstall)." >&2
     fi
