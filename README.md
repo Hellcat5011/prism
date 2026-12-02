@@ -87,7 +87,7 @@ Click the picture, the arrows or a thumbnail to go through them.
 **Arch Linux (pacman package):**
 
 ```bash
-VER=0.3.1
+VER=0.3.2
 curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-shell-$VER-1-x86_64.pkg.tar.zst
 sudo pacman -U prism-shell-$VER-1-x86_64.pkg.tar.zst
 prism-setup          # once, as your user

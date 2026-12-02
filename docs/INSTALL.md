@@ -66,7 +66,7 @@ Each [release](https://github.com/Hellcat5011/prism/releases) has `prism-shell-<
 built on an up-to-date Arch Linux by `.github/workflows/release.yml` from `deploy/arch/PKGBUILD`.
 
 ```bash
-VER=0.3.1   # the release you want
+VER=0.3.2   # the release you want
 curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-shell-$VER-1-x86_64.pkg.tar.zst
 curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-shell-$VER-1-x86_64.pkg.tar.zst.sha256
 sha256sum -c prism-shell-$VER-1-x86_64.pkg.tar.zst.sha256
@@ -96,7 +96,7 @@ The same binaries for an install in your home folder (`~/.local`), like a source
 `prism-<version>-x86_64.tar.gz` and its `.sha256`.
 
 ```bash
-VER=0.3.1   # the release you want
+VER=0.3.2   # the release you want
 curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-$VER-x86_64.tar.gz
 curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-$VER-x86_64.tar.gz.sha256
 sha256sum -c prism-$VER-x86_64.tar.gz.sha256
