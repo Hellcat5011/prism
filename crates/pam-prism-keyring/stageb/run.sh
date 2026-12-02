@@ -50,7 +50,7 @@ install -Dm755 "$repo/target/release/libpam_prism_keyring.so" "$D/usr/lib/securi
 install -Dm755 "$repo/target/release/examples/keyring_ctl" "$D/usr/local/bin/keyring_ctl"
 install -Dm755 "$repo/target/release/examples/pam_login" "$D/usr/local/bin/pam_login"
 install -Dm644 "$here/stageb.py" "$D/root/stageb.py"
-install -Dm644 "$repo/crates/prism-common/src/pam-keyring-lines.sh" "$D/root/pam-keyring-lines.sh"
+install -Dm644 "$repo/deploy/pam.d/prism-keyring-lines.sh" "$D/root/pam-keyring-lines.sh"
 
 echo "== booting the container"
 systemd-nspawn -q -D "$D" -M "$M" --boot --private-network --console=passive >/var/tmp/prism-stageb.console 2>&1 &

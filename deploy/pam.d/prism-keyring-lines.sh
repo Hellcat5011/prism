@@ -1,6 +1,6 @@
 #!/bin/sh
-# Run as root (pkexec /bin/sh -c, from prism_common::keyring::set_login_pam; stage B runs it
-# in its container). Removes the line pairs Prism marked in greetd's and passwd's PAM services,
+# Run as root (pkexec, from prism_common::keyring::set_login_pam, by path when root's copy
+# matches, else inline; stage B runs it in its container). Removes the line pairs Prism marked in greetd's and passwd's PAM services,
 # then adds the wanted ones.
 # $1 = off | gnome | prism (greetd), $2 = off | prism (passwd), $3 = how the lines name
 # pam_prism_keyring (one of two fixed values).

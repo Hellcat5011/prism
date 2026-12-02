@@ -269,7 +269,23 @@ pub fn prism_pam_installed() -> bool {
 /// fixed arguments: removes every line pair Prism marked in greetd's and passwd's services,
 /// then adds the wanted ones. `$1` = off | gnome | prism (greetd), `$2` = off | prism (passwd),
 /// `$3` = how the lines name pam_prism_keyring (one of two fixed values).
-const PAM_SCRIPT: &str = include_str!("pam-keyring-lines.sh");
+const PAM_SCRIPT: &str = include_str!("../../../deploy/pam.d/prism-keyring-lines.sh");
+
+/// Root's copies of that script: the package's, and the one install.sh puts beside a manual
+/// install's module. Run by path, polkit's question shows a short command instead of the
+/// whole script.
+const PAM_SCRIPT_FILES: [&str; 2] = ["/usr/share/prism/deploy/pam.d/prism-keyring-lines.sh", "/usr/local/share/prism/prism-keyring-lines.sh"];
+
+/// An installed copy that is exactly this build's script, root's and writable only by root
+/// (the file and every folder above it), so what runs as root is what was checked.
+fn installed_pam_script() -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let safe = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0 && !m.file_type().is_symlink());
+    PAM_SCRIPT_FILES.into_iter().find(|f| {
+        let p = std::path::Path::new(f);
+        safe(p) && p.ancestors().skip(1).all(safe) && std::fs::read(p).is_ok_and(|b| b == PAM_SCRIPT.as_bytes())
+    })
+}
 
 /// Set what greetd's PAM service unlocks and whether passwd's follows a password change into
 /// Prism's keyring, in one pkexec (one password prompt). Appended auth, session and password
@@ -298,8 +314,14 @@ pub fn set_login_pam(greeter: LoginUnlock, passwd: bool) -> Result<(), String> {
     if (want_greeter == LoginUnlock::Prism || want_passwd) && module.is_none() {
         return Err("pam_prism_keyring.so is not installed".into());
     }
-    let status = std::process::Command::new("pkexec")
-        .args(["/bin/sh", "-c", PAM_SCRIPT, "prism-keyring-pam", g, if want_passwd { "prism" } else { "off" }, module.unwrap_or("pam_prism_keyring.so")])
+    let args = [g, if want_passwd { "prism" } else { "off" }, module.unwrap_or("pam_prism_keyring.so")];
+    let mut cmd = std::process::Command::new("pkexec");
+    match installed_pam_script() {
+        Some(file) => cmd.args(["/bin/sh", file]),
+        None => cmd.args(["/bin/sh", "-c", PAM_SCRIPT, "prism-keyring-lines"]),
+    };
+    let status = cmd
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
