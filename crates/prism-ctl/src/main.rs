@@ -41,7 +41,8 @@ Targets & Commands:
   bluetooth [status|toggle]
   keybinds [list|toggle|open|close|edit|rules]   edit: Shortcuts editor, rules: Window Rules
   lock [lock|status]
-  screenshot [toggle|region|window|text|screen [--no-save] [--no-clipboard]|open <mode>|close|record|stop|status
+  screenshot [toggle|region|window|text|screen [--no-save] [--no-clipboard]|open <mode>|close|stop|status
+             |record [screen|window|region]   start or stop recording (screen, window: the focused one)
              |replay [save|on|off|toggle]]   replay buffer: save the last seconds
   phone [toggle|open|close|status|refresh|connect <ip>|pair|unpair|accept|reject [device]
          |ping|ring|clipboard [text]|media [play|pause|next|previous]
@@ -431,7 +432,16 @@ fn parse_command(args: &[String]) -> Result<IpcCommand, String> {
                 Some("window") => A::Open("window".into()),
                 Some("text") | Some("ocr") => A::Open("text".into()),
                 Some("screen") | Some("output") => A::Screen { save: !flag("--no-save"), clipboard: !flag("--no-clipboard") },
-                Some("record") => A::Record,
+                Some("record") => {
+                    // All of them toggle; the word may be added.
+                    let rest: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+                    match rest.strip_suffix(&["toggle"]).unwrap_or(&rest) {
+                        [] => A::Record,
+                        [kind] if matches!(*kind, "screen" | "window" | "region") => A::RecordKind { kind: kind.to_string(), pick: *kind == "region" },
+                        ["output"] => A::RecordKind { kind: "screen".into(), pick: false },
+                        _ => return Err(format!("unknown recording target '{}' (screen, window or region)", rest.join(" "))),
+                    }
+                }
                 Some("stop") => A::Stop,
                 Some("status") => A::Status,
                 Some("replay") => A::Replay(args.get(2).cloned().unwrap_or_else(|| "save".into())),

@@ -234,6 +234,9 @@ pub enum CaptureAction {
     Screen { save: bool, clipboard: bool },
     /// Overlay in recording mode, or stop the running recording.
     Record,
+    /// Stop the running recording, else record the focused "screen" or "window" at once, or
+    /// choose a "region" in the overlay. `pick`: choose in the overlay in any case.
+    RecordKind { kind: String, #[serde(default)] pick: bool },
     Stop,
     Status,
     /// Start recording (sent by prism-ui's overlay to prismd).

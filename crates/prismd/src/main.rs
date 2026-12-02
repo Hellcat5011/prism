@@ -838,7 +838,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                         other => IpcResponse::Error(format!("unknown replay action '{other}'")),
                     },
                     // Record toggles: stop a running recording, else open the overlay in record mode.
-                    A::Record if recording::stop() => IpcResponse::Ok(Some("stopping".into())),
+                    A::Record | A::RecordKind { .. } if recording::stop() => IpcResponse::Ok(Some("stopping".into())),
                     a => match send_ui(&prism_common::UiCommand::Capture(a)) {
                         Ok(_) => IpcResponse::Ok(None),
                         Err(e) => IpcResponse::Error(e),

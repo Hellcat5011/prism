@@ -223,7 +223,7 @@ impl Overlay {
                 cursor: cfg.capture_cursor,
                 record,
                 text: false,
-                fps: if cfg.capture_fps >= 45 { 60 } else { 30 },
+                fps: record_fps(cfg),
                 audio_desktop: cfg.capture_audio_desktop,
                 audio_mic: cfg.capture_audio_mic,
                 codec: cfg.capture_codec.clone(),
@@ -995,6 +995,100 @@ pub fn capture_screen_now(conn: &Connection, name: Option<&str>, cursor: bool) -
     cap.capture_output(&o, cursor)
 }
 
+fn record_fps(cfg: &Config) -> u32 {
+    if cfg.capture_fps >= 45 { 60 } else { 30 }
+}
+
+/// The output and the window (ext-foreign-toplevel identifier, Mango only) with focus, as the
+/// compositor tells them.
+fn focused() -> (Option<String>, Option<String>) {
+    let json = |cmd: &str, args: &[&str]| -> Option<serde_json::Value> {
+        let out = std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        serde_json::from_slice(&out.stdout).ok()
+    };
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(String::from);
+    // The one monitor of a list with `key` set.
+    let one = |list: Option<&serde_json::Value>, key: &str| {
+        let mut on = list?.as_array()?.iter().filter(|m| m.get(key).and_then(|x| x.as_bool()) == Some(true));
+        let first = on.next()?;
+        if on.next().is_some() { None } else { text(first, "name") }
+    };
+    if std::env::var_os("MANGO_INSTANCE_SIGNATURE").is_some() {
+        let client = json("mmsg", &["get", "focusing-client"]);
+        let monitors = json("mmsg", &["get", "all-monitors"]);
+        let output = one(monitors.as_ref().and_then(|m| m.get("monitors")), "active").or_else(|| text(client.as_ref()?, "monitor"));
+        (output, client.as_ref().and_then(|c| text(c, "foreign_toplevel_id")))
+    } else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        (one(json("hyprctl", &["monitors", "-j"]).as_ref(), "focused"), None)
+    } else if std::env::var_os("NIRI_SOCKET").is_some() {
+        (json("niri", &["msg", "--json", "focused-output"]).and_then(|v| text(&v, "name")), None)
+    } else {
+        (None, None)
+    }
+}
+
+/// The focused window among `windows` (identifier, app id, title): by the compositor's
+/// identifier, else the only one with the focused window's app id and title.
+fn focused_window<'a>(windows: &'a [(String, String, String)], id: Option<&str>, focused: Option<&(String, String)>) -> Option<&'a (String, String, String)> {
+    if let Some(w) = id.and_then(|id| windows.iter().find(|w| w.0 == id)) {
+        return Some(w);
+    }
+    let (app, title) = focused?;
+    let mut same = windows.iter().filter(|w| w.1 == *app && w.2 == *title);
+    let w = same.next()?;
+    if same.next().is_some() { None } else { Some(w) }
+}
+
+/// Record the focused screen or window at once (`prism-ctl screenshot record screen`), on a
+/// thread. When the window cannot be told, the overlay opens to choose one. `app`: app id and
+/// title of the focused window.
+pub fn record_now(kind: Kind, app: Option<(String, String)>, cfg: Config) {
+    use prism_common::ipc::{request, CaptureAction, IpcCommand};
+    std::thread::spawn(move || {
+        let action = match record_target(kind, app.as_ref()) {
+            Some(target) => CaptureAction::Start(prism_common::capture::RecordJob {
+                target,
+                fps: record_fps(&cfg),
+                cursor: cfg.capture_cursor,
+                audio_desktop: cfg.capture_audio_desktop,
+                audio_mic: cfg.capture_audio_mic,
+                codec: cfg.capture_codec.clone(),
+                quality: cfg.capture_quality.clone(),
+                path: String::new(),
+                replay_secs: 0,
+            }),
+            None => CaptureAction::RecordKind { kind: kind.name().into(), pick: true },
+        };
+        if let Err(e) = request(&IpcCommand::Capture(action)) {
+            eprintln!("[prism-ui] recording: {e}");
+        }
+    });
+}
+
+fn record_target(kind: Kind, app: Option<&(String, String)>) -> Option<prism_common::capture::RecordTarget> {
+    use prism_common::capture::RecordTarget;
+    let (output, window) = focused();
+    let cap = Capturer::new(&Connection::connect_to_env().ok()?).ok()?;
+    match kind {
+        Kind::Screen => {
+            let outs = cap.outputs();
+            // With several screens and none known to have focus, the user chooses.
+            let o = match &output {
+                Some(n) => outs.iter().find(|o| o.name == *n)?,
+                None if outs.len() == 1 => &outs[0],
+                None => return None,
+            };
+            Some(RecordTarget::Output { name: o.name.clone() })
+        }
+        Kind::Window if cap.can_capture_windows() => {
+            let list: Vec<_> = cap.windows().into_iter().map(|w| (w.id, w.app_id, w.title)).collect();
+            let (id, app_id, title) = focused_window(&list, window.as_deref(), app)?.clone();
+            Some(RecordTarget::Window { id, title: if title.is_empty() { app_id } else { title } })
+        }
+        _ => None,
+    }
+}
+
 // ── Wayland events ───────────────────────────────────────────────────────
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
@@ -1151,6 +1245,27 @@ mod tests {
         assert!(!confirms(0x20, Kind::Window, &crate::launcher::Query::with_text("fire")));
         assert!(confirms(0xff0d, Kind::Window, &crate::launcher::Query::with_text("fire")));
         assert!(!confirms(0x72, Kind::Region, &crate::launcher::Query::with_text("")));
+    }
+
+    #[test]
+    fn focused_window_is_never_guessed() {
+        let w = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        let list = [w("1", "term", "a"), w("2", "term", "a"), w("3", "web", "b")];
+        let app = |a: &str, t: &str| (a.to_string(), t.to_string());
+        assert_eq!(focused_window(&list, Some("2"), None).unwrap().0, "2");
+        assert_eq!(focused_window(&list, None, Some(&app("web", "b"))).unwrap().0, "3");
+        assert!(focused_window(&list, None, Some(&app("term", "a"))).is_none());
+        assert!(focused_window(&list, Some("9"), None).is_none());
+    }
+
+    /// What would be recorded now. `cargo test --release -p prism-ui record_target_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn record_target_live() {
+        println!("{:?}", focused());
+        for k in [Kind::Screen, Kind::Window, Kind::Region] {
+            println!("{k:?}: {:?}", record_target(k, None));
+        }
     }
 
     #[test]

@@ -2784,7 +2784,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                 let cfg = Config::load();
                 let open = shooter.as_ref().is_some_and(|s| !s.finished());
                 let kind = match action {
-                    A::Toggle if open => {
+                    A::Toggle | A::RecordKind { .. } if open => {
                         shooter.as_mut().unwrap().close();
                         None
                     }
@@ -2798,6 +2798,12 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
                     A::Open(k) if k == "text" => Some((capture::Kind::Region, false)),
                     A::Open(k) => Some((capture::Kind::parse(k), false)),
                     A::Record => Some((capture::Kind::parse(&cfg.capture_last_mode), true)),
+                    A::RecordKind { kind, pick: true } => Some((capture::Kind::parse(kind), true)),
+                    A::RecordKind { kind, pick: false } => {
+                        let focused = tracker.as_ref().and_then(|t| t.mru().into_iter().find(|w| w.focused)).map(|w| (w.app_id, w.title));
+                        capture::record_now(capture::Kind::parse(kind), focused, cfg.clone());
+                        None
+                    }
                     A::Screen { save, clipboard } => {
                         let mut cfg = cfg.clone();
                         cfg.capture_copy_to_clipboard &= *clipboard;
