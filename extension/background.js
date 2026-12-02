@@ -173,12 +173,43 @@ async function send(req) {
 
 // ── Taking browser downloads ────────────────────────────────────────────────
 
-browser.downloads.onCreated.addListener(async (item) => {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The download as it is now; null when it is gone from the list.
+async function current(id) {
+  try {
+    return (await browser.downloads.search({ id }))[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+// Every byte is there (the browser may still be moving the file into place).
+function arrived(item) {
+  return item.state === "complete" || (item.totalBytes > 0 && item.bytesReceived >= item.totalBytes);
+}
+
+// A new download's size is not known yet (totalBytes -1): wait until it is, or the download
+// has ended, at most `ms`.
+async function sized(id, ms) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const item = await current(id);
+    if (!item || item.state !== "in_progress" || item.totalBytes > 0 || Date.now() >= until) return item;
+    await sleep(50);
+  }
+}
+
+browser.downloads.onCreated.addListener(async (created) => {
+  let item = created;
   const s = await settings();
   const url = item.finalUrl || item.url;
   if (!s.enabled || !s.capture || item.state !== "in_progress" || !isHttp(url)) return;
   if (item.incognito && !s.privateWindows) return;
   if (isExcluded(url, s.excluded) || (item.referrer && isExcluded(item.referrer, s.excluded))) return;
+  // Small files are often finished by then: those stay in the browser.
+  item = await sized(item.id, s.minSizeMb > 0 ? 5000 : 500);
+  if (!item || item.state !== "in_progress" || arrived(item)) return;
   if (s.minSizeMb > 0 && item.totalBytes > 0 && item.totalBytes < s.minSizeMb * 1e6) return;
   const req = {
     url,
@@ -197,6 +228,9 @@ browser.downloads.onCreated.addListener(async (item) => {
     console.info("Prism Downloads: left to the browser:", e.message);
     return;
   }
+  // Finished while Prism was asked: never cancel it, that would remove the file.
+  item = await current(item.id);
+  if (!item || item.state !== "in_progress" || arrived(item)) return;
   try {
     await browser.downloads.cancel(item.id);
     await browser.downloads.erase({ id: item.id });

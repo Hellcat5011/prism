@@ -179,6 +179,7 @@ pub fn add(mut req: DownloadRequest) -> Result<u64, String> {
     let id = m.entries.iter().map(|e| e.info.id).max().unwrap_or(0) + 1;
     let name = req.name.as_deref().map(engine::sanitize).filter(|n| !n.is_empty()).or_else(|| engine::url_name(url).map(|n| engine::sanitize(&n))).unwrap_or_else(|| "download".into());
     let state = if ask { "confirm" } else { "queued" };
+    eprintln!("[prismd/dl] download {id} added ({state})");
     let info = DownloadInfo { id, name, url: url.to_string(), state: state.into(), added: now_secs(), ..Default::default() };
     m.entries.insert(0, Entry { info, req: req.clone(), ..Default::default() });
     m.dirty = true;
@@ -206,7 +207,10 @@ fn prepare_ask(id: u64, req: DownloadRequest, cfg: Config) {
         let Ok(e) = m.get(id) else { return };
         let (name, size, error) = match &probed {
             Ok(p) => (req.name.as_deref().map(engine::sanitize).filter(|n| !n.is_empty()).unwrap_or_else(|| p.name.clone()), p.size, None),
-            Err(err) => (e.info.name.clone(), None, Some(err.clone())),
+            Err(err) => {
+                eprintln!("[prismd/dl] download {id}: asking the server: {err}");
+                (e.info.name.clone(), None, Some(err.clone()))
+            }
         };
         e.info.name = name.clone();
         e.info.size = size;
@@ -388,6 +392,7 @@ fn begin_hls(id: u64, req: DownloadRequest, path: String) {
 
 /// A download failed: its entry says why, and the pill and a notification tell the user.
 fn fail(e: &mut Entry, err: String) {
+    eprintln!("[prismd/dl] download {} failed: {err}", e.info.id);
     e.info.state = "failed".into();
     e.info.error = Some(err.clone());
     crate::downloads::failed(e.info.id, e.info.name.clone(), err);
@@ -397,6 +402,7 @@ pub fn cancel(id: u64, forget: bool) -> Result<(), String> {
     let mut m = MGR.lock().unwrap();
     m.load();
     let e = m.get(id)?;
+    eprintln!("[prismd/dl] download {id} cancelled or removed while {}", e.info.state);
     if let Some(h) = &e.handle {
         // Running: the manager finishes the job once the connections have stopped.
         h.pause();
@@ -531,9 +537,11 @@ fn begin(id: u64) {
     e.info.name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     e.info.path = target.to_string_lossy().into_owned();
     e.info.size = probe.size;
+    let continuing = resume.is_some();
     match engine::start(ereq, &probe, &engine::temp_path(&target), resume, opts) {
         Ok(h) => {
             e.info.done = h.progress().done;
+            eprintln!("[prismd/dl] download {id}: started, {} bytes, ranges {}, continuing {continuing}", probe.size.map_or("unknown".into(), |s| s.to_string()), probe.ranges);
             e.handle = Some(h);
             e.info.state = "running".into();
             e.probe = Some(probe);
@@ -557,6 +565,7 @@ fn complete(e: &mut Entry) {
             e.info.name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             e.info.path = dest.to_string_lossy().into_owned();
             e.info.state = "done".into();
+            eprintln!("[prismd/dl] download {} finished, {} bytes", e.info.id, e.info.done);
             e.info.size = Some(e.info.done);
             e.remaining = None;
             crate::downloads::announce(dest);

@@ -485,7 +485,7 @@ fn worker(sh: &Shared, file: &File, agent: &ureq::Agent, url: &str, req: &Reques
             Err(Fail::Busy(wait)) => {
                 let receiving = sh.receiving.load(Ordering::SeqCst);
                 sh.cap.store(receiving.max(1), Ordering::SeqCst);
-                debug(|| format!("range {pos}-{end}: server busy, cap {}", receiving.max(1)));
+                eprintln!("[prism-dl] range {pos}-{end}: server busy or not answering ranges, at most {} connection(s) now", receiving.max(1));
                 if sh.workers.load(Ordering::SeqCst) > 1 {
                     sh.segs.lock().unwrap()[seg].taken = false;
                     return Ok(());
@@ -502,7 +502,7 @@ fn worker(sh: &Shared, file: &File, agent: &ureq::Agent, url: &str, req: &Reques
             }
             Err(Fail::Other(e)) => {
                 failures += 1;
-                debug(|| format!("range {pos}-{end}: {e} (failure {failures})"));
+                eprintln!("[prism-dl] range {pos}-{end}: {e} (failure {failures})");
                 if failures > opts.retries {
                     sh.segs.lock().unwrap()[seg].taken = false;
                     return Err(e);
@@ -552,7 +552,23 @@ fn fetch(sh: &Shared, file: &File, agent: &ureq::Agent, url: &str, req: &Request
         let wait = header(&resp, "retry-after").and_then(|v| v.parse::<u64>().ok()).map(|s| Duration::from_secs(s.min(120)));
         return Err(Fail::Busy(wait));
     }
-    if ranged && status != 206 {
+    // Bytes of the answer before `pos`, to read and drop.
+    let mut skip = 0;
+    if ranged && status == 200 {
+        // The whole file instead of the range: allowed, and what some servers do when the
+        // range covers all of it. It must still be the file that was probed.
+        let total = sh.total.load(Ordering::SeqCst);
+        if let Some(len) = header(&resp, "content-length").and_then(|v| v.parse::<u64>().ok()) {
+            if len != total {
+                return Err(format!("the server sent {len} bytes instead of {total}").into());
+            }
+        }
+        if pos > 0 && sh.receiving.load(Ordering::SeqCst) > 0 {
+            // Another connection is fetching already: leave this range to it.
+            return Err(Fail::Busy(None));
+        }
+        skip = pos;
+    } else if ranged && status != 206 {
         return Err(format!("the server answered {status} to a range request").into());
     }
     if !ranged && !(200..300).contains(&status) {
@@ -582,11 +598,15 @@ fn fetch(sh: &Shared, file: &File, agent: &ureq::Agent, url: &str, req: &Request
             Ok(n) => n as u64,
             Err(e) => return Err(e.to_string().into()),
         };
+        let dropped = n.min(skip);
+        skip -= dropped;
+        let n = n - dropped;
+        let data = &buf[dropped as usize..];
         // The range may have been split since: write only what is still ours.
         let end_now = sh.segs.lock().unwrap()[seg].end;
         let take = n.min(end_now.saturating_sub(at));
         if take > 0 {
-            file.write_all_at(&buf[..take as usize], at).map_err(|e| format!("writing: {e}"))?;
+            file.write_all_at(&data[..take as usize], at).map_err(|e| format!("writing: {e}"))?;
             at += take;
             let mut segs = sh.segs.lock().unwrap();
             segs[seg].pos = at.min(segs[seg].end);
@@ -638,6 +658,12 @@ mod tests {
 
     /// Like `serve`, answering 503 to requests beyond `max` at once.
     fn serve_max(data: Arc<Vec<u8>>, ranges: bool, delay: Duration, max: usize) -> String {
+        serve_if(data, move |_, _| ranges, delay, max)
+    }
+
+    /// Answers 206 to the ranges `partial` (first byte, last byte) accepts, else 200 and
+    /// the whole file.
+    fn serve_if(data: Arc<Vec<u8>>, partial: impl Fn(u64, u64) -> bool + Copy + Send + 'static, delay: Duration, max: usize) -> String {
         let busy = Arc::new(AtomicUsize::new(0));
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -682,7 +708,7 @@ mod tests {
                     }
                     let _done = Done(busy.clone());
                     let (head, body) = match range {
-                        Some((a, b)) if ranges => (
+                        Some((a, b)) if partial(a, b) => (
                             format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"test file.bin\"\r\n\r\n", data.len(), b - a + 1),
                             &data[a as usize..=b as usize],
                         ),
@@ -793,6 +819,42 @@ mod tests {
         assert_eq!(wait(&h).state, State::Done);
         assert_eq!(std::fs::read(&out).unwrap(), *d);
         std::fs::remove_file(&out).unwrap();
+    }
+
+    /// Whole-file ranges answered with 200 (ilovepdf.com), and servers that answer ranges
+    /// only to the probe.
+    #[test]
+    fn whole_file_answers_to_ranges() {
+        for (n, size) in [("small", 11_313usize), ("large", 3 << 20)] {
+            let d = data(size);
+            let last = size as u64 - 1;
+            let opts = Options { connections: 4, min_split: 128 << 10, retries: 0, ..Default::default() };
+            let url = serve_if(d.clone(), move |a, b| (a, b) != (0, last), Duration::from_millis(5), usize::MAX);
+            let req = Request { url, ..Default::default() };
+            let p = probe(&req).unwrap();
+            assert!(p.ranges);
+            let out = tmp(&format!("whole-{n}"));
+            let h = start(req, &p, &out, None, opts.clone()).unwrap();
+            assert_eq!(wait(&h).state, State::Done);
+            assert_eq!(h.progress().done, size as u64);
+            assert_eq!(std::fs::read(&out).unwrap(), *d);
+
+            let url = serve_if(d.clone(), |a, b| (a, b) == (0, 0), Duration::from_millis(5), usize::MAX);
+            let req = Request { url, ..Default::default() };
+            let p = probe(&req).unwrap();
+            let h = start(req.clone(), &p, &out, None, opts.clone()).unwrap();
+            assert_eq!(wait(&h).state, State::Done);
+            assert_eq!(std::fs::read(&out).unwrap(), *d);
+            // Continuing in the middle.
+            let half = size / 2;
+            let mut bytes = d.to_vec();
+            bytes[half..].fill(0);
+            std::fs::write(&out, &bytes).unwrap();
+            let h = start(req, &p, &out, Some(vec![(half as u64, size as u64)]), opts).unwrap();
+            assert_eq!(wait(&h).state, State::Done);
+            assert_eq!(std::fs::read(&out).unwrap(), *d);
+            std::fs::remove_file(&out).unwrap();
+        }
     }
 
     #[test]

@@ -329,6 +329,10 @@ struct Watcher {
     ended: Vec<Instant>,
     /// Files that arrived, waiting for a download to end.
     arrived: Vec<(PathBuf, Instant)>,
+    /// A temporary file being renamed (the rename's cookie), until its new name is read.
+    moving: Option<(u32, PathBuf)>,
+    /// Files just announced, not to be announced twice.
+    told: Vec<(PathBuf, Instant)>,
     shown: Vec<DownloadProgress>,
 }
 
@@ -384,6 +388,17 @@ impl Watcher {
         self.active.entry(key).or_insert_with(|| Active { name, samples: VecDeque::new() });
     }
 
+    /// A finished download's file, once.
+    fn tell(&mut self, path: PathBuf) {
+        let now = Instant::now();
+        self.arrived.retain(|(p, _)| *p != path);
+        self.told.retain(|(_, t)| now - *t < PAIR_WINDOW);
+        if !self.told.iter().any(|(p, _)| *p == path) {
+            self.told.push((path.clone(), now));
+            finished(path);
+        }
+    }
+
     /// A download is over: pair it with a file that already arrived, or wait for one.
     fn end(&mut self, key: &Path) {
         if self.active.remove(key).is_none() {
@@ -393,7 +408,7 @@ impl Watcher {
         self.arrived.retain(|(_, t)| now - *t < PAIR_WINDOW);
         if let Some(i) = self.arrived.iter().position(|(p, _)| size_of(p).unwrap_or(0) > 0) {
             let (p, _) = self.arrived.remove(i);
-            finished(p);
+            self.tell(p);
         } else {
             self.ended.push(now);
         }
@@ -406,14 +421,14 @@ impl Watcher {
         let size = size_of(&path).unwrap_or(0);
         if !self.ended.is_empty() && size > 0 {
             self.ended.remove(0);
-            finished(path);
+            self.tell(path);
         } else {
             self.arrived.retain(|(p, t)| now - *t < PAIR_WINDOW && *p != path);
             self.arrived.push((path, now));
         }
     }
 
-    fn event(&mut self, wd: i32, mask: u32, name: &[u8]) {
+    fn event(&mut self, wd: i32, mask: u32, cookie: u32, name: &[u8]) {
         let Some(dir) = self.wds.get(&wd).cloned() else { return };
         if mask & libc::IN_DELETE_SELF != 0 {
             self.wds.remove(&wd);
@@ -426,11 +441,38 @@ impl Watcher {
             let depth = self.depth(&path);
             self.add_tree(&path, depth);
         }
+        // Renamed from a temporary name: to another one (Firefox, once it knows the name) it
+        // is the same download, to a final one that download is finished. Moved out of the
+        // followed folders, there is no second half and `sample` ends it.
+        if mask & libc::IN_MOVED_FROM != 0 {
+            self.moving = match &kind {
+                Kind::Temp(key) if *key == path => Some((cookie, path.clone())),
+                _ => None,
+            };
+            if self.moving.is_some() {
+                return;
+            }
+        } else if mask & libc::IN_MOVED_TO != 0 {
+            if let Some((_, from)) = self.moving.take().filter(|(c, _)| *c == cookie) {
+                match (&kind, self.active.remove(&from)) {
+                    (Kind::Temp(key), Some(a)) => {
+                        let name = temp_name(key);
+                        self.active.insert(key.clone(), Active { name, ..a });
+                        return;
+                    }
+                    (Kind::File, Some(_)) if !is_dir && size_of(&path).unwrap_or(0) > 0 => {
+                        self.tell(path.clone());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match kind {
             Kind::Temp(key) => {
                 if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
                     self.track(key);
-                } else if mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0 && key == path {
+                } else if mask & libc::IN_DELETE != 0 && key == path {
                     // The temp file, or brisk's whole temp folder, went away.
                     self.end(&key);
                 }
@@ -475,7 +517,7 @@ fn run() {
     }
     let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     WAKE_FD.store(wake, Ordering::SeqCst);
-    let mut w = Watcher { fd, roots: Roots::default(), wds: HashMap::new(), active: HashMap::new(), ended: Vec::new(), arrived: Vec::new(), shown: Vec::new() };
+    let mut w = Watcher { fd, roots: Roots::default(), wds: HashMap::new(), active: HashMap::new(), ended: Vec::new(), arrived: Vec::new(), moving: None, told: Vec::new(), shown: Vec::new() };
     let mut buf = vec![0u8; 16 * 1024];
     let mut last_sample = Instant::now();
     let mut last_roots: Option<Instant> = None;
@@ -504,7 +546,7 @@ fn run() {
                 let name = &buf[off + head..off + head + ev.len as usize];
                 let name = name.split(|b| *b == 0).next().unwrap_or(&[]);
                 if !name.is_empty() || ev.mask & libc::IN_DELETE_SELF != 0 {
-                    w.event(ev.wd, ev.mask, name);
+                    w.event(ev.wd, ev.mask, ev.cookie, name);
                 }
                 off += head + ev.len as usize;
             }
@@ -516,11 +558,20 @@ fn run() {
     }
 }
 
-/// A browser's download finished (when the watcher is on).
+/// A browser's download finished (when the watcher is on). Announced a moment later, and only
+/// if the file is still there: browsers and extensions remove files they just wrote.
 fn finished(path: PathBuf) {
-    if ENABLED.load(Ordering::SeqCst) {
-        announce(path);
+    if !ENABLED.load(Ordering::SeqCst) {
+        return;
     }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        if size_of(&path).unwrap_or(0) > 0 {
+            announce(path);
+        } else {
+            eprintln!("[prismd/downloads] a finished file was removed at once; not announced");
+        }
+    });
 }
 
 /// One of Prism's downloads failed: the pill shows it, and a notification offers Retry and the
@@ -604,6 +655,35 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renames as Firefox does them: random .part, named .part, final name.
+    #[test]
+    fn renamed_part_is_one_download() {
+        let dir = std::env::temp_dir().join(format!("prism-dlwatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.docx"), b"data").unwrap();
+        let roots = Roots { dirs: vec![dir.clone()], brisk_temp: None };
+        let mut w = Watcher { fd: -1, roots, wds: HashMap::from([(1, dir.clone())]), active: HashMap::new(), ended: Vec::new(), arrived: Vec::new(), moving: None, told: Vec::new(), shown: Vec::new() };
+        w.event(1, libc::IN_CREATE, 0, b"x1.docx.part");
+        // The placeholder (read late: the file is already there).
+        w.event(1, libc::IN_CLOSE_WRITE, 0, b"a.docx");
+        w.event(1, libc::IN_MOVED_FROM, 7, b"x1.docx.part");
+        w.event(1, libc::IN_MOVED_TO, 7, b"a.x1.docx.part");
+        assert_eq!(w.active.len(), 1);
+        assert!(w.told.is_empty());
+        w.event(1, libc::IN_CLOSE_WRITE, 0, b"a.x1.docx.part");
+        w.event(1, libc::IN_MOVED_FROM, 8, b"a.x1.docx.part");
+        w.event(1, libc::IN_MOVED_TO, 8, b"a.docx");
+        assert_eq!(w.told.len(), 1);
+        assert!(w.active.is_empty() && w.ended.is_empty() && w.arrived.is_empty());
+        // Moved away: ends without a file.
+        w.event(1, libc::IN_CREATE, 0, b"b.part");
+        w.event(1, libc::IN_MOVED_FROM, 9, b"b.part");
+        w.sample();
+        assert!(w.active.is_empty());
+        assert_eq!(w.told.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn temp_files_and_brisk_folders() {
