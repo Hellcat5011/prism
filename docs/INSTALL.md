@@ -28,10 +28,10 @@ Short version in the [README](../README.md#-install). Everything else is here.
 | UPower | `upower` | Battery levels and low battery warnings |
 | power-profiles-daemon | `power-profiles-daemon` | Power profiles, game mode |
 | UDisks2 | `udisks2` | Mounting and ejecting USB drives |
-| Secret Service | `gnome-keyring` | Calendar addresses in the keyring (and app passwords) |
+| Secret Service | `gnome-keyring` | Calendar addresses in the keyring (and app passwords); not needed once Prism's own keyring is on (Settings > System) |
 | `pkexec` | `polkit` | Changes that need your password (Prism is the polkit agent) |
 | `ffmpeg` | `ffmpeg` | Trimming recordings, GIFs, joining downloaded videos |
-| `curl` | `curl` | Weather, online calendars, sunset times |
+| `curl` | `curl` | Weather, online calendars, sunset times, new release notifications |
 | `pactl` | `libpulse` | Choosing sound devices and ports |
 | `brightnessctl` | `brightnessctl` | Screen brightness (laptops) |
 | **Optional** | | |
@@ -172,6 +172,9 @@ would also remove libraries such as FFmpeg and GTK when no other package depends
 them yourself.
 
 What is removed:
+- Prism's keyring, when it is on: gnome-keyring is given the keyring back first (the uninstaller offers to
+  copy your passwords back into it); Prism's keyring files in `~/.local/share/prism/keyring` stay unless you
+  purge;
 - the programs in `~/.local/bin`, the helper scripts and default wallpaper in `~/.local/share/prism`, the
   `prismd` service, the portal files, the app icon, the launcher entry, the man page and the Pixel launcher
   font (a manual install; pacman removes the package's own);
