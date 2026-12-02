@@ -34,8 +34,17 @@ pub fn on() -> Result<String, String> {
         Provider::Nothing => "Prism starts an empty keyring for your passwords.".to_string(),
         p => format!("Copies your {} password{} from {} and turns it off.", snap.items(), if snap.items() == 1 { "" } else { "s" }, name(p)),
     };
-    let greeter = !Env::testing() && prism_common::keyring::greeter_unlocks();
-    let detail = if greeter {
+    // Login lines in /etc/pam.d (one admin prompt after the switch): greetd unlocks Prism's
+    // keyring and passwd keeps it on the login password when pam_prism_keyring.so is
+    // installed; gnome-keyring's lines Prism added come out either way (they would start it
+    // again). Never in a test run.
+    use prism_common::keyring::{self as kr, LoginUnlock};
+    let real = !Env::testing();
+    let had_gnome = real && kr::greeter_gnome_is_prisms();
+    let module = real && kr::prism_pam_installed();
+    let greetd = std::path::Path::new(kr::GREETD_PAM).exists();
+    let pam_change = had_gnome || (module && (greetd || std::path::Path::new(kr::PASSWD_PAM).exists()));
+    let detail = if pam_change {
         "Use your login password (then an admin prompt).".to_string()
     } else {
         "Use your login password.".to_string()
@@ -80,18 +89,30 @@ pub fn on() -> Result<String, String> {
         break kept;
     };
     let report = setup::switch_on(&env, &snap, &password)?;
-    // Prism's own pam_gnome_keyring lines would start gnome-keyring again at login: removed
-    // (pkexec) once the switch worked, and put back when it is turned off.
     let mut notes = Vec::new();
-    if greeter {
-        match prism_common::keyring::set_greeter_unlocks(false) {
+    if pam_change {
+        let greeter = if module && greetd { LoginUnlock::Prism } else { LoginUnlock::Off };
+        match kr::set_login_pam(greeter, module) {
             Ok(()) => {
-                let _ = std::fs::create_dir_all(env.greeter_note().parent().unwrap_or(std::path::Path::new("/")));
-                let _ = std::fs::write(env.greeter_note(), b"");
-                notes.push("The greeter no longer starts gnome-keyring at login.".to_string());
+                if had_gnome {
+                    // Switching off puts gnome-keyring's lines back.
+                    let _ = std::fs::create_dir_all(env.greeter_note().parent().unwrap_or(std::path::Path::new("/")));
+                    let _ = std::fs::write(env.greeter_note(), b"");
+                }
+                if greeter == LoginUnlock::Prism {
+                    notes.push("Logging in through the greeter unlocks it, and it follows your login password when you change it.".to_string());
+                } else if module {
+                    notes.push("It follows your login password when you change it.".to_string());
+                }
+                if had_gnome && greeter != LoginUnlock::Prism {
+                    notes.push("The greeter no longer starts gnome-keyring at login.".to_string());
+                }
             }
-            Err(e) => notes.push(format!("The greeter still starts gnome-keyring at login ({e}), which can take the keyring over again.")),
+            Err(e) => notes.push(format!("The login setup was not changed ({e}): Settings > Greeter > Unlock Keyring at Login.")),
         }
+    }
+    if real && !module {
+        notes.push("pam_prism_keyring.so is not installed, so it asks for its password after you log in.".to_string());
     }
     let others: Vec<String> = report.pam_files.iter().map(|p| p.display().to_string()).collect();
     if !others.is_empty() {
@@ -132,13 +153,17 @@ pub fn off() -> Result<String, String> {
     let snap = if copy { Some(setup::snapshot_for_off(&env)?) } else { None };
     let report = setup::switch_off(&env, snap.as_ref())?;
     let mut msg = String::from("Prism's keyring is off.");
-    if env.greeter_note().exists() {
-        match prism_common::keyring::set_greeter_unlocks(true) {
+    // Prism's login lines out; gnome-keyring's back if switching on removed them.
+    use prism_common::keyring::{self as kr, LoginUnlock};
+    let note = env.greeter_note().exists();
+    if !Env::testing() && (note || kr::greeter_mode() == LoginUnlock::Prism || kr::passwd_follows()) {
+        let greeter = if note { LoginUnlock::Gnome } else { LoginUnlock::Off };
+        match kr::set_login_pam(greeter, false) {
             Ok(()) => {
                 let _ = std::fs::remove_file(env.greeter_note());
-                msg.push_str(" The greeter unlocks gnome-keyring at login again.");
+                msg.push_str(if note { " The greeter unlocks gnome-keyring at login again." } else { " Login no longer unlocks Prism's keyring." });
             }
-            Err(e) => msg.push_str(&format!(" The greeter's keyring lines were not put back ({e}): Settings > Greeter > Unlock Keyring at Login.")),
+            Err(e) => msg.push_str(&format!(" The login setup was not changed ({e}): Settings > Greeter > Unlock Keyring at Login.")),
         }
     }
     if copy {

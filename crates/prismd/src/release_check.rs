@@ -1,7 +1,7 @@
 //! New Prism releases (Settings > System > New Prism Releases, `release_notifications`).
 //!
 //! Asks GitHub for the latest release of Prism's repository (drafts and pre-releases are never
-//! "latest") a little after start and then every few hours, and compares its tag with the
+//! "latest") a little after start and then every 6 hours, and compares its tag with the
 //! version prismd was built as. A newer one is announced once (the tag is kept in
 //! `$XDG_STATE_HOME/prism/release-notified`); the notification opens the release page.
 //! Nothing is downloaded or installed. The request is curl's own, with no user details.

@@ -74,8 +74,8 @@ Click the picture, the arrows or a thumbnail to go through them.
 - **Download manager** with the [Prism Downloads](https://addons.mozilla.org/en-US/firefox/addon/prism-downloads/)
   Firefox extension, which also saves the videos a page plays.
 - **Prism's own keyring** (opt-in, Settings > System): a Secret Service that replaces gnome-keyring, with
-  Argon2id and authenticated encryption, per-app access prompts, and locking and unlocking together with Prism's
-  lock screen. Switching it on copies your passwords over; switching it off brings gnome-keyring back.
+  Argon2id and authenticated encryption, per-app access prompts, unlocked when you log in through greetd
+  (`pam_prism_keyring`) and locked and unlocked together with Prism's lock screen. Switching it on copies your passwords over; switching it off brings gnome-keyring back.
 - **Everyday tools**: clipboard history, emoji picker, Alt+Tab switcher, power menu, keybind viewer, calendars,
   blue light filter, idle dimming, game mode, update and drive notifications, polkit and keyring prompts.
 - **New release notifications**: Prism tells you once when a newer release is published here (Settings >

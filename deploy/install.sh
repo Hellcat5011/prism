@@ -28,6 +28,8 @@ SHARE_DIR="$DATA_HOME/prism"
 BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd)
 GREETER_BIN=/usr/local/bin/prism-lock
 GREETD_CONF=/etc/greetd/config.toml
+# pam_prism_keyring for a manual install (the package's is /usr/lib/security/pam_prism_keyring.so).
+LOCAL_PAM=/usr/local/lib/security/pam_prism_keyring.so
 # Three ways to be run: from the prism-shell pacman package (/usr/share/prism/deploy, binaries in
 # /usr/bin: only per-user setup), from a release download (deploy/package-release.sh: binaries
 # in bin/, no sources) or from the sources (build first).
@@ -194,8 +196,20 @@ uninstall() {
         sudo rm -f /etc/udev/rules.d/90-prism-charge-limit.rules && sudo udevadm control --reload
         echo "  removed /etc/udev/rules.d/90-prism-charge-limit.rules"
     fi
-    if grep -qsx '# prism: keyring' /etc/pam.d/greetd && ask "Remove the keyring unlock lines Prism added to /etc/pam.d/greetd (sudo)?" y; then
-        sudo sed -i -e '/^# prism: keyring$/,+1d' /etc/pam.d/greetd && echo "  removed them"
+    # Keyring lines Prism added at login (greetd) and for password changes (passwd), then the
+    # module of a manual install (the package removes its own).
+    local pamf
+    for pamf in /etc/pam.d/greetd /etc/pam.d/passwd; do
+        if grep -qsx '# prism: keyring' "$pamf" && ask "Remove the keyring lines Prism added to $pamf (sudo)?" y; then
+            sudo sed -i -e '/^# prism: keyring$/,+1d' "$pamf" && echo "  removed them"
+        fi
+    done
+    if [ "$SYSTEM" = 0 ] && [ -e "$LOCAL_PAM" ]; then
+        if grep -qs "$LOCAL_PAM" /etc/pam.d/greetd /etc/pam.d/passwd; then
+            echo "  $LOCAL_PAM stays: /etc/pam.d still loads it." >&2
+        elif ask "Remove the keyring's login module $LOCAL_PAM (sudo)?" y; then
+            sudo rm -f "$LOCAL_PAM" && echo "  removed $LOCAL_PAM"
+        fi
     fi
 
     echo "[3/5] Greeter (sudo)..."
@@ -672,6 +686,33 @@ elif ask "Install the lock screen's PAM service /etc/pam.d/prism (sudo; otherwis
     echo "Installed /etc/pam.d/prism."
 else
     echo "Skipped: the lock screen uses the 'login' PAM service."
+fi
+
+# pam_prism_keyring: lets the greeter unlock Prism's keyring at login and keeps it on the login
+# password. Only installed here; /etc/pam.d is changed by Settings > System > Use Prism's
+# Keyring, and the module does nothing for a user who has not switched.
+if [ "$SYSTEM" = 1 ]; then
+    if [ -e "$LOCAL_PAM" ] && ask "An older pam_prism_keyring is in /usr/local/lib/security. Use the package's instead (sudo)?" y; then
+        for pamf in /etc/pam.d/greetd /etc/pam.d/passwd; do
+            if grep -qs "$LOCAL_PAM" "$pamf"; then sudo sed -i "s|$LOCAL_PAM|pam_prism_keyring.so|" "$pamf"; fi
+        done
+        sudo rm -f "$LOCAL_PAM" && echo "  removed $LOCAL_PAM"
+    fi
+else
+    if [ "$PREBUILT" = 1 ]; then pam_src="$REPO_DIR/lib/pam_prism_keyring.so"; else pam_src="$OUT_DIR/libpam_prism_keyring.so"; fi
+    if [ ! -f "$pam_src" ]; then
+        echo "Skipped the keyring's login module: $pam_src is missing."
+    elif grep -aq PRISM_PAM_TEST "$pam_src"; then
+        echo "Skipped the keyring's login module: $pam_src is a test build (cargo build --release -p pam-prism-keyring)." >&2
+    elif [ -e "$LOCAL_PAM" ] && cmp -s "$pam_src" "$LOCAL_PAM"; then
+        echo "Keyring login module: up to date ($LOCAL_PAM)."
+    elif [ -e "$LOCAL_PAM" ]; then
+        if ask "Update the keyring's login module $LOCAL_PAM (sudo)?" y; then
+            sudo install -Dm755 "$pam_src" "$LOCAL_PAM" && echo "Updated $LOCAL_PAM."
+        fi
+    elif ask "Install the keyring's login module to $LOCAL_PAM (sudo; used once you turn on Prism's keyring)?" y; then
+        sudo install -Dm755 "$pam_src" "$LOCAL_PAM" && echo "Installed $LOCAL_PAM."
+    fi
 fi
 
 # Battery charge limit: a udev rule makes the attribute writable for wheel (laptops only).

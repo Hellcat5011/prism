@@ -1026,7 +1026,7 @@ fn rows() -> Vec<Row> {
         Row { tab: 10, title: "Lock After (Minutes)", subtitle: "Minutes of inactivity before the screen locks.", visible: |c| c.manage_idle,
             control: Text { get: |c| c.idle_timeout.to_string(), set: |c, v| match v.trim().parse::<u32>() { Ok(n) if n >= 1 => { c.idle_timeout = n; true } _ => false }, placeholder: "5", browse: false } },
         // ── Greeter ──
-        Row { tab: 11, title: "Unlock Keyring at Login", subtitle: "Logging in through the greeter also unlocks your keyring (gnome-keyring), so calendars and apps that keep passwords there need no second password. Needs your keyring to be the \u{201c}login\u{201d} keyring with your login password: Prism renames your default keyring to it (after a backup in ~/.local/share) and adds pam_gnome_keyring to /etc/pam.d/greetd (asks for your password).", visible: always,
+        Row { tab: 11, title: "Unlock Keyring at Login", subtitle: "Logging in through the greeter also unlocks your keyring, so calendars and apps that keep passwords there need no second password. With Prism's keyring (Settings > System) Prism adds pam_prism_keyring to /etc/pam.d/greetd. With gnome-keyring your keyring must be the \u{201c}login\u{201d} keyring with your login password: Prism renames your default keyring to it (after a backup in ~/.local/share) and adds pam_gnome_keyring to /etc/pam.d/greetd. Both ask for your password.", visible: always,
             control: Switch(|c| c.keyring_unlock_at_login, |c, v| c.keyring_unlock_at_login = v) },
         Row { tab: 11, title: "Greeter Theme", subtitle: "The design of the login screen.", visible: always,
             control: Combo { options: |c| { let mut o = opts(&[("Mirror the Lock Screen", "mirror")]); o.extend(lock_theme_options(c)); o }, get: |c| shown_theme(c, &c.greeter_theme), set: |c, v| c.greeter_theme = v.to_string(), fonts: false } },
@@ -1199,14 +1199,14 @@ fn rows() -> Vec<Row> {
         heading(18, "Authentication"),
         Row { tab: 18, title: "Polkit Agent", subtitle: "Ask for your password when an app needs administrator rights. Replaces polkit-gnome (stop it first: only one agent per session).", visible: always,
             control: Switch(|c| c.polkit_agent_enabled, |c, v| c.polkit_agent_enabled = v) },
-        Row { tab: 18, title: "Use Prism's Keyring", subtitle: "Prism keeps your saved passwords (browsers, email, online accounts, Wi-Fi apps) in its own keyring instead of gnome-keyring: Argon2id and authenticated encryption, secrets locked in memory. Turning it on copies your passwords over and turns gnome-keyring off; turning it off brings gnome-keyring back and can copy them back. Never used while another keyring (KeePassXC, KWallet) provides the service.", visible: always,
+        Row { tab: 18, title: "Use Prism's Keyring", subtitle: "Prism keeps your saved passwords (browsers, email, online accounts, Wi-Fi apps) in its own keyring instead of gnome-keyring: Argon2id and authenticated encryption, secrets locked in memory. Turning it on copies your passwords over and turns gnome-keyring off; with pam_prism_keyring installed it also lets the greeter unlock it at login and keeps it on your login password when you change that (/etc/pam.d/greetd and passwd, one admin prompt). Turning it off brings gnome-keyring back and can copy them back. Never used while another keyring (KeePassXC, KWallet) provides the service.", visible: always,
             control: Switch(|c| c.prism_keyring, |c, v| c.prism_keyring = v) },
         Row { tab: 18, title: "Apps With Keyring Access", subtitle: "An app reads the passwords it saved itself; for any other it asks you first, once, and keeps your answer. See the answers and forget one.", visible: |c| c.prism_keyring,
             control: Buttons(&[("Apps\u{2026}", Action::KeyringAccess, ButtonKind::Primary)]) },
         Row { tab: 18, title: "Keyring Prompts", subtitle: "Ask for the keyring password (gnome-keyring) in a Prism card. Replaces gcr-prompter; restart Prism after turning it off.", visible: always,
             control: Switch(|c| c.keyring_prompter_enabled, |c, v| c.keyring_prompter_enabled = v) },
         heading(18, "Updates"),
-        Row { tab: 18, title: "New Prism Releases", subtitle: "Asks GitHub every few hours for Prism's latest release and notifies you once about each newer one. Clicking the notification opens the release page; updating is up to you.", visible: always,
+        Row { tab: 18, title: "New Prism Releases", subtitle: "Asks GitHub every 6 hours for Prism's latest release and notifies you once about each newer one. Clicking the notification opens the release page; updating is up to you.", visible: always,
             control: Switch(|c| c.release_notifications, |c, v| c.release_notifications = v) },
         Row { tab: 18, title: "Update Notifications", subtitle: "Checks for package updates when Prism starts (checkupdates, and yay or paru for the AUR). Without updates it keeps checking now and then; once it has told you, it waits until the updates are installed or Prism restarts. The bar's Updates module shows the count.", visible: always,
             control: Switch(|c| c.update_notifications, |c, v| c.update_notifications = v) },
@@ -3078,7 +3078,9 @@ impl SettingsView {
             let result = (|| -> Result<String, String> {
                 let mut note = String::new();
                 let mut restarted = false;
-                if on {
+                // Prism's keyring is unlocked by pam_prism_keyring; renaming is gnome-keyring's.
+                let prism = prism_secret::setup::is_on() && keyring::prism_pam_installed();
+                if on && !prism {
                     if let Some(backup) = keyring::make_login_default()? {
                         restarted = true;
                         note = format!(" Your keyring is now the login keyring (backup: {}).", backup.display());
@@ -3089,7 +3091,9 @@ impl SettingsView {
                     // The daemon restarted, so the keyring is locked: unlock it now (prompt).
                     let _ = keyring::unlock();
                 }
-                Ok(if on {
+                Ok(if on && prism {
+                    "The greeter now unlocks Prism's keyring at login.".into()
+                } else if on {
                     format!("The greeter now unlocks your keyring at login.{note} It needs your keyring password to be your login password.")
                 } else {
                     "The greeter no longer unlocks your keyring.".into()

@@ -76,7 +76,8 @@ prism-setup          # once, as your user (not root)
 
 The package puts the programs in `/usr/bin`, the rest in `/usr/share/prism`, and installs the user service,
 the screen-sharing portal, the app icon, the Prism Settings launcher entry, the man page, the Pixel launcher
-font and the lock screen's PAM service (`/etc/pam.d/prism`) system-wide. Recommended and optional programs
+font, the lock screen's PAM service (`/etc/pam.d/prism`) and the keyring's login module
+(`/usr/lib/security/pam_prism_keyring.so`) system-wide. Recommended and optional programs
 from the table above are its optional dependencies (`pacman -Qi prism-shell` lists them).
 
 `prism-setup` is the installer in package mode: it enables `prismd`, chooses the Prism portal for your desktop,
@@ -139,8 +140,8 @@ and offers to install it with `pacman`. The first time Prism starts, the setup g
 page lists anything still missing.
 
 Run from a terminal, it asks whether to add `~/.local/bin` to your shell's PATH when it is missing (so `prism-ctl`
-works from a terminal and from compositor keybinds), whether to install the lock screen's PAM service, and, on the
-first install, whether to set up the login screen (greeter, below). Nothing outside your home directory changes unless you say yes there.
+works from a terminal and from compositor keybinds), whether to install the lock screen's PAM service and the keyring's login module
+(`/usr/local/lib/security/pam_prism_keyring.so`), and, on the first install, whether to set up the login screen (greeter, below). Nothing outside your home directory changes unless you say yes there.
 `--greeter`, `--no-greeter` and `--yes` answer without asking; `--uninstall` and `--purge` remove Prism
 (below).
 
@@ -181,7 +182,8 @@ What is removed:
 - the portal choices file the installer wrote (`~/.config/xdg-desktop-portal/<desktop>-portals.conf`, only
   when unchanged) and the Firefox / LibreWolf native messaging files for Prism Downloads;
 - with `sudo`, each after asking: `/etc/pam.d/prism`, the battery charge limit udev rule, the keyring lines
-  Prism added to `/etc/pam.d/greetd`, and the greeter: your earlier greetd config is put back from its backup,
+  Prism added to `/etc/pam.d/greetd` and `/etc/pam.d/passwd`, the keyring's login module in
+  `/usr/local/lib/security`, and the greeter: your earlier greetd config is put back from its backup,
   then `/usr/local/bin/prism-lock`, `/usr/local/bin/prism-video` and `/var/lib/greetd/prism` are removed. With no
   backup to put back, the greeter stays (you could not log in without it); set another greeter in
   `/etc/greetd/config.toml` or switch display manager, then run the uninstaller again;
@@ -261,6 +263,18 @@ prism-lock --check-auth
 # and deploy/greetd/config.toml as /etc/greetd/config.toml (the old one backed up)
 ./deploy/install.sh --greeter
 ```
+
+## Prism's keyring at login (optional)
+
+Settings > System > Use Prism's Keyring replaces gnome-keyring with Prism's own keyring. With the keyring's
+login module installed (the package does it; the installer offers it with sudo), switching on also asks once
+for your password to add two marked lines to `/etc/pam.d/greetd`, so logging in through greetd unlocks the
+keyring, and one to `/etc/pam.d/passwd`, so the keyring keeps your login password when you change it with
+`passwd`. Switching off takes them out again (and puts back gnome-keyring's lines if switching on removed
+them); Settings > Greeter > Unlock Keyring at Login turns the greetd part on and off. The module never stops a
+login: whatever happens it leaves the decision to the rest of the stack, and it does nothing for users who have
+not switched. Other display managers and console logins do not unlock it; the keyring then asks for its
+password the first time an app needs it.
 
 Test the greeter from a TTY (`sudo systemctl restart greetd`) before rebooting. The greeter reads the wallpaper,
 palette and settings that Prism copies into `/var/lib/greetd/quickshell-greeter` (a directory your user must be able

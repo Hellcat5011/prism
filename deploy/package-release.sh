@@ -37,6 +37,13 @@ mkdir -p "$STAGE/bin"
 for b in "${BINARIES[@]}"; do
     install -m755 "$REPO_DIR/target/release/$b" "$STAGE/bin/$b"
 done
+# The keyring's PAM module (install.sh installs it with sudo). Never a test-hooks build.
+if grep -aq PRISM_PAM_TEST "$REPO_DIR/target/release/libpam_prism_keyring.so"; then
+    echo "target/release/libpam_prism_keyring.so is a test build: cargo build --release -p pam-prism-keyring" >&2
+    exit 1
+fi
+mkdir -p "$STAGE/lib"
+install -m755 "$REPO_DIR/target/release/libpam_prism_keyring.so" "$STAGE/lib/pam_prism_keyring.so"
 # What install.sh reads besides the binaries.
 cp -r "$REPO_DIR/deploy" "$STAGE/"
 mkdir -p "$STAGE/scripts" "$STAGE/assets"

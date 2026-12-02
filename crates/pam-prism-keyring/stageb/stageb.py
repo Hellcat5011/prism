@@ -31,11 +31,23 @@ def run(*args, **kw):
     return subprocess.run(list(args), capture_output=True, text=True, **kw)
 
 
+GREETD_PAM = """#%PAM-1.0
+
+auth       required     pam_securetty.so
+auth       requisite    pam_nologin.so
+auth       include      system-local-login
+account    include      system-local-login
+session    include      system-local-login
+"""
+
+
 def setup():
     # A kept container (run.sh --keep) still has the user and lines from the last run.
     if run("id", U).returncode == 0:
         run("userdel", "-r", U)
     for f in ("/etc/pam.d/login", "/etc/pam.d/passwd"):
+        if not os.path.exists(f):
+            continue
         text = open(f).read()
         kept, skip = [], False
         for line in text.splitlines():
@@ -51,8 +63,15 @@ def setup():
     subprocess.run(["chpasswd"], input=f"{U}:{PW}\n", text=True, check=True)
     with open("/etc/pam.d/login", "a") as f:
         f.write("# prism: keyring\nauth       optional     pam_prism_keyring.so\n# prism: keyring\nsession    optional     pam_prism_keyring.so\n")
-    with open("/etc/pam.d/passwd", "a") as f:
-        f.write("# prism: keyring\npassword   optional     pam_prism_keyring.so\n")
+    # greetd's PAM service as Arch's greetd package ships it, and Prism's lines in it and in
+    # passwd from the script Settings runs through pkexec (prism_common::keyring::set_login_pam).
+    with open("/etc/pam.d/greetd", "w") as f:
+        f.write(GREETD_PAM)
+    r = run("sh", "/root/pam-keyring-lines.sh", "prism", "prism", "pam_prism_keyring.so")
+    greetd = open("/etc/pam.d/greetd").read()
+    check("setup: the switch's script adds the greetd and passwd lines", r.returncode == 0
+          and greetd == GREETD_PAM + "# prism: keyring\nauth       optional     pam_prism_keyring.so\n# prism: keyring\nsession    optional     pam_prism_keyring.so\n"
+          and open("/etc/pam.d/passwd").read().endswith("# prism: keyring\npassword   optional     pam_prism_keyring.so\n"), r.stderr + greetd)
     p = pwd.getpwnam(U)
     home = p.pw_dir
     r = subprocess.run(["runuser", "-u", U, "--", "env", f"HOME={home}", "keyring_ctl", "create"], input=PW, text=True, capture_output=True)
@@ -200,10 +219,10 @@ def passwd(old, new):
 
 
 class Driver:
-    """A root-run PAM login through the container's real "login" stack (pam_login)."""
+    """A root-run PAM login through the container's "greetd" stack (pam_login), as greetd does."""
 
     def __init__(self, password, hold=60):
-        self.p = subprocess.Popen(["pam_login", "login", U, str(hold)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.p = subprocess.Popen(["pam_login", "greetd", U, str(hold)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.p.stdin.write(password + "\n")
         self.p.stdin.close()
         self.steps = {}
@@ -311,6 +330,15 @@ def main():
     print("journal lines from the module:", *pam_lines or ["(none)"], sep="\n  ")
     login_errors = [ln for ln in j.splitlines() if "PAM unable to dlopen" in ln or ("pam_prism_keyring.so" in ln and "error" in ln.lower())]
     check("PAM loaded the module without errors", not login_errors, "; ".join(login_errors[:3]))
+
+    # 10. Switching off: the script takes its lines out again and leaves the files as they were.
+    passwd_before = open("/etc/pam.d/passwd").read()
+    r = run("sh", "/root/pam-keyring-lines.sh", "off", "off", "pam_prism_keyring.so")
+    passwd_after = open("/etc/pam.d/passwd").read()
+    check("switching off removes exactly Prism's greetd and passwd lines", r.returncode == 0
+          and open("/etc/pam.d/greetd").read() == GREETD_PAM
+          and passwd_after == passwd_before.replace("# prism: keyring\npassword   optional     pam_prism_keyring.so\n", "")
+          and "pam_prism_keyring" not in passwd_after, r.stderr)
 
     if failures:
         print("\nlogin, logind and PAM in the journal:")

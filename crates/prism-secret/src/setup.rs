@@ -611,7 +611,14 @@ pub fn pam_files_with_gnome_keyring() -> Vec<PathBuf> {
     if let Ok(rd) = std::fs::read_dir("/etc/pam.d") {
         for e in rd.flatten() {
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
-            if text.lines().any(|l| l.contains("pam_gnome_keyring") && !l.trim_start().starts_with('#') && !l.contains("# prism: keyring")) {
+            // Lines Prism added (each after a "# prism: keyring" line) are Prism's to change.
+            let mut marked = false;
+            let found = text.lines().any(|l| {
+                let hit = !marked && l.contains("pam_gnome_keyring") && !l.trim_start().starts_with('#');
+                marked = l == "# prism: keyring";
+                hit
+            });
+            if found {
                 v.push(e.path());
             }
         }
