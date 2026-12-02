@@ -45,6 +45,7 @@ mod power;
 mod prompt;
 mod portal;
 mod settings;
+mod settings_look;
 mod settings_calendars;
 mod shadow;
 mod spotlight;
@@ -587,6 +588,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for UiState {
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_inside = false;
                 if state.nc.as_mut().map(|v| v.leave()).unwrap_or(false) {
+                    state.render_and_commit(qh);
+                }
+                if state.settings.as_mut().map(|v| v.leave()).unwrap_or(false) {
                     state.render_and_commit(qh);
                 }
                 if state.wallpaper.as_mut().map(|v| v.leave()).unwrap_or(false) {
