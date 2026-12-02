@@ -48,6 +48,7 @@ extern "C" {
     pub fn cairo_set_source_rgba(cr: *mut Cairo, r: f64, g: f64, b: f64, a: f64);
     pub fn cairo_set_operator(cr: *mut Cairo, op: i32);
     pub fn cairo_translate(cr: *mut Cairo, tx: f64, ty: f64);
+    pub fn cairo_identity_matrix(cr: *mut Cairo);
     pub fn cairo_user_to_device(cr: *mut Cairo, x: *mut f64, y: *mut f64);
     pub fn cairo_device_to_user(cr: *mut Cairo, x: *mut f64, y: *mut f64);
     pub fn cairo_scale(cr: *mut Cairo, sx: f64, sy: f64);
@@ -431,6 +432,41 @@ pub fn cached_image_cover(path: &str, w: i32, h: i32) -> Option<*mut CairoSurfac
     cached_image(path, dw, dh, keep)
 }
 
+/// `cached_image_cover` that never reads the file inside a draw: its size too is found on a
+/// thread the first time, and the picture is there some frames later.
+pub fn cached_image_cover_soon(path: &str, w: i32, h: i32) -> Option<*mut CairoSurface> {
+    if ICON_JOBS.get().is_none() {
+        return cached_image_cover(path, w, h);
+    }
+    // Paths whose size is being found, and those it was found for (the file may change later,
+    // which is then noticed by image_dims as before).
+    static ASKED: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
+    let known = {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = asked.get_or_insert_with(Default::default);
+        match map.get(path) {
+            Some(done) => *done,
+            None => {
+                map.insert(path.to_string(), false);
+                let path = path.to_string();
+                std::thread::spawn(move || {
+                    image_dims(&path);
+                    if let Some(map) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        map.insert(path, true);
+                    }
+                });
+                false
+            }
+        }
+    };
+    if !known {
+        crate::ui::keep_animating();
+        return None;
+    }
+    let (dw, dh, keep) = cover_params(path, w, h);
+    cached_icon(path, dw, dh, keep)
+}
+
 /// Decode size and aspect flag that `cached_image_cover` uses for (w, h).
 fn cover_params(path: &str, w: i32, h: i32) -> (i32, i32, bool) {
     let Some((iw, ih)) = image_dims(path) else { return (w, h, false) };
@@ -501,6 +537,8 @@ pub fn image_size(img: *mut CairoSurface) -> (f64, f64) {
 }
 
 pub const CAIRO_OPERATOR_CLEAR: i32 = 0;
+pub const CAIRO_OPERATOR_OVER: i32 = 2;
+pub const CAIRO_FILTER_NEAREST: i32 = 3;
 pub const CAIRO_OPERATOR_DEST_OUT: i32 = 9;
 pub const CAIRO_FILTER_BILINEAR: i32 = 4;
 pub const CAIRO_FILTER_FAST: i32 = 0;

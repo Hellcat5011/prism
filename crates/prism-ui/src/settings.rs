@@ -15,20 +15,23 @@
 // (title 15 px medium, subtitle 12 px @0.6), and a persistent footer.
 // ─────────────────────────────────────────────────────────────────────────
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
 
 use prism_common::{Config, Theme};
 
 use crate::cairo_backend::*;
 use crate::desktop::layout::Rect;
-use crate::desktop::text::{draw_in_box, wrapped, Align, TextStyle};
-use crate::ui::Style;
+use crate::desktop::text::{draw_in_box, measure, wrapped, Align, TextStyle};
+use crate::ui::{SpringValue, Style};
 use crate::uikit::{self, ButtonKind, Dropdown, Palette};
 use crate::desktop::clock_faces::Face;
 use crate::desktop::layout::WidgetId;
 use crate::desktop::bar;
 use crate::desktop::styles;
+use crate::settings_layers::{self as layers, Layer};
 use crate::settings_look as sl;
+use crate::settings_previews::{self as previews, Kind};
 use crate::waker::Waker;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -36,9 +39,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 pub const TABS: [&str; 19] = prism_common::ipc::SETTINGS_TABS;
 /// Undo steps kept per Settings session.
 const UNDO_LIMIT: usize = 100;
-
-pub const CARD_W: f64 = 1480.0;
-pub const CARD_H: f64 = 1000.0;
 
 const MARGIN: f64 = 12.0;
 const SIDEBAR_W: f64 = 240.0;
@@ -50,6 +50,9 @@ const HEAD_H: f64 = 52.0;
 /// Seconds between two sections' entrances, and how many come in turn (the rest with the last).
 const SECTION_STEP: f64 = 0.045;
 const SECTION_STEPS: usize = 8;
+/// Rows opening and closing, and search results finding their places.
+const ROW_SPRING: (f64, f64) = (0.34, 0.92);
+const SEARCH_SPRING: (f64, f64) = (0.32, 0.88);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -175,6 +178,8 @@ enum Control {
     WidgetStyles,
     /// Settings > Bar: a preview strip of each bar style; a click picks it.
     BarStyles,
+    /// A live preview of what the tab's settings make; not focusable, hidden in search results.
+    Preview(Kind),
     /// Small print at the end of a tab (the row subtitle); not focusable, hidden in search results.
     Note,
     /// Section heading (the row title) grouping the rows after it; not focusable, hidden
@@ -575,7 +580,7 @@ impl Control {
             Control::BarModules => Some(format!("{:?}", (&c.bar.left, &c.bar.center, &c.bar.right))),
             Control::WidgetStyles => Some(selected_widget().cfg(&c.desktop_layout).style.clone()),
             Control::BarStyles => Some(c.bar.style_id().to_string()),
-            Control::Buttons(_) | Control::Heading | Control::Note | Control::Calendars => None,
+            Control::Buttons(_) | Control::Heading | Control::Note | Control::Preview(_) | Control::Calendars => None,
         }
     }
 
@@ -599,7 +604,7 @@ impl Control {
                 let id = selected_widget();
                 id.cfg_mut(&mut to.desktop_layout).style = id.cfg(&from.desktop_layout).style.clone();
             }
-            Control::Buttons(_) | Control::Heading | Control::Note | Control::Calendars => {}
+            Control::Buttons(_) | Control::Heading | Control::Note | Control::Preview(_) | Control::Calendars => {}
         }
     }
 }
@@ -614,6 +619,10 @@ fn note(tab: usize, subtitle: &'static str) -> Row {
 
 fn heading(tab: usize, title: &'static str) -> Row {
     Row { tab, title, subtitle: "", control: Control::Heading, visible: always }
+}
+
+fn preview(tab: usize, kind: Kind, visible: fn(&Config) -> bool) -> Row {
+    Row { tab, title: "", subtitle: "", control: Control::Preview(kind), visible }
 }
 
 fn opts(list: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -689,6 +698,7 @@ fn rows() -> Vec<Row> {
     vec![
         // ── Appearance ──
         heading(0, "Colours"),
+        preview(0, Kind::Palette, always),
         Row { tab: 0, title: "Matugen Colour Mode", subtitle: "Light or dark palette generated from the wallpaper. Auto is light by day and dark at night, on the Night Light schedule (its times, or sunset and sunrise), even while Night Light itself is off.", visible: always,
             control: Combo { options: |_| opts(&[("Dark", "dark"), ("Light", "light"), ("Smart", "smart"), ("Auto (day and night)", "auto")]), get: |c| c.matugen_mode.clone(), set: |c, v| c.matugen_mode = v.to_string(), fonts: false } },
         Row { tab: 0, title: "Palette Scheme", subtitle: "Material You scheme used by matugen.", visible: always,
@@ -742,6 +752,7 @@ fn rows() -> Vec<Row> {
             control: Slider { min: 0.0, max: 0.8, step: 0.01, get: |c| c.dim_opacity as f64, set: |c, v| c.dim_opacity = v as f32, fmt: |v| format!("{:.0}%", v * 100.0) } },
         // ── Wallpaper ──
         heading(1, "General"),
+        preview(1, Kind::Wallpaper, always),
         Row { tab: 1, title: "Wallpaper Directory", subtitle: "The directory containing your wallpaper images (~ is expanded).", visible: always,
             control: Text { get: |c| c.wallpaper_dir.clone(), set: |c, v| { let v = v.trim(); if v.is_empty() { return false; } c.wallpaper_dir = v.to_string(); true }, placeholder: "~/Pictures/Wallpapers", browse: true } },
         Row { tab: 1, title: WALLPAPER_DAEMON_ROW, subtitle: "The backend used to set and render your desktop wallpapers.", visible: always,
@@ -932,6 +943,7 @@ fn rows() -> Vec<Row> {
             control: Switch(|c| c.bar.media_title, |c, v| c.bar.media_title = v) },
         // ── Dock ──
         heading(6, "Dock"),
+        preview(6, Kind::Dock, always),
         Row { tab: 6, title: "Show Dock", subtitle: "Starts with your terminal, files and browser pinned. Right-click an app to pin or remove it.", visible: always,
             control: Switch(|c| c.dock.enabled, |c, v| c.dock.enabled = v) },
         Row { tab: 6, title: "Position", subtitle: "The screen edge the dock sits on.", visible: always,
@@ -948,6 +960,7 @@ fn rows() -> Vec<Row> {
         Row { tab: 6, title: "Windows Behind Dock", subtitle: "Windows use the full screen and pass behind the dock.", visible: |c| c.dock.autohide == "off",
             control: Switch(|c| c.dock.windows_behind, |c, v| c.dock.windows_behind = v) },
         // ── Launcher ──
+        preview(7, Kind::Launcher, always),
         Row { tab: 7, title: "Launcher Theme", subtitle: "The design of the app launcher.", visible: always,
             control: Combo { options: |_| opts(crate::launcher_themes::THEMES), get: |c| c.launcher_theme.clone(), set: |c, v| c.launcher_theme = v.to_string(), fonts: false } },
         // ── Search ──
@@ -1016,6 +1029,7 @@ fn rows() -> Vec<Row> {
             control: Text { get: |c| c.silent_schedule_end.clone(), set: |c, v| { if !valid_hhmm(v) { return false; } c.silent_schedule_end = v.trim().to_string(); true }, placeholder: "07:00", browse: false } },
         // ── Lock Screen ──
         heading(10, "Design"),
+        preview(10, Kind::Lock, always),
         Row { tab: 10, title: "Lock Screen Theme", subtitle: "The design of the lock screen.", visible: always,
             control: Combo { options: lock_theme_options, get: |c| shown_theme(c, &c.lockscreen_theme), set: |c, v| c.lockscreen_theme = v.to_string(), fonts: false } },
         Row { tab: 10, title: "Alignment", subtitle: "Align the lock screen elements to the left or right edge (Classic theme).", visible: |c| c.lockscreen_theme == "classic" || c.greeter_theme == "classic",
@@ -1031,6 +1045,7 @@ fn rows() -> Vec<Row> {
         Row { tab: 10, title: "Lock After (Minutes)", subtitle: "Minutes of inactivity before the screen locks.", visible: |c| c.manage_idle,
             control: Text { get: |c| c.idle_timeout.to_string(), set: |c, v| match v.trim().parse::<u32>() { Ok(n) if n >= 1 => { c.idle_timeout = n; true } _ => false }, placeholder: "5", browse: false } },
         // ── Greeter ──
+        preview(11, Kind::Greeter, always),
         Row { tab: 11, title: "Unlock Keyring at Login", subtitle: "Logging in through the greeter also unlocks your keyring, so calendars and apps that keep passwords there need no second password. With Prism's keyring (Settings > System) Prism adds pam_prism_keyring to /etc/pam.d/greetd. With gnome-keyring your keyring must be the \u{201c}login\u{201d} keyring with your login password: Prism renames your default keyring to it (after a backup in ~/.local/share) and adds pam_gnome_keyring to /etc/pam.d/greetd. Both ask for your password.", visible: always,
             control: Switch(|c| c.keyring_unlock_at_login, |c, v| c.keyring_unlock_at_login = v) },
         Row { tab: 11, title: "Greeter Theme", subtitle: "The design of the login screen.", visible: always,
@@ -1063,6 +1078,7 @@ fn rows() -> Vec<Row> {
             visible: |_| { let s = prism_common::power::support(); !s.sleep || !s.hibernate } },
         // ── Display ──
         heading(13, "Monitor"),
+        preview(13, Kind::Displays, |_| crate::displays::count() > 0),
         Row { tab: 13, title: "Monitor", subtitle: "Which monitor the settings below change.", visible: |_| crate::displays::count() > 1,
             control: Combo { options: |_| crate::displays::monitor_options(), get: |c| crate::displays::selected(c).map(|o| o.name).unwrap_or_default(), set: |c, v| c.display_output = v.to_string(), fonts: false } },
         Row { tab: 13, title: "Enabled", subtitle: "Turn this monitor off or on.", visible: |_| crate::displays::count() > 1,
@@ -1284,6 +1300,8 @@ enum Hit {
     Browse(usize),
     /// The (i) after a row's title: its description in a popover.
     Info(usize),
+    /// An option of a short list, shown as a segmented control.
+    Segment(usize, usize),
 }
 
 pub enum Effect {
@@ -1328,6 +1346,7 @@ fn board_height(bar: &prism_common::config::BarConfig) -> f64 {
     board_columns_height(bar) + BOARD_GAP + board_off_height(bar)
 }
 
+#[derive(Clone)]
 struct Chip {
     id: String,
     section: Option<usize>,
@@ -1428,30 +1447,25 @@ fn draw_dragged_chip(cr: *mut Cairo, board: &Board, p: &Palette) {
     draw_in_box(cr, module_name(&d.id), &st, r.x + 12.0, r.y, r.w - 20.0, r.h, Align::Start);
 }
 
-/// Start a section: while it enters (`t` below 1), its panel fades in and settles into place.
-fn begin_section(cr: *mut Cairo, panel: Rect, t: f64, from: f64) {
-    if (t - 1.0).abs() < 1e-6 {
+/// Paint a row's picture: `shown` of its height, moved by `dy`, faded to `alpha`.
+fn paint_row(cr: *mut Cairo, layer: &Layer, r: Rect, dy: f64, shown: f64, alpha: f64) {
+    if shown >= r.h - 0.01 {
+        layer.paint(cr, r.x, r.y + dy, alpha);
         return;
     }
     unsafe {
-        let dy = 34.0 * from * (1.0 - t);
         cairo_save(cr);
-        cairo_rectangle(cr, panel.x - 8.0, panel.y - 40.0, panel.w + 16.0, panel.h + 80.0);
+        cairo_rectangle(cr, r.x, r.y, r.w, shown.max(0.0));
         cairo_clip(cr);
-        cairo_push_group(cr);
-        cairo_translate(cr, 0.0, dy);
     }
+    layer.paint(cr, r.x, r.y + dy, alpha);
+    unsafe { cairo_restore(cr) };
 }
 
-fn end_section(cr: *mut Cairo, t: f64) {
-    if (t - 1.0).abs() < 1e-6 {
-        return;
-    }
-    unsafe {
-        cairo_pop_group_to_source(cr);
-        cairo_paint_with_alpha(cr, t.clamp(0.0, 1.0));
-        cairo_restore(cr);
-    }
+/// A button held down shrinks a little.
+fn squash(r: Rect, held: f64) -> Rect {
+    let (dx, dy) = ((r.w * 0.03).min(4.0) * held, 1.5 * held);
+    Rect { x: r.x + dx, y: r.y + dy, w: r.w - 2.0 * dx, h: r.h - 2.0 * dy }
 }
 
 /// A section's panel: a faint tint, lit from above.
@@ -1467,6 +1481,53 @@ fn section_title(cr: *mut Cairo, title: &str, x: f64, y: f64, w: f64, p: &Palett
     fill_rounded_rect(cr, x, y + 13.0, 4.0, 16.0, 2.0, p.accent);
     draw_in_box(cr, title, &TextStyle { family: &format!("{} Semi-Bold", p.family), px: 14.0, bold: false, color: p.accent }, x + 14.0, y + 10.0, w - 14.0, 22.0, Align::Start);
 }
+
+/// Load the fonts Settings draws with, so that opening it does not wait for them: the weights
+/// it uses, the symbols that come from other fonts and the list of fonts. Runs once, when the
+/// daemon has started.
+pub fn warm_fonts(family: &str) {
+    uikit::font_families();
+    const TEXT: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 &'(),-.:;% \u{2315}\u{2715}\u{25BE}\u{2026}\u{201C}\u{201D}\u{00B7}";
+    unsafe {
+        let surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1600, 40);
+        let cr = cairo_create(surf);
+        let semi = format!("{family} Semi-Bold");
+        let medium = format!("{family} Medium");
+        let text = |family: &str, px: f64, bold: bool| {
+            draw_in_box(cr, TEXT, &TextStyle { family, px, bold, color: (1.0, 1.0, 1.0, 1.0) }, 0.0, 0.0, 1600.0, 40.0, Align::Start);
+        };
+        for px in [11.0, 12.0, 13.0, 14.0, 15.0] {
+            text(family, px, false);
+            text(family, px, true);
+            text(&semi, px, false);
+            text(&medium, px, false);
+        }
+        text(&semi, 24.0, false);
+        for tab in 0..TABS.len() {
+            sl::icon(cr, tab, 0.0, 0.0, 18.0, (1.0, 1.0, 1.0, 1.0));
+        }
+        cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+    }
+}
+
+/// A row's picture and the targets in it, where they were when it was drawn at `y`.
+struct RowLayer {
+    layer: Layer,
+    y: f64,
+    hits: Vec<(Hit, Rect)>,
+    control_rects: Vec<(usize, Rect)>,
+    pills: Vec<(usize, usize, Rect)>,
+    chips: Vec<Chip>,
+    zones: Vec<(Option<usize>, Rect)>,
+    segments: Option<usize>,
+    preview_drawn: Option<u64>,
+}
+
+/// A row's picture is drawn again after this long, for what changes without telling.
+const ROW_LAYER_AGE: f64 = 3.0;
+/// Pictures of rows kept in all (other tabs').
+const ROW_LAYERS: usize = 120;
 
 pub struct SettingsView {
     rows: Vec<Row>,
@@ -1516,6 +1577,47 @@ pub struct SettingsView {
     row_glow: Option<[crate::ui::SpringValue; 4]>,
     row_fade: crate::ui::Fades<usize>,
     glow_fade: crate::ui::Fades<()>,
+    time_scale: Option<f64>,
+    /// Rows opening and closing as other settings show and hide them (1: open), and the tab
+    /// they belong to (None while searching).
+    row_open: HashMap<usize, SpringValue>,
+    row_open_tab: Option<usize>,
+    /// Search results on their way to their place (content y) and fading in, and the panels
+    /// (y, h) of the tabs they are from.
+    found: HashMap<usize, (SpringValue, SpringValue)>,
+    found_panels: HashMap<usize, [SpringValue; 2]>,
+    /// Rows changed just now light up (fading to 0).
+    pulses: HashMap<usize, SpringValue>,
+    /// What slider rows show (they ease to a new value) and dropdown labels rolling over
+    /// (the label before, the label now, progress).
+    slid: HashMap<usize, SpringValue>,
+    rolls: HashMap<usize, (String, String, SpringValue)>,
+    /// Rows drawn as segments, their number of options, and the pill (x from the left, width).
+    segments: HashMap<usize, usize>,
+    segment_pills: HashMap<usize, [SpringValue; 2]>,
+    /// The control held down, and how far each is pressed in.
+    pressed: Option<Hit>,
+    press_fade: crate::ui::Fades<Hit>,
+    /// The open dropdown's entrance and its row.
+    combo_in: SpringValue,
+    combo_drawn: Option<usize>,
+    previews: previews::Previews,
+    /// Pictures of the card's background, the sidebar, the section panels (by size) and the
+    /// rows, each with the targets drawn in it.
+    base_layer: Option<Layer>,
+    sidebar_layer: Option<(Layer, Vec<(Hit, Rect)>)>,
+    panel_layers: HashMap<(u64, u64), Layer>,
+    row_layers: HashMap<usize, RowLayer>,
+    /// Counts what can change any row (clicks, keys, results of workers), and slider drags,
+    /// which change the previews.
+    epoch: u64,
+    drag_epoch: u64,
+    /// Style tiles drawn so far, by the widget or bar they are of: one more each frame, as
+    /// their first drawing loads fonts.
+    tiles_shown: HashMap<String, usize>,
+    /// When the shown tab was first drawn.
+    tab_since: std::time::Instant,
+    tab_seen: usize,
     content_h: f64,
     search: crate::launcher::Query,
     search_focus: bool,
@@ -1612,6 +1714,30 @@ impl SettingsView {
             row_glow: None,
             row_fade: Default::default(),
             glow_fade: Default::default(),
+            time_scale: Some(1.0),
+            row_open: HashMap::new(),
+            row_open_tab: None,
+            found: HashMap::new(),
+            found_panels: HashMap::new(),
+            pulses: HashMap::new(),
+            slid: HashMap::new(),
+            rolls: HashMap::new(),
+            segments: HashMap::new(),
+            segment_pills: HashMap::new(),
+            pressed: None,
+            press_fade: Default::default(),
+            combo_in: SpringValue::new(1.0),
+            combo_drawn: None,
+            previews: previews::Previews::new(waker.clone()),
+            base_layer: None,
+            sidebar_layer: None,
+            panel_layers: HashMap::new(),
+            row_layers: HashMap::new(),
+            epoch: 0,
+            drag_epoch: 0,
+            tiles_shown: HashMap::new(),
+            tab_since: std::time::Instant::now(),
+            tab_seen: usize::MAX,
             board: Board::default(),
             pills: Vec::new(),
             pill_drag: None,
@@ -1664,6 +1790,14 @@ impl SettingsView {
     }
 
     pub fn poll(&mut self) -> bool {
+        let changed = self.poll_workers();
+        if changed {
+            self.epoch += 1;
+        }
+        changed || self.preview_drawn.is_some_and(|t| Some(t) != preview_clock(selected_widget()))
+    }
+
+    fn poll_workers(&mut self) -> bool {
         // The depth status row lives on the Wallpaper tab (and shows in searches).
         if !self.depth_asked && self.config.depth_enabled && (self.tab == 1 || !self.search.text.is_empty()) {
             self.depth_asked = true;
@@ -1687,9 +1821,7 @@ impl SettingsView {
                 changed = true;
             }
         }
-        if self.preview_drawn.is_some_and(|t| Some(t) != preview_clock(selected_widget())) {
-            changed = true;
-        }
+        changed |= self.previews.poll();
         let (cal_redraw, cal_message) = self.cals.poll();
         if cal_redraw {
             changed = true;
@@ -1789,7 +1921,7 @@ impl SettingsView {
         v.sort_by_key(|&i| (self.rows[i].tab, i));
         // Headings: not in search results, and only with at least one row of their section.
         let heading = |i: usize| matches!(self.rows[i].control, Control::Heading);
-        let small_print = |i: usize| matches!(self.rows[i].control, Control::Note);
+        let small_print = |i: usize| matches!(self.rows[i].control, Control::Note | Control::Preview(_));
         let v: Vec<usize> = v.into_iter().filter(|&i| q.is_empty() || !(heading(i) || small_print(i))).collect();
         (0..v.len()).filter(|&k| !heading(v[k]) || v.get(k + 1).is_some_and(|&n| !heading(n))).map(|k| v[k]).collect()
     }
@@ -1822,9 +1954,801 @@ impl SettingsView {
         self.card = card;
         self.hits.clear();
         self.control_rects.clear();
+        self.time_scale = style.time_scale();
 
-        crate::ui::card_surface(cr, card.x, card.y, card.w, card.h, style);
+        if std::mem::replace(&mut self.tab_seen, self.tab) != self.tab {
+            self.tab_since = std::time::Instant::now();
+        }
+        let look = layers::style_key(style, theme);
+        // The card, and the content pane's background.
+        let pane = Rect { x: card.x + 2.0 * MARGIN + SIDEBAR_W, y: card.y + MARGIN, w: card.w - 3.0 * MARGIN - SIDEBAR_W, h: card.h - 2.0 * MARGIN };
+        self.pane = pane;
+        let base_key = layers::key((look, [card.w, card.h, style.card_bg.0, style.card_bg.1, style.card_bg.2, style.card_bg.3, style.card_border.0, style.card_border.1, style.card_border.2].map(f64::to_bits)));
+        if !self.base_layer.as_ref().is_some_and(|l| l.fresh(base_key)) {
+            let ov = hex_to_rgba(&theme.outline_variant, 0.45);
+            self.base_layer = Some(Layer::render(self.base_layer.take(), cr, card, style.scale, base_key, |cr| {
+                crate::ui::card_surface(cr, card.x, card.y, card.w, card.h, style);
+                fill_rounded_rect(cr, pane.x, pane.y, pane.w, pane.h, style.radius, (0.0, 0.0, 0.0, 0.25));
+                stroke_rounded_rect(cr, pane.x + 0.5, pane.y + 0.5, pane.w - 1.0, pane.h - 1.0, style.radius, ov, 1.0);
+            }));
+        }
+        if let Some(l) = &self.base_layer {
+            l.paint(cr, card.x, card.y, 1.0);
+        }
 
+        // The sidebar.
+        let side = Rect { x: card.x, y: card.y, w: SIDEBAR_W + MARGIN + 8.0, h: card.h };
+        let side_hover = self.hover.filter(|h| matches!(h, Hit::Search | Hit::Tab(_)));
+        let side_key = layers::key((look, card.h.to_bits(), self.epoch, self.drag_epoch, side_hover, self.tab, &self.search.text, self.search_focus, self.tab_scroll.target().to_bits()));
+        let reuse = !self.search_focus && self.sidebar_layer.as_ref().is_some_and(|(l, _)| l.fresh(side_key));
+        if !reuse {
+            let old = self.sidebar_layer.take().map(|(l, _)| l);
+            let layer = Layer::render(old, cr, side, style.scale, side_key, |cr| self.draw_sidebar(cr, card, style, theme, &p));
+            self.sidebar_layer = Some((layer, self.hits.clone()));
+        }
+        if let Some((l, hits)) = &self.sidebar_layer {
+            l.paint(cr, side.x, side.y, 1.0);
+            if reuse {
+                self.hits.extend(hits.iter().copied());
+            }
+        }
+        let searching = !self.query().is_empty();
+        // ── Content pane ──
+        let ix = pane.x + PANE_PAD;
+        let iw = pane.w - 2.0 * PANE_PAD;
+        let hy = pane.y + PANE_PAD;
+        let head = self.head_in.animated(0.002);
+        let title = if searching { format!("Results for \u{201C}{}\u{201D}", self.search.text.trim()) } else { TABS[self.tab].to_string() };
+        let summary = if searching { "From every tab".to_string() } else { sl::summary(self.tab, &self.config) };
+        let tile = Rect { x: ix, y: hy, w: HEAD_H, h: HEAD_H };
+        fill_rounded_rect_gradient(cr, tile.x, tile.y, tile.w, tile.h, 16.0, (p.accent.0, p.accent.1, p.accent.2, 0.30), (p.accent.0, p.accent.1, p.accent.2, 0.12), 0.0, 1.0);
+        stroke_rounded_rect(cr, tile.x + 0.5, tile.y + 0.5, tile.w - 1.0, tile.h - 1.0, 15.5, (p.accent.0, p.accent.1, p.accent.2, 0.35), 1.0);
+        let isz = 28.0 * (0.55 + 0.45 * if searching { 1.0 } else { head });
+        let shade = if searching { 1.0 } else { head.clamp(0.0, 1.0) };
+        sl::icon(cr, if searching { 8 } else { self.tab }, tile.x + (tile.w - isz) / 2.0, tile.y + (tile.h - isz) / 2.0, isz, (p.accent.0, p.accent.1, p.accent.2, shade));
+        let tx = ix + HEAD_H + 16.0 + if searching { 0.0 } else { 14.0 * (1.0 - head) };
+        draw_in_box(cr, &title, &TextStyle { family: &format!("{} Semi-Bold", p.family), px: 24.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, p.fg.3 * shade) }, tx, hy + 1.0, iw - HEAD_H - 70.0, 30.0, Align::Start);
+        draw_in_box(cr, &summary, &TextStyle { family: &p.family, px: 13.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6 * shade) }, tx, hy + 31.0, iw - HEAD_H - 70.0, 20.0, Align::Start);
+        let close = Rect { x: ix + iw - 32.0, y: hy, w: 32.0, h: 32.0 };
+        let ch = self.hover_fade.level(Hit::Close, self.hover == Some(Hit::Close), style);
+        fill_rounded_rect(cr, close.x, close.y, 32.0, 32.0, 16.0, (p.error.0, p.error.1, p.error.2, 0.8 * ch));
+        if ch < 1.0 {
+            stroke_rounded_rect(cr, close.x + 0.5, close.y + 0.5, 31.0, 31.0, 16.0, (p.outline.0, p.outline.1, p.outline.2, p.outline.3 * (1.0 - ch)), 1.0);
+        }
+        draw_in_box(cr, "\u{2715}", &TextStyle { family: &p.family, px: 14.0, bold: false, color: crate::ui::mix(p.fg, (1.0, 1.0, 1.0, 1.0), ch) }, close.x, close.y, 32.0, 32.0, Align::Center);
+        self.hits.push((Hit::Close, close));
+        let sep_y = hy + HEAD_H + 14.0;
+        fill_rounded_rect(cr, ix, sep_y, iw, 1.0, 0.0, hex_to_rgba(&theme.outline_variant, 0.3));
+
+        // Footer
+        let footer_y = pane.y + pane.h - PANE_PAD - 36.0;
+        fill_rounded_rect(cr, ix, footer_y - 17.0, iw, 1.0, 0.0, hex_to_rgba(&theme.outline_variant, 0.3));
+        let redo = Rect { x: ix + iw - 110.0, y: footer_y, w: 110.0, h: 36.0 };
+        let undo = Rect { x: redo.x - 120.0, y: footer_y, w: 110.0, h: 36.0 };
+        let (hu, hr) = (self.hover_fade.level(Hit::Undo, self.hover == Some(Hit::Undo), style), self.hover_fade.level(Hit::Redo, self.hover == Some(Hit::Redo), style));
+        uikit::button(cr, undo, "Undo", ButtonKind::Outline, hu, !self.undo.is_empty(), &p);
+        uikit::button(cr, redo, "Redo", ButtonKind::Outline, hr, !self.redo.is_empty(), &p);
+        self.hits.push((Hit::Undo, undo));
+        self.hits.push((Hit::Redo, redo));
+        let msg = match &self.message {
+            Some((m, ok)) => Some((m.clone(), *ok)),
+            None => Some(("Changes apply instantly".to_string(), true)),
+        };
+        if let Some((m, ok)) = msg {
+            let c = if ok { (p.fg.0, p.fg.1, p.fg.2, 0.6) } else { p.error };
+            draw_in_box(cr, &m, &TextStyle { family: &p.family, px: 13.0, bold: false, color: c }, ix, footer_y, undo.x - ix - 12.0, 36.0, Align::Start);
+        }
+
+        // ── Rows (scrolling) ──
+        let list = Rect { x: ix, y: sep_y + 17.0, w: iw, h: footer_y - 17.0 - 16.0 - (sep_y + 17.0) };
+        let title_fam = format!("{} Medium", p.family);
+        let draft = self.config.clone();
+        let shown = self.shown_rows();
+        let query = self.query();
+        // Rows that another setting shows or hides open and close; a tab change or a search
+        // replaces them at once.
+        let place = (!searching).then_some(self.tab);
+        if place.is_none() || place != self.row_open_tab || style.time_scale().is_none() {
+            self.row_open.clear();
+            self.row_open.extend(shown.iter().map(|&i| (i, SpringValue::new(1.0))));
+            self.row_open_tab = place;
+        }
+        for &i in &shown {
+            let v = self.row_open.entry(i).or_insert_with(|| SpringValue::new(0.0));
+            if v.target() < 1.0 {
+                v.set(1.0, ROW_SPRING, style);
+            }
+        }
+        for (i, v) in self.row_open.iter_mut() {
+            if v.target() > 0.0 && shown.binary_search_by_key(&(self.rows[*i].tab, *i), |&n| (self.rows[n].tab, n)).is_err() {
+                v.set(0.0, ROW_SPRING, style);
+            }
+        }
+        self.row_open.retain(|_, v| v.target() > 0.0 || !v.settled(0.004));
+        let mut visible: Vec<usize> = self.row_open.keys().copied().collect();
+        visible.sort_by_key(|&i| (self.rows[i].tab, i));
+        let open: Vec<f64> = visible.iter().map(|i| self.row_open[i].animated(0.004).max(0.0)).collect();
+        if !searching {
+            self.found.clear();
+            self.found_panels.clear();
+        }
+        self.segments.clear();
+        let heading = |i: usize| matches!(self.rows[i].control, Control::Heading);
+        let wide = |r: &Row| matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles);
+        // Sections: from each heading on; while searching, each tab's results.
+        let mut sections: Vec<sl::Section> = Vec::new();
+        for (k, &i) in visible.iter().enumerate() {
+            let starts = k == 0 || if searching { self.rows[visible[k - 1]].tab != self.rows[i].tab } else { heading(i) };
+            if starts {
+                let tab = self.rows[i].tab;
+                let weight = self.rows[i + 1..].iter().filter(|r| r.tab == tab).take_while(|r| !matches!(r.control, Control::Heading)).map(|r| if matches!(r.control, Control::Preview(_)) { 5 } else { 1 }).sum();
+                sections.push(sl::Section { start: k, end: k, wide: false, weight, title: searching.then(|| TABS[tab]), panel: Rect::default() });
+            }
+            if let Some(s) = sections.last_mut() {
+                s.end = k + 1;
+                s.wide |= wide(&self.rows[i]) && !matches!(self.rows[i].control, Control::Buttons(_));
+            }
+        }
+        sl::columns(&mut sections, list, searching);
+        // Each row's cell: inside its section's panel.
+        let cells: Vec<Rect> = sections.iter().flat_map(|s| (s.start..s.end).map(|_| Rect { x: s.panel.x + sl::PAD, w: s.panel.w - 2.0 * sl::PAD, ..list })).collect();
+        // Measure
+        let mut heights = Vec::with_capacity(visible.len());
+        for (k, &i) in visible.iter().enumerate() {
+            let r = &self.rows[i];
+            let list = cells[k];
+            // Room between text and control for the reset button.
+            let text_w = list.w - sl::control_w(list.w) - 44.0;
+            if matches!(r.control, Control::Heading) {
+                heights.push(sl::TITLE_H);
+                continue;
+            }
+            if let Control::Preview(kind) = r.control {
+                heights.push(previews::height(kind, list.w) + 28.0);
+                continue;
+            }
+            if matches!(r.control, Control::Note) {
+                heights.push(wrapped(cr, &row_subtitle(r), &TextStyle { family: &p.family, px: 11.5, bold: false, color: p.fg }, list.w, None) + 28.0);
+                continue;
+            }
+            let status = row_status(r);
+            let th = 20.0 + match &status {
+                Some(sub) => 4.0 + wrapped(cr, sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if wide(r) { list.w } else { text_w }, None),
+                None => 0.0,
+            };
+            let ctl_h = match r.control {
+                Control::Buttons(_) | Control::Pills { .. } => th + 12.0 + flow_height(&flow(cr, &button_labels(r, &draft), &p.family, list.w)),
+                Control::BarModules => th + 12.0 + board_height(&self.config.bar),
+                Control::Calendars => th + 12.0 + calendars_height(&self.cals),
+                Control::WidgetStyles => th + 12.0 + widget_styles_height(list.w),
+                Control::BarStyles => th + 12.0 + bar_styles_height(list.w),
+                _ => th.max(36.0),
+            };
+            heights.push(ctl_h + 28.0);
+        }
+        let full = heights;
+        let heights: Vec<f64> = full.iter().zip(&open).map(|(h, o)| h * o).collect();
+        let (mut tops, content_h) = sl::stack(&mut sections, &heights, &open);
+        self.content_h = content_h;
+        if std::mem::take(&mut self.scroll_to_focus) {
+            let focused_row = match self.focus {
+                Some(Hit::Control(i)) | Some(Hit::Button(i, _)) | Some(Hit::Browse(i)) => Some(i),
+                _ => None,
+            };
+            if let Some(k) = focused_row.and_then(|f| visible.iter().position(|&i| i == f)) {
+                let top = tops[k];
+                self.scroll.set_max(self.content_h - list.h, style);
+                self.scroll.ensure_visible(top, heights[k], list.h);
+            }
+        }
+        self.scroll.set_max(self.content_h - list.h, style);
+        // On whole pixels: every row's picture is then at the same place within a pixel.
+        let scroll = (self.scroll.pos() * style.scale).round() / style.scale;
+        // Search results move to their new places, and new ones fade in.
+        let mut fade = vec![1.0; visible.len()];
+        if searching && style.time_scale().is_some() {
+            for (k, &i) in visible.iter().enumerate() {
+                let (y, a) = self.found.entry(i).or_insert_with(|| (SpringValue::new(tops[k] + 18.0), SpringValue::new(0.0)));
+                for (v, to) in [(&mut *y, tops[k]), (&mut *a, 1.0)] {
+                    if (v.target() - to).abs() > 1e-6 {
+                        v.set(to, SEARCH_SPRING, style);
+                    }
+                }
+                tops[k] = y.animated(0.2);
+                fade[k] = a.animated(0.004).clamp(0.0, 1.0);
+            }
+            for s in sections.iter_mut() {
+                let g = self.found_panels.entry(self.rows[visible[s.start]].tab).or_insert_with(|| [s.panel.y + 18.0, s.panel.h].map(SpringValue::new));
+                for (v, to) in g.iter_mut().zip([s.panel.y, s.panel.h]) {
+                    if (v.target() - to).abs() > 1e-6 {
+                        v.set(to, SEARCH_SPRING, style);
+                    }
+                }
+                (s.panel.y, s.panel.h) = (g[0].animated(0.2), g[1].animated(0.2).max(0.0));
+            }
+            self.found.retain(|i, _| visible.contains(i));
+            self.found_panels.retain(|t, _| visible.iter().any(|&i| self.rows[i].tab == *t));
+        }
+        // A row on its way out takes no input.
+        let leaving: Vec<bool> = visible.iter().map(|i| self.row_open[i].target() < 1.0).collect();
+        unsafe {
+            cairo_save(cr);
+            cairo_rectangle(cr, list.x - 4.0, list.y, list.w + 8.0, list.h);
+            cairo_clip(cr);
+        }
+        // The row under the pointer (the dropdown's own row while one is open).
+        self.row_rects = (0..visible.len()).filter(|&k| !leaving[k] && !matches!(self.rows[visible[k]].control, Control::Heading | Control::Note | Control::Preview(_))).map(|k| (visible[k], Rect { x: cells[k].x - 10.0, y: list.y - scroll + tops[k], w: cells[k].w + 20.0, h: heights[k] })).collect();
+        self.row_area = list;
+        self.row_hover = self.row_at(self.pointer.0, self.pointer.1, list);
+        let glow_at = self.row_hover.and_then(|i| self.row_rects.iter().find(|(k, _)| *k == i)).map(|(_, r)| *r);
+        let glow_a = self.glow_fade.level((), glow_at.is_some(), style);
+        if let Some(r) = glow_at {
+            let to = [r.x, r.y + scroll + 2.0, r.w, r.h - 4.0];
+            let g = self.row_glow.get_or_insert_with(|| to.map(crate::ui::SpringValue::new));
+            for (v, t) in g.iter_mut().zip(to) {
+                if (v.target() - t).abs() > 1e-6 {
+                    v.set(t, (0.26, 0.82), style);
+                }
+            }
+        } else if glow_a <= 0.0 {
+            self.row_glow = None;
+        }
+        let glow = self.row_glow.as_ref().map(|g| Rect { x: g[0].animated(0.2), y: g[1].animated(0.2) - scroll, w: g[2].animated(0.2), h: g[3].animated(0.2) });
+        // Tab change: the sections come in one after another, from the side the tab lies on.
+        let section_in: Vec<f64> = match style.time_scale() {
+            None => vec![1.0; sections.len()],
+            Some(k) => {
+                let due = (self.entered.elapsed().as_secs_f64() * k / SECTION_STEP) as usize + 1;
+                // While searching, sections come and go with the letters typed: no entrance.
+                let wanted = if searching { 0 } else { sections.len().min(SECTION_STEPS) };
+                while self.section_in.len() < due.min(wanted) {
+                    let mut v = crate::ui::SpringValue::new(0.0);
+                    v.set(1.0, (0.40, 0.80), style);
+                    self.section_in.push(v);
+                }
+                if self.section_in.len() < wanted {
+                    crate::ui::keep_animating();
+                }
+                (0..sections.len())
+                    .map(|n| if searching { 1.0 } else { self.section_in.get(n.min(SECTION_STEPS - 1)).map_or(0.0, |v| v.animated(0.002)) })
+                    .collect()
+            }
+        };
+        let mut open_section: Option<usize> = None;
+        let mut open_combo_anchor = None;
+        let mut bubble: Option<(f64, f64, String, f64)> = None;
+        let mut info_anchor: Option<(usize, Rect)> = None;
+        self.focus_order.clear();
+        self.board.chips.clear();
+        self.board.zones.clear();
+        self.pills.clear();
+        if visible.is_empty() {
+            let msg = if searching { format!("No settings match \u{201C}{}\u{201D}", self.search.text.trim()) } else { "Nothing to configure here".into() };
+            draw_in_box(cr, &msg, &TextStyle { family: &p.family, px: 14.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, list.x, list.y + 20.0, list.w, 24.0, Align::Center);
+        }
+        for (k, &i) in visible.iter().enumerate() {
+            match self.rows[i].control {
+                _ if leaving[k] => {}
+                Control::Buttons(btns) => self.focus_order.extend((0..btns.len()).map(|b| Hit::Button(i, b))),
+                Control::Pills { options, .. } => self.focus_order.extend((0..options(&self.config).len()).map(|b| Hit::Button(i, b))),
+                Control::Text { browse: true, .. } => self.focus_order.extend([Hit::Control(i), Hit::Browse(i)]),
+                Control::Calendars => self.focus_order.extend((0..self.cals.labels().len()).map(|b| Hit::Button(i, b))),
+                Control::WidgetStyles => self.focus_order.extend((0..styles::styles(selected_widget()).len()).map(|b| Hit::Button(i, b))),
+                Control::BarStyles => self.focus_order.extend((0..bar::STYLES.len()).map(|b| Hit::Button(i, b))),
+                Control::Heading | Control::Note | Control::Preview(_) | Control::BarModules => {}
+                _ => self.focus_order.push(Hit::Control(i)),
+            }
+            let h = full[k];
+            let y = list.y - scroll + tops[k];
+            let here = sections.iter().position(|s| s.end > k);
+            if here != open_section {
+                open_section = here;
+                if let Some(n) = here {
+                    let s = &sections[n];
+                    let panel = Rect { y: list.y - scroll + s.panel.y, ..s.panel };
+                    let moving = searching || (s.start..s.end).any(|k| open[k] < 0.999);
+                    let dy = 34.0 * self.enter_from * (1.0 - section_in[n]);
+                    if panel.y + dy < list.y + list.h && panel.y + panel.h + dy > list.y {
+                        let size = (panel.w.to_bits(), panel.h.to_bits());
+                        let panel_key = layers::key((look, size));
+                        if moving {
+                            draw_panel(cr, panel, style, &p);
+                        } else {
+                            // Panels of one size may sit at different fractions of a pixel.
+                            if !self.panel_layers.get(&size).is_some_and(|l| l.fresh(panel_key)) {
+                                if self.panel_layers.len() > 40 {
+                                    self.panel_layers.clear();
+                                }
+                                let l = Layer::render(None, cr, panel, style.scale, panel_key, |cr| draw_panel(cr, panel, style, &p));
+                                self.panel_layers.insert(size, l);
+                            }
+                            if let Some(l) = self.panel_layers.get(&size) {
+                                l.paint(cr, panel.x, panel.y + dy, section_in[n].clamp(0.0, 1.0));
+                            }
+                        }
+                        if let (Some(g), true) = (glow, glow_a > 0.0) {
+                            unsafe {
+                                cairo_save(cr);
+                                cairo_rectangle(cr, panel.x, panel.y, panel.w, panel.h);
+                                cairo_clip(cr);
+                            }
+                            fill_rounded_rect(cr, g.x, g.y, g.w, g.h, 12.0, (p.fg.0, p.fg.1, p.fg.2, 0.065 * glow_a));
+                            unsafe { cairo_restore(cr) };
+                        }
+                        if let Some(t) = s.title {
+                            section_title(cr, t, panel.x + sl::PAD, panel.y + 6.0, panel.w - 2.0 * sl::PAD, &p);
+                        }
+                    }
+                }
+            }
+            if y + heights[k] < list.y || y > list.y + list.h {
+                continue;
+            }
+            // Its place while its section is still entering (its targets are where it ends up).
+            let enter = here.map_or(1.0, |n| section_in[n]);
+            let (enter_dy, enter_a) = (34.0 * self.enter_from * (1.0 - enter), enter.clamp(0.0, 1.0));
+            let alpha = open[k].min(1.0) * fade[k] * enter_a;
+            let row_rect = Rect { x: cells[k].x - 12.0, y, w: cells[k].w + 24.0, h };
+            let key = self.row_key(i, look, row_rect, style);
+            if let (Some(l), Some(key)) = (self.row_layers.get(&i), key) {
+                if l.layer.fresh(key) && l.layer.drawn.elapsed().as_secs_f64() < ROW_LAYER_AGE + (i % 8) as f64 * 0.1 {
+                    paint_row(cr, &l.layer, row_rect, enter_dy, heights[k], alpha);
+                    if !leaving[k] {
+                        let d = y - l.y;
+                        let at = |r: &Rect| Rect { y: r.y + d, ..*r };
+                        self.hits.extend(l.hits.iter().map(|(h, r)| (*h, at(r))));
+                        self.control_rects.extend(l.control_rects.iter().map(|(n, r)| (*n, at(r))));
+                        self.pills.extend(l.pills.iter().map(|(a, b, r)| (*a, *b, at(r))));
+                        self.board.chips.extend(l.chips.iter().map(|c| Chip { rect: at(&c.rect), ..c.clone() }));
+                        self.board.zones.extend(l.zones.iter().map(|(z, r)| (*z, at(r))));
+                        if let Some(n) = l.segments {
+                            self.segments.insert(i, n);
+                        }
+                    }
+                    self.preview_drawn = self.preview_drawn.or(l.preview_drawn);
+                    continue;
+                }
+            }
+            let before = (self.hits.len(), self.control_rects.len(), self.pills.len(), self.board.chips.len(), self.board.zones.len());
+            let clock_before = self.preview_drawn.take();
+            let old = self.row_layers.remove(&i).map(|l| l.layer);
+            let layer = Layer::render(old, cr, row_rect, style.scale, key.unwrap_or(0), |cr| 'row: {
+            let pane_list = list;
+            let list = Rect { y: pane_list.y, h: pane_list.h, ..cells[k] };
+            let control_w = sl::control_w(list.w);
+            let text_w = list.w - control_w - 44.0;
+            if matches!(self.rows[i].control, Control::Heading) {
+                section_title(cr, self.rows[i].title, list.x, y + 4.0, list.w, &p);
+                break 'row;
+            }
+            if let Control::Preview(kind) = self.rows[i].control {
+                // The greeter's "mirror" is the lock screen's design.
+                let id = match kind {
+                    Kind::Greeter if draft.greeter_theme != "mirror" => &draft.greeter_theme,
+                    _ => &draft.lockscreen_theme,
+                };
+                self.previews.draw(cr, kind, Rect { x: list.x, y: y + 14.0, w: list.w, h: h - 28.0 }, &draft, &shown_theme(&draft, id), style, theme, &p);
+                break 'row;
+            }
+            if matches!(self.rows[i].control, Control::Note) {
+                wrapped(cr, &row_subtitle(&self.rows[i]), &TextStyle { family: &p.family, px: 11.5, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.55) }, list.w, Some((list.x, y + 14.0)));
+                break 'row;
+            }
+            let r = &self.rows[i];
+            let focused = self.focus_visible && matches!(self.focus, Some(Hit::Control(f) | Hit::Button(f, _) | Hit::Browse(f)) if f == i);
+            let lit = self.row_fade.level(i, self.row_hover == Some(i) || focused, style);
+            if let Some(v) = self.pulses.get(&i).map(|v| v.animated(0.004)).filter(|v| *v > 0.0) {
+                fill_rounded_rect(cr, row_rect.x + 2.0, y + 2.0, row_rect.w - 4.0, h - 4.0, 12.0, (p.accent.0, p.accent.1, p.accent.2, 0.20 * v));
+            }
+            // A lone title sits level with its control.
+            let ry = y + 14.0 + if wide(r) || row_status(r).is_some() { 0.0 } else { 8.0 };
+            let title_st = TextStyle { family: &title_fam, px: 15.0, bold: false, color: p.fg };
+            // Short lists are segments when they fit beside the title, its (i) and the reset button.
+            let segments = match &r.control {
+                Control::Combo { options, get, fonts: false, .. } => {
+                    let opts = options(&draft);
+                    let cur = get(&draft);
+                    let room = list.w - measure(cr, r.title, &title_st).0 - 86.0;
+                    let labels: Vec<String> = opts.iter().map(|(l, _)| l.clone()).collect();
+                    let sel = opts.iter().position(|(_, v)| *v == cur);
+                    let plain = opts.iter().all(|(_, v)| v != ADD_SOUND);
+                    sel.filter(|_| plain).and_then(|sel| sl::segment_widths(cr, &labels, &p.family, room).map(|w| (labels, w, sel)))
+                }
+                _ => None,
+            };
+            let control_w = segments.as_ref().map_or(control_w, |(_, w, _)| w.iter().sum());
+            let text_w = if segments.is_some() { list.w - control_w - 44.0 } else { text_w };
+            if let Some(m) = sl::match_range(r.title, &query) {
+                let x0 = list.x + measure(cr, &r.title[..m.start], &title_st).0;
+                let x1 = list.x + measure(cr, &r.title[..m.end], &title_st).0;
+                let right = (x1 + 2.0).min(list.x + text_w);
+                if right > x0 {
+                    fill_rounded_rect(cr, x0 - 2.0, ry - 1.0, right - x0 + 2.0, 22.0, 5.0, (p.accent.0, p.accent.1, p.accent.2, 0.32));
+                }
+            }
+            let (_, _, tw, _) = draw_in_box(cr, r.title, &title_st, list.x, ry, text_w, 20.0, Align::Start);
+            let mut after_title = list.x + tw.min(text_w - 6.0) + 8.0;
+            if !row_info(r).is_empty() {
+                // (i): the row's description, in a popover.
+                let ir = Rect { x: after_title, y: ry + 1.0, w: 18.0, h: 18.0 };
+                let open = self.info == Some(i);
+                let ih = self.hover_fade.level(Hit::Info(i), self.hover == Some(Hit::Info(i)) || open, style);
+                if ih > 0.0 {
+                    fill_rounded_rect(cr, ir.x, ir.y, ir.w, ir.h, 9.0, (p.fg.0, p.fg.1, p.fg.2, 0.14 * ih));
+                }
+                let seen = if open { 1.0 } else { lit };
+                stroke_rounded_rect(cr, ir.x + 0.5, ir.y + 0.5, ir.w - 1.0, ir.h - 1.0, 8.5, (p.fg.0, p.fg.1, p.fg.2, (0.35 + 0.35 * ih) * seen), 1.2);
+                draw_in_box(cr, "i", &TextStyle { family: &format!("{} Semi-Bold", p.family), px: 11.5, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, (0.6 + 0.4 * ih) * seen) }, ir.x, ir.y, ir.w, ir.h, Align::Center);
+                self.hits.push((Hit::Info(i), Rect { x: ir.x - 5.0, y: ir.y - 5.0, w: ir.w + 10.0, h: ir.h + 10.0 }));
+                if open {
+                    info_anchor = Some((i, ir));
+                }
+                after_title = ir.x + ir.w + 8.0;
+            }
+            let modified = r.control.value(&draft) != r.control.value(&self.baseline);
+            if modified {
+                // Changed-this-session marker after the title, and a revert button.
+                fill_rounded_rect(cr, after_title, ry + 7.0, 6.0, 6.0, 3.0, p.accent);
+                let rr = Rect { x: list.x + list.w - control_w - 36.0, y: y + h / 2.0 - 14.0, w: 28.0, h: 28.0 };
+                let rh = self.hover_fade.level(Hit::Reset(i), self.hover == Some(Hit::Reset(i)), style);
+                if rh > 0.0 {
+                    fill_rounded_rect(cr, rr.x, rr.y, rr.w, rr.h, 14.0, (p.fg.0, p.fg.1, p.fg.2, 0.15 * rh));
+                }
+                let a = (0.55 + 0.45 * rh) * lit;
+                draw_in_box(cr, "\u{21BA}", &TextStyle { family: &p.family, px: 16.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, a) }, rr.x, rr.y, rr.w, rr.h, Align::Center);
+                self.hits.push((Hit::Reset(i), rr));
+            }
+            if let Some(sub) = row_status(r) {
+                let sw = if wide(r) { list.w } else { text_w };
+                wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, sw, Some((list.x, ry + 24.0)));
+            }
+            let cx = list.x + list.w - control_w;
+            let mid = y + h / 2.0;
+            let hov = self.hover_fade.level(Hit::Control(i), self.hover == Some(Hit::Control(i)) || self.drag == Some(i), style).max(0.35 * lit);
+            match &r.control {
+                Control::Switch(get, _) => {
+                    let sr = Rect { x: list.x + list.w - 50.0, y: mid - 14.0, w: 50.0, h: 28.0 };
+                    let knob = self.knobs.settled_level(i, get(&draft), crate::ui::SPRING_KNOB, style);
+                    let held = self.press_fade.level(Hit::Control(i), self.pressed == Some(Hit::Control(i)), style);
+                    uikit::switch_pressed(cr, sr, knob, hov, held, &p);
+                    self.control_rects.push((i, sr));
+                }
+                Control::Slider { min, max, step, get, fmt, .. } => {
+                    // The knob and the number ease to a value set elsewhere (undo, reset, keys);
+                    // a drag is followed exactly.
+                    let to = get(&draft);
+                    let sv = self.slid.entry(i).or_insert_with(|| SpringValue::new(to));
+                    if self.drag == Some(i) {
+                        sv.snap(to);
+                    } else if (sv.target() - to).abs() > 1e-9 {
+                        sv.set(to, (0.34, 1.0), style);
+                    }
+                    let shown = sv.animated((max - min).abs() * 0.001);
+                    let v = if shown == to { to } else { (shown / step).round() * step };
+                    let label = fmt(v);
+                    draw_in_box(cr, &label, &TextStyle { family: &p.family, px: 12.0, bold: true, color: p.fg }, cx, mid - 9.0, 60.0, 18.0, Align::Start);
+                    let sr = Rect { x: cx + 66.0, y: mid - 12.0, w: control_w - 76.0, h: 24.0 };
+                    let held = self.press_fade.level(Hit::Control(i), self.drag == Some(i), style);
+                    uikit::slider(cr, sr, (shown - min) / (max - min), hov, held, &p);
+                    if held > 0.0 {
+                        bubble = Some((sr.x + sr.w * ((shown - min) / (max - min)).clamp(0.0, 1.0), sr.y, label, held));
+                    }
+                    self.control_rects.push((i, sr));
+                }
+                Control::Text { get, placeholder, browse, .. } => {
+                    let fw = if *browse { control_w - 46.0 } else { control_w };
+                    let tr = Rect { x: cx, y: mid - 18.0, w: fw, h: 36.0 };
+                    if *browse {
+                        let br = Rect { x: cx + fw + 8.0, y: mid - 18.0, w: 38.0, h: 36.0 };
+                        let busy = self.picking.is_some();
+                        let bh = self.hover_fade.level(Hit::Browse(i), self.hover == Some(Hit::Browse(i)), style);
+                        uikit::button(cr, br, "\u{2026}", ButtonKind::Outline, bh, !busy, &p);
+                        self.hits.push((Hit::Browse(i), br));
+                    }
+                    let (text, caret) = match &self.editing {
+                        Some((ei, q)) if *ei == i => (q.text.clone(), Some(q.caret())),
+                        _ => (get(&draft), None),
+                    };
+                    uikit::text_field(cr, tr, &text, placeholder, caret, hov, self.invalid == Some(i), &p);
+                    self.control_rects.push((i, tr));
+                }
+                Control::Combo { .. } if segments.is_some() => {
+                    let Some((labels, widths, sel)) = segments else { break 'row };
+                    let tr = Rect { x: cx, y: mid - 18.0, w: control_w, h: 36.0 };
+                    fill_rounded_rect(cr, tr.x, tr.y, tr.w, tr.h, 18.0, (p.accent.0, p.accent.1, p.accent.2, 0.10 + 0.04 * hov));
+                    // The pill springs to the chosen option, taking its width.
+                    let to = [widths[..sel].iter().sum::<f64>(), widths[sel]];
+                    let pill = self.segment_pills.entry(i).or_insert_with(|| to.map(SpringValue::new));
+                    for (v, t) in pill.iter_mut().zip(to) {
+                        if (v.target() - t).abs() > 1e-6 {
+                            v.set(t, crate::ui::SPRING_KNOB, style);
+                        }
+                    }
+                    let (px, pw) = (tr.x + pill[0].animated(0.2), pill[1].animated(0.2));
+                    let held = (0..widths.len()).fold(0.0, |a: f64, n| a.max(self.press_fade.level(Hit::Segment(i, n), self.pressed == Some(Hit::Segment(i, n)), style)));
+                    let inset = 3.0 + 1.5 * held;
+                    fill_rounded_rect(cr, px + inset, tr.y + inset, (pw - 2.0 * inset).max(0.0), tr.h - 2.0 * inset, 18.0 - inset, p.accent);
+                    let mut x = tr.x;
+                    for (n, (label, w)) in labels.iter().zip(&widths).enumerate() {
+                        let hit = Hit::Segment(i, n);
+                        let hv = self.hover_fade.level(hit, self.hover == Some(hit) && n != sel, style);
+                        if hv > 0.0 {
+                            fill_rounded_rect(cr, x + 3.0, tr.y + 3.0, w - 6.0, tr.h - 6.0, 15.0, (p.fg.0, p.fg.1, p.fg.2, 0.10 * hv));
+                        }
+                        let on = crate::ui::coverage(px, pw, x, *w);
+                        let color = crate::ui::mix((p.fg.0, p.fg.1, p.fg.2, 0.75 + 0.25 * hv), p.on_accent, on);
+                        draw_in_box(cr, label, &TextStyle { family: &p.family, px: 13.0, bold: n == sel, color }, x + 8.0, tr.y, w - 16.0, tr.h, Align::Center);
+                        self.hits.push((hit, Rect { x, w: *w, ..tr }));
+                        x += w;
+                    }
+                    self.segments.insert(i, labels.len());
+                    self.control_rects.push((i, tr));
+                }
+                Control::Combo { options, get, fonts, .. } => {
+                    let tr = Rect { x: cx, y: mid - 18.0, w: control_w, h: 36.0 };
+                    let cur = get(&draft);
+                    let opts = options(&draft);
+                    let label = opts.iter().find(|(_, v)| *v == cur).map(|(l, _)| l.clone()).unwrap_or_else(|| if cur.is_empty() { "—".into() } else { cur.clone() });
+                    let open = self.combo.as_ref().map(|(ci, _)| *ci == i).unwrap_or(false);
+                    let font = if *fonts && !cur.is_empty() { Some(cur.as_str()) } else { None };
+                    // A new label rolls in from below.
+                    let roll = self.rolls.entry(i).or_insert_with(|| (String::new(), label.clone(), SpringValue::new(1.0)));
+                    if roll.1 != label {
+                        roll.0 = std::mem::replace(&mut roll.1, label.clone());
+                        roll.2.snap(0.0);
+                        roll.2.set(1.0, (0.34, 0.85), style);
+                    }
+                    let t = roll.2.animated(0.004);
+                    uikit::combo(cr, tr, if t == 1.0 { &label } else { "" }, open, hov, &p, font);
+                    if t != 1.0 {
+                        unsafe {
+                            cairo_save(cr);
+                            cairo_rectangle(cr, tr.x, tr.y, tr.w, tr.h);
+                            cairo_clip(cr);
+                        }
+                        for (text, y, a) in [(&roll.0, -t, 1.0 - t), (&roll.1, 1.0 - t, t)] {
+                            let st = TextStyle { family: &p.family, px: 13.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, p.fg.3 * a.clamp(0.0, 1.0)) };
+                            draw_in_box(cr, text, &st, tr.x + 14.0, tr.y + y * tr.h * 0.7, tr.w - 40.0, tr.h, Align::Start);
+                        }
+                        unsafe { cairo_restore(cr) };
+                    }
+                    if open {
+                        open_combo_anchor = Some(tr);
+                    }
+                    self.control_rects.push((i, tr));
+                }
+                Control::Buttons(btns) => {
+                    let places = flow(cr, &button_labels(r, &draft), &p.family, list.w);
+                    let top = y + h - 14.0 - flow_height(&places);
+                    for (b, ((label, _, kind), pl)) in btns.iter().zip(&places).enumerate() {
+                        let br = Rect { x: list.x + pl.x, y: top + pl.y, w: pl.w, h: 34.0 };
+                        let bh = self.hover_fade.level(Hit::Button(i, b), self.hover == Some(Hit::Button(i, b)), style);
+                        let held = self.press_fade.level(Hit::Button(i, b), self.pressed == Some(Hit::Button(i, b)), style);
+                        uikit::button(cr, squash(br, held), label, *kind, bh, true, &p);
+                        self.hits.push((Hit::Button(i, b), br));
+                    }
+                }
+                Control::Pills { options, get, .. } => {
+                    let on = get(&self.config);
+                    let options = options(&self.config);
+                    let places = flow(cr, &button_labels(r, &draft), &p.family, list.w);
+                    let top = y + h - 14.0 - flow_height(&places);
+                    let dragged = self.pill_drag.as_ref().filter(|d| d.moved && d.row == i).map(|d| (d.b, d.pos));
+                    for (&b, pl) in pill_order(&options, &on).iter().zip(&places) {
+                        let (label, value) = (&options[b].0, &options[b].1);
+                        let br = Rect { x: list.x + pl.x, y: top + pl.y, w: pl.w, h: 34.0 };
+                        let bh = self.hover_fade.level(Hit::Button(i, b), self.hover == Some(Hit::Button(i, b)), style);
+                        let kind = if on.iter().any(|v| v == value) { ButtonKind::Primary } else { ButtonKind::Outline };
+                        // The dragged pill stays as a faint placeholder.
+                        let ghost = dragged.is_some_and(|(d, _)| d == b);
+                        if ghost {
+                            unsafe { cairo_push_group(cr) };
+                        }
+                        let held = self.press_fade.level(Hit::Button(i, b), self.pressed == Some(Hit::Button(i, b)), style);
+                        uikit::button(cr, squash(br, held), label, kind, bh, true, &p);
+                        if ghost {
+                            unsafe {
+                                cairo_pop_group_to_source(cr);
+                                cairo_paint_with_alpha(cr, 0.3);
+                            }
+                        }
+                        self.hits.push((Hit::Button(i, b), br));
+                        self.pills.push((i, b, br));
+                    }
+                    // Where the dragged pill would land.
+                    if let Some((d, pos)) = dragged {
+                        let others: Vec<Rect> = self.pills.iter().filter(|(row, k, _)| *row == i && *k != d).map(|(_, _, r)| *r).collect();
+                        let slot = pill_slot(&others, pos);
+                        let (mx, my) = match (others.get(slot), slot.checked_sub(1).and_then(|k| others.get(k))) {
+                            (Some(n), Some(prev)) if (prev.y - n.y).abs() < 1.0 => ((prev.x + prev.w + n.x) / 2.0, n.y),
+                            (Some(n), _) => (n.x - 5.0, n.y),
+                            (None, Some(prev)) => (prev.x + prev.w + 5.0, prev.y),
+                            (None, None) => (list.x, top),
+                        };
+                        fill_rounded_rect(cr, mx - 1.0, my, 2.0, 34.0, 1.0, p.accent);
+                    }
+                }
+                Control::BarModules => {
+                    let area = Rect { x: list.x, y: y + h - 14.0 - board_height(&draft.bar), w: list.w, h: board_height(&draft.bar) };
+                    draw_board(cr, area, &draft.bar, &mut self.board, &p);
+                }
+                Control::BarStyles => {
+                    let area = Rect { x: list.x, y: y + h - 14.0 - bar_styles_height(list.w), w: list.w, h: bar_styles_height(list.w) };
+                    self.draw_bar_styles(cr, area, i, &draft, style, theme, &p);
+                }
+                Control::WidgetStyles => {
+                    let area = Rect { x: list.x, y: y + h - 14.0 - widget_styles_height(list.w), w: list.w, h: widget_styles_height(list.w) };
+                    self.draw_widget_styles(cr, area, i, &draft, style, theme, &p);
+                }
+                Control::Calendars => {
+                    let labels = self.cals.labels();
+                    let mut top = y + h - 14.0 - calendars_height(&self.cals);
+                    let busy = self.cals.busy;
+                    if self.cals.shown {
+                        // One line per calendar: its name and Remove.
+                        for (k, feed) in self.cals.list.iter().enumerate() {
+                            let line = Rect { x: list.x, y: top, w: list.w, h: CAL_LINE_H };
+                            fill_rounded_rect(cr, line.x, line.y, line.w, line.h, 10.0, (p.fg.0, p.fg.1, p.fg.2, 0.06));
+                            let bw = 96.0;
+                            draw_in_box(cr, &feed.name, &TextStyle { family: &p.family, px: 13.0, bold: true, color: p.fg }, line.x + 14.0, line.y, line.w - bw - 34.0, line.h, Align::Start);
+                            let br = Rect { x: line.x + line.w - bw - 6.0, y: line.y + 5.0, w: bw, h: line.h - 10.0 };
+                            let hit = Hit::Button(i, 1 + k);
+                            let bh = self.hover_fade.level(hit, self.hover == Some(hit), style);
+                            uikit::button(cr, br, &labels[1 + k], ButtonKind::Danger, bh, !busy, &p);
+                            self.hits.push((hit, br));
+                            top += CAL_LINE_H + CAL_GAP;
+                        }
+                    }
+                    let (lw, _) = crate::desktop::text::measure(cr, &labels[0], &TextStyle { family: &p.family, px: 13.0, bold: true, color: p.fg });
+                    let br = Rect { x: list.x, y: top, w: (lw + 36.0).max(140.0), h: 34.0 };
+                    let hit = Hit::Button(i, crate::settings_calendars::MAIN);
+                    let bh = self.hover_fade.level(hit, self.hover == Some(hit), style);
+                    uikit::button(cr, br, &labels[0], ButtonKind::Primary, bh, !busy, &p);
+                    self.hits.push((hit, br));
+                }
+                Control::Heading | Control::Note | Control::Preview(_) => {}
+            }
+            let last = here.is_none_or(|n| k + 1 >= sections[n].end);
+            if !last {
+                fill_rounded_rect(cr, list.x, y + h - 0.5, list.w, 1.0, 0.0, hex_to_rgba(&theme.outline_variant, 0.18));
+            }
+            });
+            paint_row(cr, &layer, row_rect, enter_dy, heights[k], alpha);
+            let drawn_clock = self.preview_drawn;
+            self.preview_drawn = clock_before.or(drawn_clock);
+            if leaving[k] {
+                self.hits.truncate(before.0);
+                self.control_rects.truncate(before.1);
+                self.pills.truncate(before.2);
+                self.board.chips.truncate(before.3);
+                self.board.zones.truncate(before.4);
+            }
+            self.row_layers.insert(
+                i,
+                RowLayer {
+                    layer,
+                    y,
+                    hits: self.hits[before.0..].to_vec(),
+                    control_rects: self.control_rects[before.1..].to_vec(),
+                    pills: self.pills[before.2..].to_vec(),
+                    chips: self.board.chips[before.3..].to_vec(),
+                    zones: self.board.zones[before.4..].to_vec(),
+                    segments: self.segments.get(&i).copied(),
+                    preview_drawn: drawn_clock,
+                },
+            );
+        }
+        if self.row_layers.len() > ROW_LAYERS {
+            self.row_layers.retain(|i, _| visible.contains(i));
+        }
+        if let (true, Some(f)) = (self.focus_visible && !self.search_focus, self.focus) {
+            let rect = match f {
+                Hit::Control(i) => self.control_rects.iter().find(|(k, _)| *k == i).map(|(_, r)| *r),
+                h => self.hits.iter().find(|(k, _)| *k == h).map(|(_, r)| *r),
+            };
+            if let Some(r) = rect {
+                // The ring glides between controls (in content coordinates, so it scrolls along).
+                let (gx, gw) = self.focus_glide.0.to(r.x, r.w, style);
+                let (gy, gh) = self.focus_glide.1.to(r.y + scroll, r.h, style);
+                let r = Rect { x: gx, y: gy - scroll, w: gw, h: gh };
+                let rad = if matches!(f, Hit::Control(i) if matches!(self.rows[i].control, Control::Switch(..) | Control::Slider { .. })) { (r.h + 6.0) / 2.0 } else { 20.0 };
+                stroke_rounded_rect(cr, r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, rad.min((r.h + 6.0) / 2.0), p.accent, 2.0);
+            }
+        } else {
+            self.focus_glide.0.reset();
+            self.focus_glide.1.reset();
+        }
+        unsafe { cairo_restore(cr) };
+        if self.content_h > list.h {
+            let thumb_h = (list.h * list.h / self.content_h).max(30.0);
+            let tyy = list.y + (list.h - thumb_h) * (scroll / (self.content_h - list.h)).clamp(0.0, 1.0);
+            fill_rounded_rect(cr, pane.x + pane.w - 9.0, tyy, 3.0, thumb_h, 1.5, (p.fg.0, p.fg.1, p.fg.2, 0.3));
+        }
+        // Clip control hit rects to the visible list.
+        self.control_rects.retain(|(_, r)| r.y + r.h > list.y && r.y < list.y + list.h);
+        self.hits.retain(|(h, r)| !matches!(h, Hit::Button(..) | Hit::Reset(_) | Hit::Browse(_) | Hit::Segment(..) | Hit::Info(_)) || (r.y + r.h > list.y && r.y < list.y + list.h));
+
+        draw_dragged_chip(cr, &self.board, &p);
+        if let Some(d) = self.pill_drag.as_ref().filter(|d| d.moved) {
+            if let Control::Pills { options, .. } = self.rows[d.row].control {
+                let r = Rect { x: d.pos.0 - d.offset.0, y: d.pos.1 - d.offset.1, w: d.size.0, h: d.size.1 };
+                if let Some((label, _)) = options(&self.config).get(d.b) {
+                    uikit::button(cr, r, label, ButtonKind::Primary, 1.0, true, &p);
+                }
+            }
+        }
+
+        // The value over a slider being dragged.
+        if let Some((x, y, label, t)) = bubble {
+            let st = TextStyle { family: &p.family, px: 12.0, bold: true, color: (p.on_accent.0, p.on_accent.1, p.on_accent.2, t.min(1.0)) };
+            let w = (measure(cr, &label, &st).0 + 22.0).max(44.0);
+            let (by, h) = (y - 26.0 - 6.0 * t, 26.0);
+            fill_rounded_rect(cr, x - w / 2.0, by, w, h, h / 2.0, (p.accent.0, p.accent.1, p.accent.2, t.min(1.0)));
+            draw_in_box(cr, &label, &st, x - w / 2.0, by, w, h, Align::Center);
+        }
+
+        // The open (i) popover: the row's description, below the button (above when it would not
+        // fit), inside the settings pane.
+        self.info_rect = None;
+        if let Some((i, ir)) = info_anchor {
+            let text = row_info(&self.rows[i]);
+            let st = TextStyle { family: &p.family, px: 12.5, bold: false, color: p.fg };
+            let w = (list.w * 0.8).min(440.0);
+            let th = wrapped(cr, text, &st, w - 28.0, None);
+            let h = th + 24.0;
+            let x = (ir.x - 14.0).clamp(list.x, (list.x + list.w - w).max(list.x));
+            let below = ir.y + ir.h + 8.0;
+            let y = if below + h <= list.y + list.h || ir.y - 8.0 - h < list.y { below } else { ir.y - 8.0 - h };
+            let bg = (p.card.0, p.card.1, p.card.2, 0.98);
+            drop_shadow(cr, x, y, w, h, 12.0, 14.0, 4.0, 0.45);
+            fill_rounded_rect(cr, x, y, w, h, 12.0, bg);
+            stroke_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 12.0, p.outline, 1.0);
+            wrapped(cr, text, &st, w - 28.0, Some((x + 14.0, y + 12.0)));
+            self.info_rect = Some(Rect { x, y, w, h });
+        } else if self.info.is_some() {
+            // Its row scrolled out of view or was hidden.
+            self.info = None;
+        }
+
+        // Open dropdown on top of everything else in the card.
+        if self.combo.is_none() {
+            self.combo_drawn = None;
+        }
+        if let (Some(anchor), Some((ci, dd))) = (open_combo_anchor, self.combo.as_mut()) {
+            if let Control::Combo { options, get, fonts, .. } = &self.rows[*ci].control {
+                let opts = options(&draft);
+                let labels: Vec<String> = opts.iter().map(|(l, _)| l.clone()).collect();
+                let cur = get(&draft);
+                let sel = opts.iter().position(|(_, v)| *v == cur);
+                // It springs open from its field.
+                if self.combo_drawn != Some(*ci) {
+                    self.combo_drawn = Some(*ci);
+                    self.combo_in.snap(0.0);
+                    self.combo_in.set(1.0, (0.28, 0.78), style);
+                }
+                let t = self.combo_in.animated(0.004);
+                if t == 1.0 {
+                    dd.draw(cr, anchor, card, &labels, sel, *fonts, &p);
+                } else {
+                    let (ay, s) = (anchor.y + anchor.h / 2.0, 0.6 + 0.4 * t);
+                    unsafe {
+                        cairo_save(cr);
+                        cairo_push_group(cr);
+                        cairo_translate(cr, 0.0, ay * (1.0 - s));
+                        cairo_scale(cr, 1.0, s);
+                        dd.draw(cr, anchor, card, &labels, sel, *fonts, &p);
+                        cairo_pop_group_to_source(cr);
+                        cairo_paint_with_alpha(cr, (1.6 * t).clamp(0.0, 1.0));
+                        cairo_restore(cr);
+                    }
+                }
+            }
+        }
+
+    }
+
+    /// Search and the tabs; also notices a tab change and starts what enters with it.
+    fn draw_sidebar(&mut self, cr: *mut Cairo, card: Rect, style: &Style, theme: &Theme, p: &Palette) {
         // ── Sidebar: search + tabs ──
         let sx = card.x + MARGIN;
         let sy = card.y + MARGIN;
@@ -1835,9 +2759,9 @@ impl SettingsView {
         draw_in_box(cr, "\u{2315}", &TextStyle { family: &p.family, px: 15.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.5) }, search.x + 12.0, search.y, 16.0, search.h, Align::Start);
         let caret = self.search_focus.then(|| self.search.caret());
         if self.search.text.is_empty() && !self.search_focus {
-            uikit::caret_text(cr, "Search", None, &search_style(&p, (p.fg.0, p.fg.1, p.fg.2, 0.5)), search.x + 34.0, search.y, search.w - 46.0, search.h, p.accent);
+            uikit::caret_text(cr, "Search", None, &search_style(p, (p.fg.0, p.fg.1, p.fg.2, 0.5)), search.x + 34.0, search.y, search.w - 46.0, search.h, p.accent);
         } else {
-            uikit::caret_text(cr, &self.search.text, caret, &search_style(&p, p.fg), search.x + 34.0, search.y, search.w - 46.0, search.h, p.accent);
+            uikit::caret_text(cr, &self.search.text, caret, &search_style(p, p.fg), search.x + 34.0, search.y, search.w - 46.0, search.h, p.accent);
         }
         self.search_rect = search;
         self.hits.push((Hit::Search, search));
@@ -1939,491 +2863,6 @@ impl SettingsView {
             let thumb_y = area.y + (area.h - thumb_h) * (tab_off / (tabs_h - area.h)).clamp(0.0, 1.0);
             fill_rounded_rect(cr, area.x + area.w - 2.0, thumb_y, 3.0, thumb_h, 1.5, (p.fg.0, p.fg.1, p.fg.2, 0.3));
         }
-        // ── Content pane ──
-        let pane = Rect { x: sx + SIDEBAR_W + MARGIN, y: sy, w: card.w - 3.0 * MARGIN - SIDEBAR_W, h: card.h - 2.0 * MARGIN };
-        self.pane = pane;
-        fill_rounded_rect(cr, pane.x, pane.y, pane.w, pane.h, style.radius, (0.0, 0.0, 0.0, 0.25));
-        let ov = hex_to_rgba(&theme.outline_variant, 0.45);
-        stroke_rounded_rect(cr, pane.x + 0.5, pane.y + 0.5, pane.w - 1.0, pane.h - 1.0, style.radius, ov, 1.0);
-
-        let ix = pane.x + PANE_PAD;
-        let iw = pane.w - 2.0 * PANE_PAD;
-        let hy = pane.y + PANE_PAD;
-        let head = self.head_in.animated(0.002);
-        let title = if searching { format!("Results for \u{201C}{}\u{201D}", self.search.text.trim()) } else { TABS[self.tab].to_string() };
-        let summary = if searching { "From every tab".to_string() } else { sl::summary(self.tab, &self.config) };
-        let tile = Rect { x: ix, y: hy, w: HEAD_H, h: HEAD_H };
-        fill_rounded_rect_gradient(cr, tile.x, tile.y, tile.w, tile.h, 16.0, (p.accent.0, p.accent.1, p.accent.2, 0.30), (p.accent.0, p.accent.1, p.accent.2, 0.12), 0.0, 1.0);
-        stroke_rounded_rect(cr, tile.x + 0.5, tile.y + 0.5, tile.w - 1.0, tile.h - 1.0, 15.5, (p.accent.0, p.accent.1, p.accent.2, 0.35), 1.0);
-        let isz = 28.0 * (0.55 + 0.45 * if searching { 1.0 } else { head });
-        let shade = if searching { 1.0 } else { head.clamp(0.0, 1.0) };
-        sl::icon(cr, if searching { 8 } else { self.tab }, tile.x + (tile.w - isz) / 2.0, tile.y + (tile.h - isz) / 2.0, isz, (p.accent.0, p.accent.1, p.accent.2, shade));
-        let tx = ix + HEAD_H + 16.0 + if searching { 0.0 } else { 14.0 * (1.0 - head) };
-        draw_in_box(cr, &title, &TextStyle { family: &format!("{} Semi-Bold", p.family), px: 24.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, p.fg.3 * shade) }, tx, hy + 1.0, iw - HEAD_H - 70.0, 30.0, Align::Start);
-        draw_in_box(cr, &summary, &TextStyle { family: &p.family, px: 13.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6 * shade) }, tx, hy + 31.0, iw - HEAD_H - 70.0, 20.0, Align::Start);
-        let close = Rect { x: ix + iw - 32.0, y: hy, w: 32.0, h: 32.0 };
-        let ch = self.hover_fade.level(Hit::Close, self.hover == Some(Hit::Close), style);
-        fill_rounded_rect(cr, close.x, close.y, 32.0, 32.0, 16.0, (p.error.0, p.error.1, p.error.2, 0.8 * ch));
-        if ch < 1.0 {
-            stroke_rounded_rect(cr, close.x + 0.5, close.y + 0.5, 31.0, 31.0, 16.0, (p.outline.0, p.outline.1, p.outline.2, p.outline.3 * (1.0 - ch)), 1.0);
-        }
-        draw_in_box(cr, "\u{2715}", &TextStyle { family: &p.family, px: 14.0, bold: false, color: crate::ui::mix(p.fg, (1.0, 1.0, 1.0, 1.0), ch) }, close.x, close.y, 32.0, 32.0, Align::Center);
-        self.hits.push((Hit::Close, close));
-        let sep_y = hy + HEAD_H + 14.0;
-        fill_rounded_rect(cr, ix, sep_y, iw, 1.0, 0.0, hex_to_rgba(&theme.outline_variant, 0.3));
-
-        // Footer
-        let footer_y = pane.y + pane.h - PANE_PAD - 36.0;
-        fill_rounded_rect(cr, ix, footer_y - 17.0, iw, 1.0, 0.0, hex_to_rgba(&theme.outline_variant, 0.3));
-        let redo = Rect { x: ix + iw - 110.0, y: footer_y, w: 110.0, h: 36.0 };
-        let undo = Rect { x: redo.x - 120.0, y: footer_y, w: 110.0, h: 36.0 };
-        let (hu, hr) = (self.hover_fade.level(Hit::Undo, self.hover == Some(Hit::Undo), style), self.hover_fade.level(Hit::Redo, self.hover == Some(Hit::Redo), style));
-        uikit::button(cr, undo, "Undo", ButtonKind::Outline, hu, !self.undo.is_empty(), &p);
-        uikit::button(cr, redo, "Redo", ButtonKind::Outline, hr, !self.redo.is_empty(), &p);
-        self.hits.push((Hit::Undo, undo));
-        self.hits.push((Hit::Redo, redo));
-        let msg = match &self.message {
-            Some((m, ok)) => Some((m.clone(), *ok)),
-            None => Some(("Changes apply instantly".to_string(), true)),
-        };
-        if let Some((m, ok)) = msg {
-            let c = if ok { (p.fg.0, p.fg.1, p.fg.2, 0.6) } else { p.error };
-            draw_in_box(cr, &m, &TextStyle { family: &p.family, px: 13.0, bold: false, color: c }, ix, footer_y, undo.x - ix - 12.0, 36.0, Align::Start);
-        }
-
-        // ── Rows (scrolling) ──
-        let list = Rect { x: ix, y: sep_y + 17.0, w: iw, h: footer_y - 17.0 - 16.0 - (sep_y + 17.0) };
-        let title_fam = format!("{} Medium", p.family);
-        let draft = self.config.clone();
-        let visible = self.shown_rows();
-        let heading = |i: usize| matches!(self.rows[i].control, Control::Heading);
-        let wide = |r: &Row| matches!(r.control, Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles);
-        // Sections: from each heading on; while searching, each tab's results.
-        let mut sections: Vec<sl::Section> = Vec::new();
-        for (k, &i) in visible.iter().enumerate() {
-            let starts = k == 0 || if searching { self.rows[visible[k - 1]].tab != self.rows[i].tab } else { heading(i) };
-            if starts {
-                let tab = self.rows[i].tab;
-                let weight = self.rows[i + 1..].iter().filter(|r| r.tab == tab).take_while(|r| !matches!(r.control, Control::Heading)).count();
-                sections.push(sl::Section { start: k, end: k, wide: false, weight, title: searching.then(|| TABS[tab]), panel: Rect::default() });
-            }
-            if let Some(s) = sections.last_mut() {
-                s.end = k + 1;
-                s.wide |= wide(&self.rows[i]) && !matches!(self.rows[i].control, Control::Buttons(_));
-            }
-        }
-        sl::columns(&mut sections, list, searching);
-        // Each row's cell: inside its section's panel.
-        let cells: Vec<Rect> = sections.iter().flat_map(|s| (s.start..s.end).map(|_| Rect { x: s.panel.x + sl::PAD, w: s.panel.w - 2.0 * sl::PAD, ..list })).collect();
-        // Measure
-        let mut heights = Vec::with_capacity(visible.len());
-        for (k, &i) in visible.iter().enumerate() {
-            let r = &self.rows[i];
-            let list = cells[k];
-            // Room between text and control for the reset button.
-            let text_w = list.w - sl::control_w(list.w) - 44.0;
-            if matches!(r.control, Control::Heading) {
-                heights.push(sl::TITLE_H);
-                continue;
-            }
-            if matches!(r.control, Control::Note) {
-                heights.push(wrapped(cr, &row_subtitle(r), &TextStyle { family: &p.family, px: 11.5, bold: false, color: p.fg }, list.w, None) + 28.0);
-                continue;
-            }
-            let status = row_status(r);
-            let th = 20.0 + match &status {
-                Some(sub) => 4.0 + wrapped(cr, sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: p.fg }, if wide(r) { list.w } else { text_w }, None),
-                None => 0.0,
-            };
-            let ctl_h = match r.control {
-                Control::Buttons(_) | Control::Pills { .. } => th + 12.0 + flow_height(&flow(cr, &button_labels(r, &draft), &p.family, list.w)),
-                Control::BarModules => th + 12.0 + board_height(&self.config.bar),
-                Control::Calendars => th + 12.0 + calendars_height(&self.cals),
-                Control::WidgetStyles => th + 12.0 + widget_styles_height(list.w),
-                Control::BarStyles => th + 12.0 + bar_styles_height(list.w),
-                _ => th.max(36.0),
-            };
-            heights.push(ctl_h + 28.0);
-        }
-        let (tops, content_h) = sl::stack(&mut sections, &heights);
-        self.content_h = content_h;
-        if std::mem::take(&mut self.scroll_to_focus) {
-            let focused_row = match self.focus {
-                Some(Hit::Control(i)) | Some(Hit::Button(i, _)) | Some(Hit::Browse(i)) => Some(i),
-                _ => None,
-            };
-            if let Some(k) = focused_row.and_then(|f| visible.iter().position(|&i| i == f)) {
-                let top = tops[k];
-                self.scroll.set_max(self.content_h - list.h, style);
-                self.scroll.ensure_visible(top, heights[k], list.h);
-            }
-        }
-        self.scroll.set_max(self.content_h - list.h, style);
-        let scroll = self.scroll.pos();
-        unsafe {
-            cairo_save(cr);
-            cairo_rectangle(cr, list.x - 4.0, list.y, list.w + 8.0, list.h);
-            cairo_clip(cr);
-        }
-        // The row under the pointer (the dropdown's own row while one is open).
-        self.row_rects = (0..visible.len()).filter(|&k| !matches!(self.rows[visible[k]].control, Control::Heading | Control::Note)).map(|k| (visible[k], Rect { x: cells[k].x - 10.0, y: list.y - scroll + tops[k], w: cells[k].w + 20.0, h: heights[k] })).collect();
-        self.row_area = list;
-        self.row_hover = self.row_at(self.pointer.0, self.pointer.1, list);
-        let glow_at = self.row_hover.and_then(|i| self.row_rects.iter().find(|(k, _)| *k == i)).map(|(_, r)| *r);
-        let glow_a = self.glow_fade.level((), glow_at.is_some(), style);
-        if let Some(r) = glow_at {
-            let to = [r.x, r.y + scroll + 2.0, r.w, r.h - 4.0];
-            let g = self.row_glow.get_or_insert_with(|| to.map(crate::ui::SpringValue::new));
-            for (v, t) in g.iter_mut().zip(to) {
-                if (v.target() - t).abs() > 1e-6 {
-                    v.set(t, (0.26, 0.82), style);
-                }
-            }
-        } else if glow_a <= 0.0 {
-            self.row_glow = None;
-        }
-        let glow = self.row_glow.as_ref().map(|g| Rect { x: g[0].animated(0.2), y: g[1].animated(0.2) - scroll, w: g[2].animated(0.2), h: g[3].animated(0.2) });
-        // Tab change: the sections come in one after another, from the side the tab lies on.
-        let section_in: Vec<f64> = match style.time_scale() {
-            None => vec![1.0; sections.len()],
-            Some(k) => {
-                let due = (self.entered.elapsed().as_secs_f64() * k / SECTION_STEP) as usize + 1;
-                // While searching, sections come and go with the letters typed: no entrance.
-                let wanted = if searching { 0 } else { sections.len().min(SECTION_STEPS) };
-                while self.section_in.len() < due.min(wanted) {
-                    let mut v = crate::ui::SpringValue::new(0.0);
-                    v.set(1.0, (0.40, 0.80), style);
-                    self.section_in.push(v);
-                }
-                if self.section_in.len() < wanted {
-                    crate::ui::keep_animating();
-                }
-                (0..sections.len())
-                    .map(|n| if searching { 1.0 } else { self.section_in.get(n.min(SECTION_STEPS - 1)).map_or(0.0, |v| v.animated(0.002)) })
-                    .collect()
-            }
-        };
-        let mut open_section: Option<usize> = None;
-        let mut open_combo_anchor = None;
-        let mut info_anchor: Option<(usize, Rect)> = None;
-        self.focus_order.clear();
-        self.board.chips.clear();
-        self.board.zones.clear();
-        self.pills.clear();
-        if visible.is_empty() {
-            let msg = if searching { format!("No settings match \u{201C}{}\u{201D}", self.search.text.trim()) } else { "Nothing to configure here".into() };
-            draw_in_box(cr, &msg, &TextStyle { family: &p.family, px: 14.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, list.x, list.y + 20.0, list.w, 24.0, Align::Center);
-        }
-        for (k, &i) in visible.iter().enumerate() {
-            match self.rows[i].control {
-                Control::Buttons(btns) => self.focus_order.extend((0..btns.len()).map(|b| Hit::Button(i, b))),
-                Control::Pills { options, .. } => self.focus_order.extend((0..options(&self.config).len()).map(|b| Hit::Button(i, b))),
-                Control::Text { browse: true, .. } => self.focus_order.extend([Hit::Control(i), Hit::Browse(i)]),
-                Control::Calendars => self.focus_order.extend((0..self.cals.labels().len()).map(|b| Hit::Button(i, b))),
-                Control::WidgetStyles => self.focus_order.extend((0..styles::styles(selected_widget()).len()).map(|b| Hit::Button(i, b))),
-                Control::BarStyles => self.focus_order.extend((0..bar::STYLES.len()).map(|b| Hit::Button(i, b))),
-                Control::Heading | Control::Note | Control::BarModules => {}
-                _ => self.focus_order.push(Hit::Control(i)),
-            }
-            let h = heights[k];
-            let y = list.y - scroll + tops[k];
-            let here = sections.iter().position(|s| s.end > k);
-            if here != open_section {
-                if let Some(n) = open_section {
-                    end_section(cr, section_in[n]);
-                }
-                open_section = here;
-                if let Some(n) = here {
-                    let s = &sections[n];
-                    let panel = Rect { y: list.y - scroll + s.panel.y, ..s.panel };
-                    begin_section(cr, panel, section_in[n], self.enter_from);
-                    draw_panel(cr, panel, style, &p);
-                    if let (Some(g), true) = (glow, glow_a > 0.0) {
-                        unsafe {
-                            cairo_save(cr);
-                            cairo_rectangle(cr, panel.x, panel.y, panel.w, panel.h);
-                            cairo_clip(cr);
-                        }
-                        fill_rounded_rect(cr, g.x, g.y, g.w, g.h, 12.0, (p.fg.0, p.fg.1, p.fg.2, 0.065 * glow_a));
-                        unsafe { cairo_restore(cr) };
-                    }
-                    if let Some(t) = s.title {
-                        section_title(cr, t, panel.x + sl::PAD, panel.y + 6.0, panel.w - 2.0 * sl::PAD, &p);
-                    }
-                }
-            }
-            if y + h < list.y || y > list.y + list.h {
-                continue;
-            }
-            let pane_list = list;
-            let list = Rect { y: pane_list.y, h: pane_list.h, ..cells[k] };
-            let control_w = sl::control_w(list.w);
-            let text_w = list.w - control_w - 44.0;
-            if matches!(self.rows[i].control, Control::Heading) {
-                section_title(cr, self.rows[i].title, list.x, y + 4.0, list.w, &p);
-                continue;
-            }
-            if matches!(self.rows[i].control, Control::Note) {
-                wrapped(cr, &row_subtitle(&self.rows[i]), &TextStyle { family: &p.family, px: 11.5, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.55) }, list.w, Some((list.x, y + 14.0)));
-                continue;
-            }
-            let r = &self.rows[i];
-            let focused = self.focus_visible && matches!(self.focus, Some(Hit::Control(f) | Hit::Button(f, _) | Hit::Browse(f)) if f == i);
-            let lit = self.row_fade.level(i, self.row_hover == Some(i) || focused, style);
-            // A lone title sits level with its control.
-            let ry = y + 14.0 + if wide(r) || row_status(r).is_some() { 0.0 } else { 8.0 };
-            let (_, _, tw, _) = draw_in_box(cr, r.title, &TextStyle { family: &title_fam, px: 15.0, bold: false, color: p.fg }, list.x, ry, text_w, 20.0, Align::Start);
-            let mut after_title = list.x + tw.min(text_w - 6.0) + 8.0;
-            if !row_info(r).is_empty() {
-                // (i): the row's description, in a popover.
-                let ir = Rect { x: after_title, y: ry + 1.0, w: 18.0, h: 18.0 };
-                let open = self.info == Some(i);
-                let ih = self.hover_fade.level(Hit::Info(i), self.hover == Some(Hit::Info(i)) || open, style);
-                if ih > 0.0 {
-                    fill_rounded_rect(cr, ir.x, ir.y, ir.w, ir.h, 9.0, (p.fg.0, p.fg.1, p.fg.2, 0.14 * ih));
-                }
-                let seen = if open { 1.0 } else { lit };
-                stroke_rounded_rect(cr, ir.x + 0.5, ir.y + 0.5, ir.w - 1.0, ir.h - 1.0, 8.5, (p.fg.0, p.fg.1, p.fg.2, (0.35 + 0.35 * ih) * seen), 1.2);
-                draw_in_box(cr, "i", &TextStyle { family: &format!("{} Semi-Bold", p.family), px: 11.5, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, (0.6 + 0.4 * ih) * seen) }, ir.x, ir.y, ir.w, ir.h, Align::Center);
-                self.hits.push((Hit::Info(i), Rect { x: ir.x - 5.0, y: ir.y - 5.0, w: ir.w + 10.0, h: ir.h + 10.0 }));
-                if open {
-                    info_anchor = Some((i, ir));
-                }
-                after_title = ir.x + ir.w + 8.0;
-            }
-            let modified = r.control.value(&draft) != r.control.value(&self.baseline);
-            if modified {
-                // Changed-this-session marker after the title, and a revert button.
-                fill_rounded_rect(cr, after_title, ry + 7.0, 6.0, 6.0, 3.0, p.accent);
-                let rr = Rect { x: list.x + list.w - control_w - 36.0, y: y + h / 2.0 - 14.0, w: 28.0, h: 28.0 };
-                let rh = self.hover_fade.level(Hit::Reset(i), self.hover == Some(Hit::Reset(i)), style);
-                if rh > 0.0 {
-                    fill_rounded_rect(cr, rr.x, rr.y, rr.w, rr.h, 14.0, (p.fg.0, p.fg.1, p.fg.2, 0.15 * rh));
-                }
-                let a = (0.55 + 0.45 * rh) * lit;
-                draw_in_box(cr, "\u{21BA}", &TextStyle { family: &p.family, px: 16.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, a) }, rr.x, rr.y, rr.w, rr.h, Align::Center);
-                self.hits.push((Hit::Reset(i), rr));
-            }
-            if let Some(sub) = row_status(r) {
-                let sw = if wide(r) { list.w } else { text_w };
-                wrapped(cr, &sub, &TextStyle { family: &p.family, px: 12.0, bold: false, color: (p.fg.0, p.fg.1, p.fg.2, 0.6) }, sw, Some((list.x, ry + 24.0)));
-            }
-            let cx = list.x + list.w - control_w;
-            let mid = y + h / 2.0;
-            let hov = self.hover_fade.level(Hit::Control(i), self.hover == Some(Hit::Control(i)) || self.drag == Some(i), style).max(0.35 * lit);
-            match &r.control {
-                Control::Switch(get, _) => {
-                    let sr = Rect { x: list.x + list.w - 50.0, y: mid - 14.0, w: 50.0, h: 28.0 };
-                    let knob = self.knobs.settled_level(i, get(&draft), crate::ui::SPRING_KNOB, style);
-                    uikit::switch(cr, sr, knob, hov, &p);
-                    self.control_rects.push((i, sr));
-                }
-                Control::Slider { min, max, get, fmt, .. } => {
-                    let v = get(&draft);
-                    let label = fmt(v);
-                    draw_in_box(cr, &label, &TextStyle { family: &p.family, px: 12.0, bold: true, color: p.fg }, cx, mid - 9.0, 60.0, 18.0, Align::Start);
-                    let sr = Rect { x: cx + 66.0, y: mid - 12.0, w: control_w - 76.0, h: 24.0 };
-                    uikit::slider(cr, sr, (v - min) / (max - min), hov, &p);
-                    self.control_rects.push((i, sr));
-                }
-                Control::Text { get, placeholder, browse, .. } => {
-                    let fw = if *browse { control_w - 46.0 } else { control_w };
-                    let tr = Rect { x: cx, y: mid - 18.0, w: fw, h: 36.0 };
-                    if *browse {
-                        let br = Rect { x: cx + fw + 8.0, y: mid - 18.0, w: 38.0, h: 36.0 };
-                        let busy = self.picking.is_some();
-                        let bh = self.hover_fade.level(Hit::Browse(i), self.hover == Some(Hit::Browse(i)), style);
-                        uikit::button(cr, br, "\u{2026}", ButtonKind::Outline, bh, !busy, &p);
-                        self.hits.push((Hit::Browse(i), br));
-                    }
-                    let (text, caret) = match &self.editing {
-                        Some((ei, q)) if *ei == i => (q.text.clone(), Some(q.caret())),
-                        _ => (get(&draft), None),
-                    };
-                    uikit::text_field(cr, tr, &text, placeholder, caret, hov, self.invalid == Some(i), &p);
-                    self.control_rects.push((i, tr));
-                }
-                Control::Combo { options, get, fonts, .. } => {
-                    let tr = Rect { x: cx, y: mid - 18.0, w: control_w, h: 36.0 };
-                    let cur = get(&draft);
-                    let opts = options(&draft);
-                    let label = opts.iter().find(|(_, v)| *v == cur).map(|(l, _)| l.clone()).unwrap_or_else(|| if cur.is_empty() { "—".into() } else { cur.clone() });
-                    let open = self.combo.as_ref().map(|(ci, _)| *ci == i).unwrap_or(false);
-                    let font = if *fonts && !cur.is_empty() { Some(cur.as_str()) } else { None };
-                    uikit::combo(cr, tr, &label, open, hov, &p, font);
-                    if open {
-                        open_combo_anchor = Some(tr);
-                    }
-                    self.control_rects.push((i, tr));
-                }
-                Control::Buttons(btns) => {
-                    let places = flow(cr, &button_labels(r, &draft), &p.family, list.w);
-                    let top = y + h - 14.0 - flow_height(&places);
-                    for (b, ((label, _, kind), pl)) in btns.iter().zip(&places).enumerate() {
-                        let br = Rect { x: list.x + pl.x, y: top + pl.y, w: pl.w, h: 34.0 };
-                        let bh = self.hover_fade.level(Hit::Button(i, b), self.hover == Some(Hit::Button(i, b)), style);
-                        uikit::button(cr, br, label, *kind, bh, true, &p);
-                        self.hits.push((Hit::Button(i, b), br));
-                    }
-                }
-                Control::Pills { options, get, .. } => {
-                    let on = get(&self.config);
-                    let options = options(&self.config);
-                    let places = flow(cr, &button_labels(r, &draft), &p.family, list.w);
-                    let top = y + h - 14.0 - flow_height(&places);
-                    let dragged = self.pill_drag.as_ref().filter(|d| d.moved && d.row == i).map(|d| (d.b, d.pos));
-                    for (&b, pl) in pill_order(&options, &on).iter().zip(&places) {
-                        let (label, value) = (&options[b].0, &options[b].1);
-                        let br = Rect { x: list.x + pl.x, y: top + pl.y, w: pl.w, h: 34.0 };
-                        let bh = self.hover_fade.level(Hit::Button(i, b), self.hover == Some(Hit::Button(i, b)), style);
-                        let kind = if on.iter().any(|v| v == value) { ButtonKind::Primary } else { ButtonKind::Outline };
-                        // The dragged pill stays as a faint placeholder.
-                        let ghost = dragged.is_some_and(|(d, _)| d == b);
-                        if ghost {
-                            unsafe { cairo_push_group(cr) };
-                        }
-                        uikit::button(cr, br, label, kind, bh, true, &p);
-                        if ghost {
-                            unsafe {
-                                cairo_pop_group_to_source(cr);
-                                cairo_paint_with_alpha(cr, 0.3);
-                            }
-                        }
-                        self.hits.push((Hit::Button(i, b), br));
-                        self.pills.push((i, b, br));
-                    }
-                    // Where the dragged pill would land.
-                    if let Some((d, pos)) = dragged {
-                        let others: Vec<Rect> = self.pills.iter().filter(|(row, k, _)| *row == i && *k != d).map(|(_, _, r)| *r).collect();
-                        let slot = pill_slot(&others, pos);
-                        let (mx, my) = match (others.get(slot), slot.checked_sub(1).and_then(|k| others.get(k))) {
-                            (Some(n), Some(prev)) if (prev.y - n.y).abs() < 1.0 => ((prev.x + prev.w + n.x) / 2.0, n.y),
-                            (Some(n), _) => (n.x - 5.0, n.y),
-                            (None, Some(prev)) => (prev.x + prev.w + 5.0, prev.y),
-                            (None, None) => (list.x, top),
-                        };
-                        fill_rounded_rect(cr, mx - 1.0, my, 2.0, 34.0, 1.0, p.accent);
-                    }
-                }
-                Control::BarModules => {
-                    let area = Rect { x: list.x, y: y + h - 14.0 - board_height(&draft.bar), w: list.w, h: board_height(&draft.bar) };
-                    draw_board(cr, area, &draft.bar, &mut self.board, &p);
-                }
-                Control::BarStyles => {
-                    let area = Rect { x: list.x, y: y + h - 14.0 - bar_styles_height(list.w), w: list.w, h: bar_styles_height(list.w) };
-                    self.draw_bar_styles(cr, area, i, &draft, style, theme, &p);
-                }
-                Control::WidgetStyles => {
-                    let area = Rect { x: list.x, y: y + h - 14.0 - widget_styles_height(list.w), w: list.w, h: widget_styles_height(list.w) };
-                    self.draw_widget_styles(cr, area, i, &draft, style, theme, &p);
-                }
-                Control::Calendars => {
-                    let labels = self.cals.labels();
-                    let mut top = y + h - 14.0 - calendars_height(&self.cals);
-                    let busy = self.cals.busy;
-                    if self.cals.shown {
-                        // One line per calendar: its name and Remove.
-                        for (k, feed) in self.cals.list.iter().enumerate() {
-                            let line = Rect { x: list.x, y: top, w: list.w, h: CAL_LINE_H };
-                            fill_rounded_rect(cr, line.x, line.y, line.w, line.h, 10.0, (p.fg.0, p.fg.1, p.fg.2, 0.06));
-                            let bw = 96.0;
-                            draw_in_box(cr, &feed.name, &TextStyle { family: &p.family, px: 13.0, bold: true, color: p.fg }, line.x + 14.0, line.y, line.w - bw - 34.0, line.h, Align::Start);
-                            let br = Rect { x: line.x + line.w - bw - 6.0, y: line.y + 5.0, w: bw, h: line.h - 10.0 };
-                            let hit = Hit::Button(i, 1 + k);
-                            let bh = self.hover_fade.level(hit, self.hover == Some(hit), style);
-                            uikit::button(cr, br, &labels[1 + k], ButtonKind::Danger, bh, !busy, &p);
-                            self.hits.push((hit, br));
-                            top += CAL_LINE_H + CAL_GAP;
-                        }
-                    }
-                    let (lw, _) = crate::desktop::text::measure(cr, &labels[0], &TextStyle { family: &p.family, px: 13.0, bold: true, color: p.fg });
-                    let br = Rect { x: list.x, y: top, w: (lw + 36.0).max(140.0), h: 34.0 };
-                    let hit = Hit::Button(i, crate::settings_calendars::MAIN);
-                    let bh = self.hover_fade.level(hit, self.hover == Some(hit), style);
-                    uikit::button(cr, br, &labels[0], ButtonKind::Primary, bh, !busy, &p);
-                    self.hits.push((hit, br));
-                }
-                Control::Heading | Control::Note => {}
-            }
-            let last = here.is_none_or(|n| k + 1 >= sections[n].end);
-            if !last {
-                fill_rounded_rect(cr, list.x, y + h - 0.5, list.w, 1.0, 0.0, hex_to_rgba(&theme.outline_variant, 0.18));
-            }
-        }
-        if let Some(n) = open_section {
-            end_section(cr, section_in[n]);
-        }
-        if let (true, Some(f)) = (self.focus_visible && !self.search_focus, self.focus) {
-            let rect = match f {
-                Hit::Control(i) => self.control_rects.iter().find(|(k, _)| *k == i).map(|(_, r)| *r),
-                h => self.hits.iter().find(|(k, _)| *k == h).map(|(_, r)| *r),
-            };
-            if let Some(r) = rect {
-                // The ring glides between controls (in content coordinates, so it scrolls along).
-                let (gx, gw) = self.focus_glide.0.to(r.x, r.w, style);
-                let (gy, gh) = self.focus_glide.1.to(r.y + scroll, r.h, style);
-                let r = Rect { x: gx, y: gy - scroll, w: gw, h: gh };
-                let rad = if matches!(f, Hit::Control(i) if matches!(self.rows[i].control, Control::Switch(..) | Control::Slider { .. })) { (r.h + 6.0) / 2.0 } else { 20.0 };
-                stroke_rounded_rect(cr, r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, rad.min((r.h + 6.0) / 2.0), p.accent, 2.0);
-            }
-        } else {
-            self.focus_glide.0.reset();
-            self.focus_glide.1.reset();
-        }
-        unsafe { cairo_restore(cr) };
-        if self.content_h > list.h {
-            let thumb_h = (list.h * list.h / self.content_h).max(30.0);
-            let tyy = list.y + (list.h - thumb_h) * (scroll / (self.content_h - list.h)).clamp(0.0, 1.0);
-            fill_rounded_rect(cr, pane.x + pane.w - 9.0, tyy, 3.0, thumb_h, 1.5, (p.fg.0, p.fg.1, p.fg.2, 0.3));
-        }
-        // Clip control hit rects to the visible list.
-        self.control_rects.retain(|(_, r)| r.y + r.h > list.y && r.y < list.y + list.h);
-        self.hits.retain(|(h, r)| !matches!(h, Hit::Button(..) | Hit::Reset(_) | Hit::Browse(_)) || (r.y + r.h > list.y && r.y < list.y + list.h));
-
-        draw_dragged_chip(cr, &self.board, &p);
-        if let Some(d) = self.pill_drag.as_ref().filter(|d| d.moved) {
-            if let Control::Pills { options, .. } = self.rows[d.row].control {
-                let r = Rect { x: d.pos.0 - d.offset.0, y: d.pos.1 - d.offset.1, w: d.size.0, h: d.size.1 };
-                if let Some((label, _)) = options(&self.config).get(d.b) {
-                    uikit::button(cr, r, label, ButtonKind::Primary, 1.0, true, &p);
-                }
-            }
-        }
-
-        // The open (i) popover: the row's description, below the button (above when it would not
-        // fit), inside the settings pane.
-        self.info_rect = None;
-        if let Some((i, ir)) = info_anchor {
-            let text = row_info(&self.rows[i]);
-            let st = TextStyle { family: &p.family, px: 12.5, bold: false, color: p.fg };
-            let w = (list.w * 0.8).min(440.0);
-            let th = wrapped(cr, text, &st, w - 28.0, None);
-            let h = th + 24.0;
-            let x = (ir.x - 14.0).clamp(list.x, (list.x + list.w - w).max(list.x));
-            let below = ir.y + ir.h + 8.0;
-            let y = if below + h <= list.y + list.h || ir.y - 8.0 - h < list.y { below } else { ir.y - 8.0 - h };
-            let bg = (p.card.0, p.card.1, p.card.2, 0.98);
-            drop_shadow(cr, x, y, w, h, 12.0, 14.0, 4.0, 0.45);
-            fill_rounded_rect(cr, x, y, w, h, 12.0, bg);
-            stroke_rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 12.0, p.outline, 1.0);
-            wrapped(cr, text, &st, w - 28.0, Some((x + 14.0, y + 12.0)));
-            self.info_rect = Some(Rect { x, y, w, h });
-        } else if self.info.is_some() {
-            // Its row scrolled out of view or was hidden.
-            self.info = None;
-        }
-
-        // Open dropdown on top of everything else in the card.
-        if let (Some(anchor), Some((ci, dd))) = (open_combo_anchor, self.combo.as_mut()) {
-            if let Control::Combo { options, get, fonts, .. } = &self.rows[*ci].control {
-                let opts = options(&draft);
-                let labels: Vec<String> = opts.iter().map(|(l, _)| l.clone()).collect();
-                let cur = get(&draft);
-                let sel = opts.iter().position(|(_, v)| *v == cur);
-                dd.draw(cr, anchor, card, &labels, sel, *fonts, &p);
-            }
-        }
-
     }
 
     // ── Input ─────────────────────────────────────────────────────────
@@ -2472,6 +2911,33 @@ impl SettingsView {
         false
     }
 
+    /// What decides a row's picture; None while it must be drawn every frame (being typed in,
+    /// dragged, its dropdown or description open).
+    fn row_key(&self, i: usize, look: u64, r: Rect, style: &Style) -> Option<u64> {
+        let of_row = |h: &Hit| matches!(h, Hit::Control(n) | Hit::Button(n, _) | Hit::Reset(n) | Hit::Browse(n) | Hit::Info(n) | Hit::Segment(n, _) if *n == i);
+        let busy = self.editing.as_ref().is_some_and(|(n, _)| *n == i)
+            || self.drag == Some(i)
+            || self.combo.as_ref().is_some_and(|(n, _)| *n == i)
+            || self.info == Some(i)
+            || self.pill_drag.as_ref().is_some_and(|d| d.row == i)
+            || (self.board.drag.is_some() && matches!(self.rows[i].control, Control::BarModules))
+            || self.pulses.get(&i).is_some_and(|v| !v.settled(0.004));
+        if busy {
+            return None;
+        }
+        let control = &self.rows[i].control;
+        // These show more than their own setting.
+        let special = matches!(control, Control::Preview(_) | Control::WidgetStyles | Control::BarStyles | Control::BarModules | Control::Pills { .. } | Control::Calendars);
+        let bg = [style.card_bg.0, style.card_bg.1, style.card_bg.2, style.card_bg.3, style.dim_opacity].map(f64::to_bits);
+        let clock = matches!(control, Control::WidgetStyles).then(|| preview_clock(selected_widget())).flatten();
+        let focused = self.focus_visible && self.focus.as_ref().is_some_and(of_row);
+        Some(layers::key((
+            (look, [r.x, r.w, r.h].map(f64::to_bits), self.epoch),
+            (control.value(&self.config), self.hover.filter(of_row), self.row_hover == Some(i), self.pressed.filter(of_row), focused),
+            (special.then_some((self.drag_epoch, bg)), clock),
+        )))
+    }
+
     /// The row at a point of the list `area`; the dropdown's or the dragged slider's row while
     /// there is one.
     fn row_at(&self, x: f64, y: f64, area: Rect) -> Option<usize> {
@@ -2492,6 +2958,8 @@ impl SettingsView {
     }
 
     pub fn release(&mut self) -> bool {
+        self.epoch += 1;
+        let held = self.pressed.take().is_some();
         if let Some(d) = self.pill_drag.take() {
             if !d.moved {
                 // A click turns it on or off.
@@ -2525,7 +2993,7 @@ impl SettingsView {
             return true;
         }
         if self.drag.take().is_none() {
-            return false;
+            return held;
         }
         if let Some(before) = self.drag_start.take() {
             let after = self.config.clone();
@@ -2553,6 +3021,7 @@ impl SettingsView {
     }
 
     fn set_slider(&mut self, i: usize, x: f64) {
+        self.drag_epoch += 1;
         let Some((_, r)) = self.control_rects.iter().find(|(k, _)| *k == i).copied() else { return };
         if let Control::Slider { min, max, step, set, .. } = &self.rows[i].control {
             let t = uikit::slider_value(r, x);
@@ -2584,6 +3053,7 @@ impl SettingsView {
     }
 
     pub fn press(&mut self, x: f64, y: f64) -> Effect {
+        self.epoch += 1;
         // An open (i) popover: a click inside it keeps it, any other click closes it (and still
         // does what it does; its own (i) only closes it).
         if let Some(open) = self.info {
@@ -2620,6 +3090,7 @@ impl SettingsView {
             return Effect::Redraw;
         }
         let Some(hit) = self.hit_at(x, y) else { return Effect::Redraw };
+        self.pressed = Some(hit);
         if matches!(hit, Hit::Control(_) | Hit::Button(..) | Hit::Browse(_)) {
             self.focus = Some(hit);
         }
@@ -2648,6 +3119,10 @@ impl SettingsView {
                 self.rows[i].control.copy_value(&self.baseline, &mut after);
                 self.change(before, after);
                 self.message = Some((format!("\u{201C}{}\u{201D} reverted", self.rows[i].title), true));
+            }
+            Hit::Segment(i, k) => {
+                self.focus = Some(Hit::Control(i));
+                self.pick_option(i, k);
             }
             Hit::Browse(i) => self.browse(i),
             Hit::Info(i) => {
@@ -2701,8 +3176,9 @@ impl SettingsView {
                         q.set_caret(ci);
                     }
                 }
+                Control::Combo { .. } if self.segments.contains_key(&i) => {}
                 Control::Combo { .. } => self.combo = Some((i, Dropdown::default())),
-                Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles | Control::Heading | Control::Note => {}
+                Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles | Control::Heading | Control::Note | Control::Preview(_) => {}
             },
         }
         Effect::Redraw
@@ -2726,6 +3202,7 @@ impl SettingsView {
     /// Tab 15, Enter 28, arrows, paging) or 0; `typed`: the character for text keys
     /// (with `ctrl`, the plain letter of the shortcut).
     pub fn key(&mut self, special: u32, typed: Option<char>, shift: bool, ctrl: bool) -> Effect {
+        self.epoch += 1;
         const ESC: u32 = 1;
         const BACKSPACE: u32 = 14;
         const TAB: u32 = 15;
@@ -2890,6 +3367,8 @@ impl SettingsView {
                             set(&mut after, v);
                             let before = self.config.clone();
                             self.change(before, after);
+                        } else if self.segments.contains_key(&i) {
+                            self.step_segment(i, dir, false);
                         } else if let Control::Switch(get, set) = self.rows[i].control {
                             if get(&self.config) != (dir > 0) {
                                 let mut after = self.config.clone();
@@ -3000,12 +3479,13 @@ impl SettingsView {
                     self.change(before, after);
                 }
                 Control::Text { get, .. } => self.editing = Some((i, crate::launcher::Query::with_text(&get(&self.config)))),
+                Control::Combo { .. } if self.segments.contains_key(&i) => self.step_segment(i, 1, true),
                 Control::Combo { options, get, .. } => {
                     let cur = get(&self.config);
                     let dd = Dropdown { hover: options(&self.config).iter().position(|(_, v)| *v == cur), ..Dropdown::default() };
                     self.combo = Some((i, dd));
                 }
-                Control::Slider { .. } | Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles | Control::Heading | Control::Note => {}
+                Control::Slider { .. } | Control::Buttons(_) | Control::Pills { .. } | Control::BarModules | Control::Calendars | Control::WidgetStyles | Control::BarStyles | Control::Heading | Control::Note | Control::Preview(_) => {}
             },
             _ => {}
         }
@@ -3100,6 +3580,21 @@ impl SettingsView {
         self.layer_request.take()
     }
 
+    /// How many of `n` style tiles to draw in this frame.
+    fn next_tile(&mut self, of: &str, n: usize) -> usize {
+        // The first of them once the tab has come to rest.
+        if !self.tiles_shown.contains_key(of) && self.tab_since.elapsed() < previews::ENTER_TIME {
+            crate::ui::keep_animating();
+            return 0;
+        }
+        let shown = self.tiles_shown.entry(of.to_string()).or_default();
+        if *shown < n {
+            *shown += 1;
+            crate::ui::keep_animating();
+        }
+        *shown
+    }
+
     /// Settings > Widgets: one tile per style of the chosen widget, drawn by the desktop's own
     /// drawing code with sample data and scaled to fit; the widget's current style is ringed.
     #[allow(clippy::too_many_arguments)]
@@ -3109,6 +3604,7 @@ impl SettingsView {
         let base = id.cfg(&draft.desktop_layout).clone();
         let current = list.iter().position(|(_, v)| *v == base.style).unwrap_or(0);
         self.preview_drawn = preview_clock(id);
+        let tiles = self.next_tile(&format!("{id:?}"), list.len());
         let look = crate::desktop::widgets::Look::new(style, theme);
         let backdrop = hex_to_rgba(&theme.background, 0.55);
         let tile_w = (area.w - STYLE_GAP * (STYLE_COLS - 1) as f64) / STYLE_COLS as f64;
@@ -3127,7 +3623,9 @@ impl SettingsView {
                 cairo_save(cr);
                 cairo_translate(cr, well.x + (well.w - pw * scale) / 2.0, well.y + (well.h - ph * scale) / 2.0);
                 cairo_scale(cr, scale, scale);
-                styles::draw_preview(cr, id, value, &base, &look);
+                if k < tiles {
+                    styles::draw_preview(cr, id, value, &base, &look);
+                }
                 cairo_restore(cr);
             }
             let lc = if on { p.accent } else { (p.fg.0, p.fg.1, p.fg.2, 0.75 + 0.25 * hov) };
@@ -3144,6 +3642,7 @@ impl SettingsView {
     #[allow(clippy::too_many_arguments)]
     fn draw_bar_styles(&mut self, cr: *mut Cairo, area: Rect, row: usize, draft: &Config, style: &Style, theme: &Theme, p: &Palette) {
         let current = draft.bar.style_id();
+        let tiles = self.next_tile("bar", bar::STYLES.len());
         let look = crate::desktop::widgets::Look::new(style, theme);
         let backdrop = hex_to_rgba(&theme.background, 0.55);
         let tile_h = bar_tile_h(area.w);
@@ -3161,7 +3660,9 @@ impl SettingsView {
                 cairo_save(cr);
                 cairo_translate(cr, well.x + 10.0, well.y + (well.h - BAR_PREVIEW_T * scale) / 2.0);
                 cairo_scale(cr, scale, scale);
-                bar::draw_preview(cr, BAR_PREVIEW_W, BAR_PREVIEW_T, &draft.bar, value, &look, style, &mut self.bar_previews[k]);
+                if k < tiles {
+                    bar::draw_preview(cr, BAR_PREVIEW_W, BAR_PREVIEW_T, &draft.bar, value, &look, style, &mut self.bar_previews[k]);
+                }
                 cairo_restore(cr);
             }
             let lc = if on { p.accent } else { (p.fg.0, p.fg.1, p.fg.2, 0.75 + 0.25 * hov) };
@@ -3192,6 +3693,32 @@ impl SettingsView {
         self.change(before, after);
     }
 
+    /// Choose the option next to the chosen one of a row drawn as segments.
+    fn step_segment(&mut self, row: usize, dir: i32, wrap: bool) {
+        let Control::Combo { options, get, .. } = &self.rows[row].control else { return };
+        let opts = options(&self.config);
+        let cur = get(&self.config);
+        let Some(at) = opts.iter().position(|(_, v)| *v == cur) else { return };
+        let n = opts.len() as i32;
+        let to = at as i32 + dir;
+        let to = if wrap { to.rem_euclid(n) } else { to.clamp(0, n - 1) };
+        if to != at as i32 {
+            self.pick_option(row, to as usize);
+        }
+    }
+
+    /// Light up the rows whose setting differs between two configs.
+    fn pulse(&mut self, before: &Config, after: &Config) {
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.control.value(before) != r.control.value(after) {
+                let mut v = SpringValue::new(1.0);
+                v.set_scaled(0.0, (0.9, 1.0), self.time_scale);
+                self.pulses.insert(i, v);
+            }
+        }
+        self.pulses.retain(|_, v| !v.settled(0.004));
+    }
+
     fn pick_option(&mut self, row: usize, idx: usize) {
         if let Control::Combo { options, set, .. } = &self.rows[row].control {
             if let Some((_, v)) = options(&self.config).get(idx) {
@@ -3205,6 +3732,9 @@ impl SettingsView {
                 let mut after = self.config.clone();
                 set(&mut after, v);
                 let before = self.config.clone();
+                if self.segments.contains_key(&row) && self.rows[row].control.value(&before) == self.rows[row].control.value(&after) {
+                    return; // the segment already chosen
+                }
                 self.change(before, after);
             }
         }
@@ -3286,6 +3816,7 @@ impl SettingsView {
 
     fn change(&mut self, before: Config, after: Config) {
         if self.commit(&before, &after) {
+            self.pulse(&before, &after);
             self.undo.push(before);
             self.undo.truncate_front(UNDO_LIMIT);
             self.redo.clear();
@@ -3297,6 +3828,7 @@ impl SettingsView {
         if let Some(prev) = self.undo.pop() {
             let cur = self.config.clone();
             if self.commit(&cur, &prev) {
+                self.pulse(&cur, &prev);
                 self.redo.push(cur);
                 self.message = Some(("Undone".into(), true));
             } else {
@@ -3310,6 +3842,7 @@ impl SettingsView {
         if let Some(next) = self.redo.pop() {
             let cur = self.config.clone();
             if self.commit(&cur, &next) {
+                self.pulse(&cur, &next);
                 self.undo.push(cur);
                 self.message = Some(("Redone".into(), true));
             } else {
@@ -3657,7 +4190,8 @@ fn now_unix() -> u64 {
 mod look_tests {
     use super::*;
 
-    /// Every tab as PNG: `PRISM_SETTINGS_DIR=<dir> cargo test --release -p prism-ui settings_png -- --ignored`
+    /// Every tab as PNG (for a screen of PRISM_SETTINGS_SCREEN, e.g. 1920x1080, in design px):
+    /// `PRISM_SETTINGS_DIR=<dir> cargo test --release -p prism-ui settings_png -- --ignored`
     #[test]
     #[ignore]
     fn settings_png() {
@@ -3669,7 +4203,9 @@ mod look_tests {
         let theme = Theme::load();
         let style = Style::new(&cfg, &theme);
         let mut view = SettingsView::new(&cfg, Waker::new().expect("waker"));
-        let (w, h) = (CARD_W, CARD_H);
+        let screen = std::env::var("PRISM_SETTINGS_SCREEN").unwrap_or_default();
+        let (sw, sh) = screen.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or((2560.0, 1440.0));
+        let (w, h) = sl::card_size(sw, sh);
         let shot = |view: &mut SettingsView, name: &str| unsafe {
             let surf = cairo_image_surface_create(0, w as i32, h as i32);
             let cr = cairo_create(surf);
@@ -3685,14 +4221,71 @@ mod look_tests {
             cairo_surface_destroy(surf);
         };
         let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        // Search results, as they come in, settled, and re-sorting as the query changes.
+        for (n, q) in ["b", "bl", "blur"].iter().enumerate() {
+            view.search = crate::launcher::Query::with_text(q);
+            shot(&mut view, &format!("find-{n}"));
+            wait(90);
+            shot(&mut view, &format!("find-{n}-moving"));
+            wait(900);
+            shot(&mut view, &format!("find-{n}"));
+        }
+        view.search.clear();
+        // Dependent rows, changed in memory only: nothing is saved.
+        view.tab = 13;
+        view.config.blue_light_enabled = true;
+        for ms in [0, 600, 1200] {
+            shot(&mut view, "rows-open");
+            wait(ms);
+        }
+        let before = view.config.clone();
+        view.config.blue_light_enabled = false;
+        let after = view.config.clone();
+        view.pulse(&before, &after);
+        for (n, ms) in [0, 90, 900].into_iter().enumerate() {
+            wait(ms);
+            shot(&mut view, &format!("rows-closing-{n}"));
+        }
+        assert!(view.row_open.values().all(|v| v.target() == 1.0));
+        view.config = before;
+        // A slider held, and a dropdown opening.
+        view.tab = 0;
+        for ms in [0, 600, 1200] {
+            shot(&mut view, "slider-held");
+            wait(ms);
+        }
+        // Not on a screen so small that it is below the fold.
+        let slider = view.control_rects.iter().map(|(i, _)| *i).find(|i| matches!(view.rows[*i].control, Control::Slider { .. }));
+        if let Some(i) = slider {
+            view.drag = Some(i);
+            shot(&mut view, "slider-held");
+            wait(500);
+            shot(&mut view, "slider-held");
+            view.drag = None;
+        }
+        let i = view.rows.iter().position(|r| matches!(r.control, Control::Combo { fonts: true, .. })).expect("fonts");
+        view.combo = Some((i, Dropdown::default()));
+        shot(&mut view, "dropdown-opening");
+        wait(60);
+        shot(&mut view, "dropdown-opening");
+        wait(700);
+        shot(&mut view, "dropdown-open");
+        view.combo = None;
         for (tab, name) in TABS.iter().enumerate() {
             view.tab = tab;
             view.motion(-1.0, -1.0, false);
+            view.poll();
             let name = name.to_lowercase().replace(' ', "-");
             shot(&mut view, &name);
             wait(130);
+            println!("{name} segments: {:?}", view.segments.keys().map(|i| view.rows[*i].title).collect::<Vec<_>>());
             shot(&mut view, &format!("{name}-entering"));
-            // Every section has started by now, and then settled.
+            // The previews' workers; every section has started by then, and later settled.
+            for _ in 0..6 {
+                wait(250);
+                view.poll();
+                shot(&mut view, &name);
+            }
             wait(500);
             shot(&mut view, &name);
             wait(1200);
@@ -3703,6 +4296,114 @@ mod look_tests {
                 shot(&mut view, &name);
                 wait(600);
                 shot(&mut view, &format!("{name}-hover"));
+            }
+        }
+    }
+
+    /// Where the time goes: opening, and steady frames of each tab (PRISM_SETTINGS_TAB for one).
+    /// `cargo test --release -p prism-ui settings_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn settings_speed() {
+        let mut cfg = Config::load();
+        cfg.keyring_unlock_at_login = prism_common::keyring::greeter_unlocks();
+        cfg.prism_keyring = prism_secret::setup::is_on();
+        let theme = Theme::load();
+        let style = Style::new(&cfg, &theme);
+        let t = std::time::Instant::now();
+        let mut view = SettingsView::new(&cfg, Waker::new().expect("waker"));
+        crate::cairo_backend::start_image_decoder(Waker::new().expect("waker"));
+        let warm = std::time::Instant::now();
+        warm_fonts(&style.font_family);
+        println!("warm: {:.1} ms", warm.elapsed().as_secs_f64() * 1000.0);
+        println!("new: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let (w, h) = sl::card_size(2560.0, 1440.0);
+        let only = std::env::var("PRISM_SETTINGS_TAB").ok().and_then(|t| t.parse::<usize>().ok());
+        unsafe {
+            let surf = cairo_image_surface_create(0, w as i32, h as i32);
+            let cr = cairo_create(surf);
+            let frame = |view: &mut SettingsView| {
+                let t = std::time::Instant::now();
+                cairo_save(cr);
+                view.draw(cr, Rect { x: 0.0, y: 0.0, w, h }, &style, &theme);
+                cairo_restore(cr);
+                t.elapsed().as_secs_f64() * 1000.0
+            };
+            for tab in 0..TABS.len() {
+                if only.is_some_and(|o| o != tab) {
+                    continue;
+                }
+                view.tab = tab;
+                let mut enter: Vec<f64> = Vec::new();
+                let t = std::time::Instant::now();
+                while t.elapsed().as_millis() < 900 {
+                    crate::cairo_backend::drain_decoded();
+                    view.poll();
+                    enter.push(frame(&mut view));
+                    std::thread::sleep(std::time::Duration::from_millis(7));
+                }
+                let first = enter[0];
+                let worst = enter[1..].iter().copied().fold(0.0, f64::max);
+                let mean = enter[1..].iter().sum::<f64>() / (enter.len() - 1) as f64;
+                let n = if only.is_some() { 600 } else { 40 };
+                let steady = (0..n).map(|_| frame(&mut view)).sum::<f64>() / n as f64;
+                println!("{:14} first {first:6.1}  entering mean {mean:5.1} worst {worst:5.1}  steady {steady:5.1} ms", TABS[tab]);
+            }
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+        }
+    }
+
+    /// A frame made of kept pictures looks the same and has the same targets as one drawn anew,
+    /// also after scrolling. `cargo test --release -p prism-ui kept_pictures -- --ignored`
+    #[test]
+    #[ignore]
+    fn kept_pictures_match() {
+        let cfg = Config::load();
+        let theme = Theme::load();
+        let style = Style::new(&cfg, &theme);
+        for (w, h, zoom) in [(1481.0, 1001.0, 1.0), (1110.0, 750.0, 1.0), (1481.0, 1001.0, 0.75)] {
+            let style = Style { scale: zoom, ..style.clone() };
+            let mut view = SettingsView::new(&cfg, Waker::new().expect("waker"));
+            unsafe {
+                let (bw, bh) = ((w * zoom) as i32, (h * zoom) as i32);
+                let surf = cairo_image_surface_create(0, bw, bh);
+                let cr = cairo_create(surf);
+                cairo_scale(cr, zoom, zoom);
+                let frame = |view: &mut SettingsView| {
+                    view.draw(cr, Rect { x: 0.0, y: 0.0, w, h }, &style, &theme);
+                    crate::cairo_backend::cairo_surface_flush(surf);
+                    let n = (cairo_image_surface_get_stride(surf) * bh) as usize;
+                    std::slice::from_raw_parts(cairo_image_surface_get_data(surf), n).to_vec()
+                };
+                let settle = |view: &mut SettingsView| {
+                    for _ in 0..110 {
+                        view.poll();
+                        frame(view);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                };
+                for tab in 0..TABS.len() {
+                    view.tab = tab;
+                    settle(&mut view);
+                    view.scroll(w * 0.6, h * 0.5, 120.0);
+                    settle(&mut view);
+                    let kept = frame(&mut view);
+                    let (hits, rects) = (format!("{:?}", view.hits), format!("{:?}", view.control_rects));
+                    view.base_layer = None;
+                    view.sidebar_layer = None;
+                    view.row_layers.clear();
+                    view.panel_layers.clear();
+                    let fresh = frame(&mut view);
+                    let off = kept.iter().zip(&fresh).filter(|(a, b)| a.abs_diff(**b) > 24).count();
+                    let (hits2, rects2) = (format!("{:?}", view.hits), format!("{:?}", view.control_rects));
+                    println!("{w}x{h} @{zoom} {:14} differing bytes {off}, targets equal {}", TABS[tab], hits == hits2 && rects == rects2);
+                    // Positions may differ in the last digits of a float.
+                    let names = |s: &str| s.split("Rect").map(|p| p.rsplit_once("}").map_or(p, |x| x.1).to_string()).collect::<Vec<_>>();
+                    assert_eq!(names(&hits), names(&hits2), "{}", TABS[tab]);
+                }
+                cairo_destroy(cr);
+                cairo_surface_destroy(surf);
             }
         }
     }

@@ -4,12 +4,25 @@ use prism_common::Config;
 
 use crate::cairo_backend::Cairo;
 use crate::desktop::layout::Rect;
+use crate::desktop::text::{measure, TextStyle};
 use crate::svg;
 
 /// Sidebar groups: name and first tab (the tabs of a group are next to each other).
 pub const GROUPS: [(&str, usize); 6] = [("Look", 0), ("Desktop", 2), ("Panels & Search", 5), ("Lock & Power", 10), ("Devices", 13), ("Tools", 16)];
 /// Height of a group's name in the sidebar.
 pub const GROUP_H: f64 = 28.0;
+
+/// The card's share of the screen's height, its shape, and how little it may be (design px).
+const CARD_SHARE: f64 = 0.695;
+const CARD_SHAPE: f64 = 1.48;
+const CARD_MIN: (f64, f64) = (900.0, 560.0);
+
+/// Size of the card on a screen of `sw` by `sh` (design px): it follows the screen.
+pub fn card_size(sw: f64, sh: f64) -> (f64, f64) {
+    let h = (sh * CARD_SHARE).max(CARD_MIN.1).min(sh - 40.0);
+    let w = (h * CARD_SHAPE).min(sw * 0.62).max(CARD_MIN.0).min(sw - 40.0);
+    (w.round(), h.round())
+}
 
 /// Padding inside a section panel, the gap between panels, and the title's height in one.
 pub const PAD: f64 = 20.0;
@@ -157,28 +170,55 @@ pub fn columns(sections: &mut [Section], list: Rect, lone: bool) {
     }
 }
 
-/// Stack the panels (tops from 0) and return each row's top and the whole height.
-pub fn stack(sections: &mut [Section], heights: &[f64]) -> (Vec<f64>, f64) {
+/// Stack the panels (tops from 0) and return each row's top and the whole height. `open`: how
+/// far each row has opened; a section with no row open takes no room.
+pub fn stack(sections: &mut [Section], heights: &[f64], open: &[f64]) -> (Vec<f64>, f64) {
     let mut tops = vec![0.0; heights.len()];
     // The panels placed so far, to find the lowest edge above a new one.
-    let mut placed: Vec<Rect> = Vec::new();
+    let mut placed: Vec<(Rect, f64)> = Vec::new();
     for s in sections.iter_mut() {
-        let y = placed.iter().filter(|r| r.x < s.panel.x + s.panel.w && s.panel.x < r.x + r.w).map(|r| r.y + r.h + GAP).fold(0.0, f64::max);
-        let mut at = y + PANEL_V + if s.title.is_some() { TITLE_H - 8.0 } else { 0.0 };
+        let y = placed.iter().filter(|(r, _)| r.x < s.panel.x + s.panel.w && s.panel.x < r.x + r.w).map(|(r, gap)| r.y + r.h + gap).fold(0.0, f64::max);
+        let shown = open[s.start..s.end].iter().copied().fold(0.0, f64::max).min(1.0);
+        let mut at = y + PANEL_V * shown + if s.title.is_some() { TITLE_H - 8.0 } else { 0.0 };
         for k in s.start..s.end {
             tops[k] = at;
             at += heights[k];
         }
         s.panel.y = y;
-        s.panel.h = at + PANEL_V - y;
-        placed.push(s.panel);
+        s.panel.h = at + PANEL_V * shown - y;
+        placed.push((s.panel, GAP * shown));
     }
-    (tops, placed.iter().map(|r| r.y + r.h).fold(0.0, f64::max))
+    (tops, placed.iter().map(|(r, _)| r.y + r.h).fold(0.0, f64::max))
 }
 
 /// Width of a row's control in a panel whose rows are `w` wide.
 pub fn control_w(w: f64) -> f64 {
     (w * 0.40).clamp(200.0, 360.0)
+}
+
+/// Most options a segmented control shows; longer lists are dropdowns.
+const SEGMENTS: usize = 4;
+const SEGMENT_PAD: f64 = 10.0;
+
+/// Widths of a segmented control's parts, if `labels` fit in `room`.
+pub fn segment_widths(cr: *mut Cairo, labels: &[String], family: &str, room: f64) -> Option<Vec<f64>> {
+    if !(2..=SEGMENTS).contains(&labels.len()) {
+        return None;
+    }
+    let st = TextStyle { family, px: 13.0, bold: true, color: (0.0, 0.0, 0.0, 1.0) };
+    // `draw_in_box` ellipsizes at exactly the text's width: a little more than that.
+    let w: Vec<f64> = labels.iter().map(|l| (measure(cr, l, &st).0.ceil() + 2.0 + 2.0 * SEGMENT_PAD).max(48.0)).collect();
+    (w.iter().sum::<f64>() <= room).then_some(w)
+}
+
+/// Bytes of `text` that match the lower-case `query`.
+pub fn match_range(text: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let at = text.to_lowercase().find(query)?;
+    let r = at..at + query.len();
+    (text.is_char_boundary(r.start) && text.is_char_boundary(r.end)).then_some(r)
 }
 
 #[cfg(test)]
@@ -194,7 +234,7 @@ mod tests {
         let list = Rect { x: 10.0, y: 0.0, w: 1356.0, h: 900.0 };
         let mut s: Vec<Section> = [(false, 5), (false, 2), (true, 3), (false, 1), (true, 1), (false, 4), (false, 4), (false, 1)].iter().enumerate().map(|(k, (w, n))| section(*w, *n, k)).collect();
         columns(&mut s, list, false);
-        let (_, h) = stack(&mut s, &[300.0, 90.0, 200.0, 50.0, 60.0, 120.0, 70.0, 80.0]);
+        let (_, h) = stack(&mut s, &[300.0, 90.0, 200.0, 50.0, 60.0, 120.0, 70.0, 80.0], &[1.0; 8]);
         for (a, x) in s.iter().enumerate() {
             assert!(x.panel.x >= list.x && x.panel.x + x.panel.w <= list.x + list.w + 0.01 && x.panel.y + x.panel.h <= h + 0.01);
             for y in &s[a + 1..] {
@@ -202,6 +242,36 @@ mod tests {
                 assert!(p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y);
             }
         }
+    }
+
+    #[test]
+    fn a_closed_section_takes_no_room() {
+        let list = Rect { x: 0.0, y: 0.0, w: 500.0, h: 900.0 };
+        let mut s = vec![section(false, 1, 0), section(false, 1, 1), section(false, 1, 2)];
+        columns(&mut s, list, false);
+        let (closed, h) = stack(&mut s, &[50.0, 0.0, 50.0], &[1.0, 0.0, 1.0]);
+        let mut two = vec![section(false, 1, 0), section(false, 1, 1)];
+        columns(&mut two, list, false);
+        let (tops, h2) = stack(&mut two, &[50.0, 50.0], &[1.0, 1.0]);
+        assert_eq!((closed[2], h), (tops[1], h2));
+    }
+
+    #[test]
+    fn the_card_follows_the_screen() {
+        assert_eq!(card_size(2560.0, 1440.0), (1481.0, 1001.0));
+        // The same share of a smaller or wider screen, and always on it.
+        for (w, h) in [(1920.0, 1080.0), (3440.0, 1440.0), (2560.0, 1600.0), (1366.0, 768.0), (810.0, 1440.0), (1280.0, 720.0)] {
+            let (cw, ch) = card_size(w, h);
+            assert!(cw <= w - 40.0 && ch <= h - 40.0 && cw > 0.0 && ch > 0.0, "{w}x{h}: {cw}x{ch}");
+            assert!(ch / h < 0.8 && (cw / w < 0.75 || cw <= 900.0), "{w}x{h}: {cw}x{ch}");
+        }
+    }
+
+    #[test]
+    fn matches() {
+        assert_eq!(match_range("Window Blur", "blur"), Some(7..11));
+        assert_eq!(match_range("Window Blur", ""), None);
+        assert_eq!(match_range("Dock", "bar"), None);
     }
 
     #[test]

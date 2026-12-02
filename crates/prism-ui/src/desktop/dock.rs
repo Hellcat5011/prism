@@ -224,6 +224,13 @@ fn wanted(autohide: &str, hovered: bool, windows_on_screen: bool, menu_open: boo
     }
 }
 
+/// The pinned apps, for Settings' preview (pins are only read). Not on the render path.
+pub fn preview_items(apps: &[DesktopApp]) -> Vec<DockItem> {
+    let pins = read_pins().unwrap_or_else(|| default_pins(apps));
+    let icons = apps.iter().filter(|a| pins.contains(&a.id)).filter_map(|a| Some((a.id.clone(), crate::icons::lookup(a.icon.as_deref()?, 96)?))).collect();
+    build_items(&pins, &[], apps, &icons)
+}
+
 pub struct DockState {
     pub items: Vec<DockItem>,
     pub pins: Vec<String>,

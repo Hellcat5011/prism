@@ -45,7 +45,9 @@ mod power;
 mod prompt;
 mod portal;
 mod settings;
+mod settings_layers;
 mod settings_look;
+mod settings_previews;
 mod settings_calendars;
 mod shadow;
 mod spotlight;
@@ -1261,7 +1263,10 @@ impl UiState {
             // Hidden for a polkit dialog: a 1x1 transparent surface (a full-size transparent
             // card would still show the compositor blur).
             UiMode::Settings if self.settings_hidden() => (0, 0, 1, 1),
-            UiMode::Settings => centered(settings::CARD_W, settings::CARD_H),
+            UiMode::Settings => {
+                let (w, h) = settings_look::card_size(sw, sh);
+                centered(w, h)
+            }
             UiMode::NotificationCenter => {
                 let c = nc::card_rect(&self.config.notification_center_position, sw, sh);
                 let (x, y, w, h) = (c.x as i32, c.y as i32, c.w as i32, c.h as i32);
@@ -1783,7 +1788,9 @@ impl Resources {
         }
         if let Some(a) = apps {
             p.running = false;
-            self.apps = Some(a);
+            if self.apps.replace(a).is_none() {
+                settings::warm_fonts(&Style::new(&Config::load(), &Theme::load()).font_family);
+            }
         }
         // Apps were installed or removed. A scan that is already running may have missed the
         // change: this waits for it to finish and scans again.
