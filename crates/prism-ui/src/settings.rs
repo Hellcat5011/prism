@@ -4219,7 +4219,6 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod slider_tests {
     use super::*;
-    use crate::cairo_backend::*;
 
     /// A slider's knob takes clicks all over, also at either end of its track (it is centred on
     /// the ends), and its value label fits in front of the knob.
