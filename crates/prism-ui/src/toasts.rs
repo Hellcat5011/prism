@@ -75,6 +75,12 @@ struct Popup {
     /// Values captured when the leave animation started (it may interrupt the entry).
     leave_from: (f64, f64, f64),
     dismiss_at: Option<Instant>,
+    /// Progress in percent (hint "value"), drawn as a bar under the text.
+    progress: Option<u8>,
+    /// Share of the popup's time left (1 while held by the pointer); drawn as a thin bar
+    /// along the bottom. `bar_px`: its length when last drawn (device px).
+    left: f64,
+    bar_px: i32,
     /// Timer expired; waiting for the popup above to finish leaving (one leaves at a time).
     due: bool,
     hovered: bool,
@@ -222,7 +228,7 @@ pub fn preview_height(path: Option<&str>, w: f64) -> f64 {
 
 /// Card height for this content (QML: content.implicitHeight + 24; the action row adds 10 + 28,
 /// a preview picture 10 + its height).
-fn measure(summary: &str, body: &str, actions: usize, preview: Option<&str>) -> f64 {
+fn measure(summary: &str, body: &str, actions: usize, preview: Option<&str>, progress: bool) -> f64 {
     unsafe {
         let img = cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, 1, 1);
         let cr = cb::cairo_create(img);
@@ -231,7 +237,7 @@ fn measure(summary: &str, body: &str, actions: usize, preview: Option<&str>) -> 
         let bh = if body.is_empty() { 0 } else { cb::measure_pango_text(cr, body, FONT_BODY, w, Some(3)).1 };
         cb::cairo_destroy(cr);
         cb::cairo_surface_destroy(img);
-        let text_h = CLOSE + 2.0 + sh as f64 + if bh > 0 { 2.0 + bh as f64 } else { 0.0 };
+        let text_h = CLOSE + 2.0 + sh as f64 + if bh > 0 { 2.0 + bh as f64 } else { 0.0 } + if progress { PROGRESS_GAP + PROGRESS_H } else { 0.0 };
         let row = if actions > 0 { 10.0 + ACTION_H } else { 0.0 };
         let ph = preview_height(preview, CARD_W - 2.0 * PAD);
         let pic = if ph > 0.0 { 10.0 + ph } else { 0.0 };
@@ -313,7 +319,7 @@ impl Toasts {
         let qh = self.queue.handle();
         let st = &mut self.st;
         match msg {
-            NotifOverlayMessage::Add { id, app_name, summary, body, timeout_ms, icon, image, urgency, actions, desktop_entry, preview } => {
+            NotifOverlayMessage::Add { id, app_name, summary, body, timeout_ms, icon, image, urgency, actions, desktop_entry, preview, progress } => {
                 if st.popups.is_empty() {
                     // Pick up theme / config changes made since the last popup.
                     let config = Config::load();
@@ -321,7 +327,7 @@ impl Toasts {
                     st.style = Style::new(&config, &st.theme);
                     st.place = Placement::parse(&config.notification_popup_position);
                 }
-                let extra = Extra { icon, image, critical: urgency >= 2, actions, desktop_entry, preview };
+                let extra = Extra { icon, image, critical: urgency >= 2, actions, desktop_entry, preview, progress };
                 st.add(id, app_name, summary, strip_markup(&body), timeout_ms, extra, &qh);
             }
             NotifOverlayMessage::Dismiss { id } => {
@@ -395,6 +401,7 @@ struct Extra {
     desktop_entry: String,
     /// Show `image` as a large preview, not as the icon.
     preview: bool,
+    progress: Option<u8>,
 }
 
 impl Stack {
@@ -405,7 +412,8 @@ impl Stack {
         extra.actions.truncate(MAX_ACTIONS);
         if let Some(p) = self.popups.iter_mut().find(|p| p.nid == nid && p.phase != Phase::Leaving) {
             p.app_name = app_name;
-            p.card_h = measure(&summary, &body, extra.actions.len(), preview_path(extra.image.as_deref(), extra.preview));
+            p.card_h = measure(&summary, &body, extra.actions.len(), preview_path(extra.image.as_deref(), extra.preview), extra.progress.is_some());
+            p.progress = extra.progress;
             p.summary = summary;
             p.body = body;
             p.timeout = timeout;
@@ -419,7 +427,7 @@ impl Stack {
             arm_timer(p, now);
             return;
         }
-        let card_h = measure(&summary, &body, extra.actions.len(), preview_path(extra.image.as_deref(), extra.preview));
+        let card_h = measure(&summary, &body, extra.actions.len(), preview_path(extra.image.as_deref(), extra.preview), extra.progress.is_some());
         let uid = self.next_uid;
         self.next_uid = self.next_uid.wrapping_add(1).max(1);
         let g = &self.globals;
@@ -456,6 +464,9 @@ impl Stack {
             phase_start: now,
             leave_from: (HIDDEN_X, 0.0, 0.0),
             dismiss_at: None,
+            progress: extra.progress,
+            left: 1.0,
+            bar_px: -1,
             due: false,
             hovered: false,
             close_hovered: false,
@@ -498,6 +509,19 @@ impl Stack {
             if p.dismiss_at.map(|t| now >= t).unwrap_or(false) {
                 p.dismiss_at = None;
                 p.due = true;
+            }
+            // The time bar: redrawn when its length changes by a device pixel.
+            if !p.critical && p.phase != Phase::Leaving {
+                p.left = match p.dismiss_at {
+                    Some(t) => t.saturating_duration_since(now).as_secs_f64() / p.timeout.as_secs_f64().max(0.001),
+                    None if p.due => 0.0,
+                    None => 1.0,
+                };
+                let px = (time_bar_w(p.left) * style.scale).round() as i32;
+                if px != p.bar_px {
+                    p.bar_px = px;
+                    p.dirty = true;
+                }
             }
         }
         // Timed-out popups leave one at a time, top first: the next starts once the one
@@ -560,7 +584,8 @@ impl Stack {
             .filter_map(|p| p.dismiss_at)
             .min()
             .map(|t| t.saturating_duration_since(now).as_millis() as i32 + 1);
-        let frame = if animating || self.popups.iter().any(|p| p.dirty) { Some(STALE_FRAME.as_millis() as i32 + 1) } else { None };
+        let counting = self.popups.iter().any(|p| p.dismiss_at.is_some());
+        let frame = if animating || counting || self.popups.iter().any(|p| p.dirty) { Some(STALE_FRAME.as_millis() as i32 + 1) } else { None };
         match (next_timer, frame) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) | (None, Some(a)) => a,
@@ -800,6 +825,9 @@ struct Content<'a> {
     desktop_entry: &'a str,
     actions: &'a [(String, String)],
     action_hover: Option<usize>,
+    progress: Option<u8>,
+    /// Share of the time left, None for popups that stay (critical).
+    left: Option<f64>,
 }
 
 fn p_content(p: &Popup) -> Content<'_> {
@@ -816,6 +844,8 @@ fn p_content(p: &Popup) -> Content<'_> {
         desktop_entry: &p.desktop_entry,
         actions: &p.actions,
         action_hover: p.action_hover,
+        progress: p.progress,
+        left: (!p.critical).then_some(p.left),
     }
 }
 
@@ -858,6 +888,22 @@ fn draw_card(cr: *mut Cairo, c: Content, opacity: f64, style: &Style, theme: &Th
         cb::draw_pango_text_wrapped(cr, tx, sy + sh as f64 + 2.0, c.body, FONT_BODY, with_alpha(fg, 0.9 * a), tw as i32, Some(3));
     }
 
+    // Progress bar (hint "value") at the foot of the text, above the picture and actions.
+    let row = if c.actions.is_empty() { 0.0 } else { 10.0 + ACTION_H };
+    if let Some(v) = c.progress {
+        let ph = preview.map(|p| 10.0 + preview_height(Some(p), CARD_W - 2.0 * PAD)).unwrap_or(0.0);
+        let y = c.h - PAD - row - ph - PROGRESS_H;
+        draw_progress(cr, tx, y, tw, v, fg, a);
+    }
+
+    // Time left, a thin bar along the bottom edge.
+    if let Some(left) = c.left {
+        let w = time_bar_w(left);
+        if w > 0.5 {
+            cb::fill_rounded_rect(cr, PAD, c.h - 5.0, w, 2.0, 1.0, with_alpha(fg, 0.4 * a));
+        }
+    }
+
     // Preview picture across the card, above the actions.
     if let Some(path) = preview {
         let pw = CARD_W - 2.0 * PAD;
@@ -882,6 +928,27 @@ fn draw_card(cr: *mut Cairo, c: Content, opacity: f64, style: &Style, theme: &Th
         let col = if hov { with_alpha(inv, a) } else { with_alpha(fg, a) };
         cb::draw_pango_text(cr, r.0 + ((r.2 - lw as f64) / 2.0).max(6.0), r.1 + (r.3 - lh as f64) / 2.0, label, FONT_ACTION, col, Some((r.2 - 12.0) as i32));
     }
+}
+
+pub const PROGRESS_H: f64 = 6.0;
+const PROGRESS_GAP: f64 = 8.0;
+
+/// A progress bar (percent) in the card's text colour, `PROGRESS_H` high.
+pub fn draw_progress(cr: *mut Cairo, x: f64, y: f64, w: f64, value: u8, fg: Rgba, a: f64) {
+    let r = PROGRESS_H / 2.0;
+    cb::fill_rounded_rect(cr, x, y, w, PROGRESS_H, r, with_alpha(fg, 0.18 * a));
+    let fw = w * value.min(100) as f64 / 100.0;
+    if fw > 0.0 {
+        cb::fill_rounded_rect(cr, x, y, fw.max(PROGRESS_H), PROGRESS_H, r, with_alpha(fg, 0.9 * a));
+    }
+}
+
+/// Room a progress bar takes under a notification's text.
+pub const PROGRESS_ROOM: f64 = PROGRESS_GAP + PROGRESS_H;
+
+/// Length of the time bar for `left` (share of the time left).
+fn time_bar_w(left: f64) -> f64 {
+    (CARD_W - 2.0 * PAD) * left.clamp(0.0, 1.0)
 }
 
 /// The "close" glyph: an X inside a `size` box, stroke ~1.5.
@@ -995,9 +1062,10 @@ mod tests {
 
     #[test]
     fn card_fits_icon_when_text_is_short() {
-        assert!(measure("Hi", "", 0, None) >= ICON + 2.0 * PAD);
-        assert!(measure("Hi", "line one\nline two\nline three", 0, None) > measure("Hi", "", 0, None));
-        assert!(measure("Hi", "", 2, None) > measure("Hi", "", 0, None));
+        assert!(measure("Hi", "", 0, None, false) >= ICON + 2.0 * PAD);
+        assert!(measure("Hi", "line one\nline two\nline three", 0, None, false) > measure("Hi", "", 0, None, false));
+        assert!(measure("Hi", "", 2, None, false) > measure("Hi", "", 0, None, false));
+        assert_eq!(measure("Hi", "a body", 0, None, true), measure("Hi", "a body", 0, None, false) + PROGRESS_ROOM);
     }
 }
 

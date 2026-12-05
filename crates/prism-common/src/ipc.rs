@@ -96,6 +96,9 @@ pub enum NotifOverlayMessage {
         /// Show `image` as a large preview (see Notification::preview).
         #[serde(default)]
         preview: bool,
+        /// Progress in percent (see Notification::progress).
+        #[serde(default)]
+        progress: Option<u8>,
     },
     Dismiss {
         id: u32,

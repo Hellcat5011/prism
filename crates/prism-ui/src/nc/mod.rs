@@ -1392,6 +1392,7 @@ impl NcView {
                 };
                 let ph = crate::toasts::preview_height(entry_preview(n), tw);
                 let pic = if ph > 0.0 { 8.0 + ph } else { 0.0 };
+                let pic = pic + if n.progress.is_some() { crate::toasts::PROGRESS_ROOM } else { 0.0 };
                 let (_, _, _, _, rows_h) = entry_actions(cr, 0.0, 0.0, tw, n);
                 let reply = if self.reply.as_ref().is_some_and(|(id, _)| *id == n.id) { 8.0 + REPLY_H } else { 0.0 };
                 (ENTRY_PAD + text + pic + (8.0 + rows_h) * reveal + reply + ENTRY_PAD, reveal, show_summary)
@@ -1480,6 +1481,10 @@ impl NcView {
                     let (bw, gap) = if show_summary { (tw, 2.0) } else { (tw - tmw - 8.0, 0.0) };
                     let (_, bh) = cb::draw_pango_text_wrapped(cr, tx, by + gap, &body, &font(13.0, ""), alpha(p.fg, 0.85), bw as i32, Some(8));
                     by += gap + bh as f64;
+                }
+                if let Some(v) = n.progress {
+                    crate::toasts::draw_progress(cr, tx, by + crate::toasts::PROGRESS_ROOM - crate::toasts::PROGRESS_H, tw, v, p.fg, 1.0);
+                    by += crate::toasts::PROGRESS_ROOM;
                 }
                 // Screenshot-style preview picture across the entry.
                 if let Some(path) = entry_preview(n) {

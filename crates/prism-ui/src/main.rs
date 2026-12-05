@@ -2496,6 +2496,7 @@ fn main() {
             actions: Vec::new(),
             desktop_entry: String::new(),
             preview: false,
+            progress: args.get(4).and_then(|v| v.parse().ok()),
         }),
         _ => None,
     };

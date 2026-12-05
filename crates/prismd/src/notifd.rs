@@ -40,6 +40,11 @@ pub struct Incoming {
     pub suppress_sound: bool,
     /// Popup duration in ms; 0 = stays until dismissed (critical).
     pub timeout_ms: u32,
+    /// Only update `replaces_id`, never post anew (Prism's private hint "x-prism-update-only":
+    /// a countdown tick must not bring back a notification closed meanwhile).
+    pub update_only: bool,
+    /// Progress in percent (hint "value", 0-100), shown as a bar.
+    pub progress: Option<u8>,
 }
 
 impl Incoming {
@@ -212,7 +217,25 @@ fn normalise(
         transient: bool_hint("transient"),
         suppress_sound: bool_hint("suppress-sound"),
         timeout_ms: popup_timeout(expire_timeout, urgency),
+        update_only: replaces_id != 0 && bool_hint("x-prism-update-only"),
+        progress: progress_hint(hints.get("value").map(|v| &**v)),
     }
+}
+
+/// The "value" hint: an int (any width, some senders use unsigned or 64-bit) clamped to 0-100.
+fn progress_hint(v: Option<&Value>) -> Option<u8> {
+    let n: i64 = match v? {
+        Value::I32(n) => *n as i64,
+        Value::U32(n) => *n as i64,
+        Value::I64(n) => *n,
+        Value::U64(n) => (*n).min(100) as i64,
+        Value::I16(n) => *n as i64,
+        Value::U16(n) => *n as i64,
+        Value::U8(n) => *n as i64,
+        Value::F64(n) => n.round() as i64,
+        _ => return None,
+    };
+    Some(n.clamp(0, 100) as u8)
 }
 
 /// QML NotificationManager rule: the sender's timeout (seconds tolerated when <= 100) clamped
@@ -334,6 +357,27 @@ mod tests {
         assert_eq!(n.desktop_entry, "firefox");
         assert_eq!(n.actions, vec![("default".into(), "Open".into()), ("reply".into(), "Reply".into())]);
         assert_eq!(n.icon.as_deref(), Some("firefox"));
+    }
+
+    #[test]
+    fn progress_from_any_int() {
+        assert_eq!(progress_hint(Some(&Value::I32(42))), Some(42));
+        assert_eq!(progress_hint(Some(&Value::U32(150))), Some(100));
+        assert_eq!(progress_hint(Some(&Value::I32(-5))), Some(0));
+        assert_eq!(progress_hint(Some(&Value::from("50"))), None);
+        assert_eq!(progress_hint(None), None);
+    }
+
+    /// A countdown tick only updates; it never posts a closed notification anew.
+    #[test]
+    fn update_only_needs_an_id() {
+        let mut hints = HashMap::new();
+        hints.insert("x-prism-update-only".to_string(), OwnedValue::from(true));
+        let n = normalise("Displays".into(), 7, "".into(), "s".into(), "b".into(), vec![], &hints, -1);
+        assert!(n.update_only);
+        assert!(!n.wants_sound());
+        let n = normalise("Displays".into(), 0, "".into(), "s".into(), "b".into(), vec![], &hints, -1);
+        assert!(!n.update_only);
     }
 }
 

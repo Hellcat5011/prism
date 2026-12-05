@@ -157,8 +157,15 @@ pub(crate) fn ask(conn: &Connection, summary: &str, body: &str, icon: &str, acti
     ask_as(conn, "Bluetooth", summary, body, icon, actions, timeout)
 }
 
-/// `ask`, posted as `app` (drives.rs).
+/// `ask`, posted as `app` (drives.rs, displays.rs). With a timeout, `{secs}` in `body` counts
+/// down: the notification is updated in place every second until it is answered or expires.
 pub(crate) fn ask_as(conn: &Connection, app: &str, summary: &str, body: &str, icon: &str, actions: &[&str], timeout: Option<Duration>) -> Option<String> {
+    let started = std::time::Instant::now();
+    let left = move |t: Duration| t.saturating_sub(started.elapsed()).as_secs_f64().ceil() as u64;
+    let body_now = |t: Option<Duration>| match t {
+        Some(t) => body.replace("{secs}", &left(t).to_string()),
+        None => body.to_string(),
+    };
     let proxy = zbus::blocking::Proxy::new(conn, NOTIF, NOTIF_PATH, NOTIF).ok()?;
     let signals = proxy.receive_all_signals().ok()?;
     let mut hints: HashMap<&str, Value> = HashMap::new();
@@ -167,9 +174,34 @@ pub(crate) fn ask_as(conn: &Connection, app: &str, summary: &str, body: &str, ic
     if timeout.is_some() {
         hints.insert("urgency", Value::U8(2));
     }
-    let reply = conn.call_method(Some(NOTIF), NOTIF_PATH, Some(NOTIF), "Notify", &(app, 0u32, icon, summary, body, actions.to_vec(), hints, -1i32)).ok()?;
+    let first = body_now(timeout);
+    let reply = conn.call_method(Some(NOTIF), NOTIF_PATH, Some(NOTIF), "Notify", &(app, 0u32, icon, summary, first.as_str(), actions.to_vec(), hints.clone(), -1i32)).ok()?;
     let id: u32 = reply.body().deserialize().ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
+    // The countdown: one update a second, only while the notification still exists.
+    let ticking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    if let Some(t) = timeout.filter(|_| body.contains("{secs}")) {
+        let (conn, ticking, app, icon, summary) = (conn.clone(), ticking.clone(), app.to_string(), icon.to_string(), summary.to_string());
+        let (body, actions): (String, Vec<String>) = (body.to_string(), actions.iter().map(|a| a.to_string()).collect());
+        let mut hints: HashMap<String, zbus::zvariant::OwnedValue> = hints.into_iter().filter_map(|(k, v)| Some((k.to_string(), v.try_to_owned().ok()?))).collect();
+        hints.insert("x-prism-update-only".into(), Value::Bool(true).try_to_owned().unwrap());
+        std::thread::spawn(move || {
+            let mut shown = left(t);
+            while ticking.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                let now = left(t);
+                if now == shown {
+                    continue;
+                }
+                shown = now;
+                if now == 0 || !ticking.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let text = body.replace("{secs}", &now.to_string());
+                let _ = conn.call_method(Some(NOTIF), NOTIF_PATH, Some(NOTIF), "Notify", &(app.as_str(), id, icon.as_str(), summary.as_str(), text.as_str(), &actions, &hints, -1i32));
+            }
+        });
+    }
     std::thread::spawn(move || {
         for m in signals {
             let member = m.header().member().map(|s| s.to_string()).unwrap_or_default();
@@ -190,18 +222,19 @@ pub(crate) fn ask_as(conn: &Connection, app: &str, summary: &str, body: &str, ic
         Some(t) => rx.recv_timeout(t).ok().flatten(),
         None => rx.recv().ok().flatten(),
     };
+    ticking.store(false, std::sync::atomic::Ordering::Relaxed);
     if r.is_none() {
         let _ = conn.call_method(Some(NOTIF), NOTIF_PATH, Some(NOTIF), "CloseNotification", &(id,));
     }
     r
 }
 
-/// A notification without actions, posted from its own thread.
-pub(crate) fn ask_detached(summary: &str, body: &str, icon: &str) {
-    let (s, b, i) = (summary.to_string(), body.to_string(), icon.to_string());
+/// A notification without actions, posted as `app` from its own thread.
+pub(crate) fn ask_detached(app: &str, summary: &str, body: &str, icon: &str) {
+    let (a, s, b, i) = (app.to_string(), summary.to_string(), body.to_string(), icon.to_string());
     std::thread::spawn(move || {
         if let Ok(c) = Connection::session() {
-            ask(&c, &s, &b, &i, &[], None);
+            ask_as(&c, &a, &s, &b, &i, &[], None);
         }
     });
 }
@@ -214,7 +247,7 @@ fn authorize(transfer: &str) -> Option<String> {
     let name = Path::new(&raw).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty() && n != "." && n != "..").unwrap_or_else(|| "received-file".into());
     let session = str_of(&t, "Session");
     let from = device_name(&str_of(&get_all(&conn, OBEX, &session, "org.bluez.obex.Session1"), "Destination"));
-    let body = format!("{from} wants to send {name}{}", human_size(u64_of(&t, "Size")));
+    let body = format!("{from} wants to send {name}{}. Declined in {{secs}} seconds.", human_size(u64_of(&t, "Size")));
     let answer = ask(&conn, "Incoming file", &body, "bluetooth", &["accept", "Accept", "decline", "Decline"], Some(Duration::from_secs(ASK_SECS)));
     if answer.as_deref() != Some("accept") {
         eprintln!("[prismd/obex] declined {name} from {from}");
@@ -244,7 +277,7 @@ fn follow(conn: Connection, signals: zbus::blocking::proxy::SignalIterator<'stat
         }
     }
     if status != "complete" || file.is_empty() {
-        ask_detached("Transfer failed", &format!("{name} from {from} was not received."), "dialog-error");
+        ask_detached("Bluetooth", "Transfer failed", &format!("{name} from {from} was not received."), "dialog-error");
         return;
     }
     let dir = prism_common::config::expand_home(&DOWNLOAD_DIR.lock().unwrap());

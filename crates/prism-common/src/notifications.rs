@@ -34,6 +34,9 @@ pub struct Notification {
     /// action).
     #[serde(default)]
     pub reply_placeholder: String,
+    /// Progress in percent (hint "value"), shown as a bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
     /// Snoozed: hidden until this Unix time, then shown again as new (0 = not snoozed).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub snoozed_until: u64,
@@ -64,6 +67,7 @@ impl Notification {
             image: None,
             preview: false,
             reply_placeholder: String::new(),
+            progress: None,
             snoozed_until: 0,
         }
     }

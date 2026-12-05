@@ -36,6 +36,8 @@ use crate::waker::Waker;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+/// Room for a slider's value ("100 MB/s", "No limit") before its track.
+const SLIDER_LABEL_W: f64 = 64.0;
 pub const TABS: [&str; 19] = prism_common::ipc::SETTINGS_TABS;
 /// Undo steps kept per Settings session.
 const UNDO_LIMIT: usize = 100;
@@ -1694,7 +1696,10 @@ impl SettingsView {
         if synced.keyring_unlock_at_login != pam || synced.prism_keyring != own {
             synced.keyring_unlock_at_login = pam;
             synced.prism_keyring = own;
-            let _ = synced.save();
+            // Tests build views from made-up settings: never write those over the user's.
+            if !cfg!(test) {
+                let _ = synced.save();
+            }
         }
         let config = &synced;
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
@@ -2442,8 +2447,10 @@ impl SettingsView {
                     let shown = sv.animated((max - min).abs() * 0.001);
                     let v = if shown == to { to } else { (shown / step).round() * step };
                     let label = fmt(v);
-                    draw_in_box(cr, &label, &TextStyle { family: &p.family, px: 12.0, bold: true, color: p.fg }, cx, mid - 9.0, 60.0, 18.0, Align::Start);
-                    let sr = Rect { x: cx + 66.0, y: mid - 12.0, w: control_w - 76.0, h: 24.0 };
+                    draw_in_box(cr, &label, &TextStyle { family: &p.family, px: 12.0, bold: true, color: p.fg }, cx, mid - 9.0, SLIDER_LABEL_W, 18.0, Align::Start);
+                    // The knob is centred on the track's ends: keep it clear of the label.
+                    let tx = cx + SLIDER_LABEL_W + uikit::SLIDER_KNOB + 4.0;
+                    let sr = Rect { x: tx, y: mid - 12.0, w: cx + control_w - uikit::SLIDER_KNOB - tx, h: 24.0 };
                     let held = self.press_fade.level(Hit::Control(i), self.drag == Some(i), style);
                     uikit::slider(cr, sr, (shown - min) / (max - min), hov, held, &p);
                     if held > 0.0 {
@@ -2887,7 +2894,14 @@ impl SettingsView {
         if let Some(h) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) {
             return Some(h);
         }
-        self.control_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Hit::Control(*i))
+        self.control_rects
+            .iter()
+            .find(|(i, r)| {
+                // A slider's knob reaches past the track's ends by its radius.
+                let k = if matches!(self.rows[*i].control, Control::Slider { .. }) { uikit::SLIDER_KNOB } else { 0.0 };
+                Rect { x: r.x - k, y: r.y, w: r.w + 2.0 * k, h: r.h }.contains(x, y)
+            })
+            .map(|(i, _)| Hit::Control(*i))
     }
 
     /// Pointer motion; returns true if a redraw is needed.
@@ -4200,6 +4214,50 @@ mod tests {
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::*;
+    use crate::cairo_backend::*;
+
+    /// A slider's knob takes clicks all over, also at either end of its track (it is centred on
+    /// the ends), and its value label fits in front of the knob.
+    #[test]
+    fn slider_knobs_take_clicks_at_both_ends() {
+        let before = std::fs::read(Config::config_path()).ok();
+        let cfg = Config::default();
+        let theme = Theme::default();
+        let style = Style::new(&cfg, &theme);
+        let mut view = SettingsView::new(&cfg, Waker::new().expect("waker"));
+        view.tab = TABS.iter().position(|t| *t == "Downloads").expect("Downloads tab");
+        unsafe {
+            let surf = cairo_image_surface_create(0, 1480, 1000);
+            let cr = cairo_create(surf);
+            for _ in 0..3 {
+                view.draw(cr, Rect { x: 0.0, y: 0.0, w: 1480.0, h: 1000.0 }, &style, &theme);
+            }
+            let sliders: Vec<(usize, Rect)> = view.control_rects.iter().copied().filter(|(i, _)| matches!(view.rows[*i].control, Control::Slider { .. })).collect();
+            assert!(!sliders.is_empty(), "no sliders drawn");
+            for (i, r) in sliders {
+                let cy = r.y + r.h / 2.0;
+                for end in [r.x, r.x + r.w] {
+                    for dx in [-uikit::SLIDER_KNOB + 1.0, -4.0, 0.0, 4.0, uikit::SLIDER_KNOB - 1.0] {
+                        assert_eq!(view.hit_at(end + dx, cy), Some(Hit::Control(i)), "{} at {dx:+} from an end", view.rows[i].title);
+                    }
+                }
+                if let Control::Slider { min, max, fmt, .. } = &view.rows[i].control {
+                    for v in [*min, *max] {
+                        let (w, _) = measure_pango_text(cr, &fmt(v), &format!("{} Bold 12px", style.font_family), 1000, Some(1));
+                        assert!((w as f64) <= SLIDER_LABEL_W, "{}: \"{}\" is {w} px wide", view.rows[i].title, fmt(v));
+                    }
+                }
+            }
+            cairo_destroy(cr);
+            cairo_surface_destroy(surf);
+        }
+        assert_eq!(std::fs::read(Config::config_path()).ok(), before, "the test wrote config.json");
+    }
 }
 
 #[cfg(test)]

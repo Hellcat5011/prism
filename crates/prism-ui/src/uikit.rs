@@ -56,6 +56,9 @@ pub fn switch_pressed(cr: *mut Cairo, r: Rect, on: f64, hover: f64, press: f64, 
 /// Horizontal slider; `t` in 0..1.
 /// `hover`: hover (or drag) level 0..1; the knob grows with it. `held` (0..1, being dragged)
 /// thickens the track.
+/// Largest radius of a slider's knob (hovered), centred on the track's ends at 0 and 1.
+pub const SLIDER_KNOB: f64 = 10.5;
+
 pub fn slider(cr: *mut Cairo, r: Rect, t: f64, hover: f64, held: f64, p: &Palette) {
     let t = t.clamp(0.0, 1.0);
     let cy = r.y + r.h / 2.0;

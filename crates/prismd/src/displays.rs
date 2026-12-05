@@ -44,7 +44,7 @@ pub fn apply(cfg: &Config) {
                 drop(baseline);
                 if !startup {
                     restore_config(base.1);
-                    crate::obex::ask_detached("Display settings not applied", &e, "dialog-error");
+                    crate::obex::ask_detached("Displays", "Display settings not applied", &e, "dialog-error");
                 }
                 return;
             }
@@ -56,7 +56,7 @@ pub fn apply(cfg: &Config) {
         };
         let conn = zbus::blocking::Connection::session().ok();
         let keep = conn.as_ref().and_then(|c| {
-            crate::obex::ask(c, "Keep these display settings?", &format!("They are undone in {CONFIRM_SECS} seconds."), "video-display", &["keep", "Keep", "revert", "Revert"], Some(Duration::from_secs(CONFIRM_SECS)))
+            crate::obex::ask_as(c, "Displays", "Keep these display settings?", "They are undone in {secs} seconds unless you keep them.", "video-display", &["keep", "Keep", "revert", "Revert"], Some(Duration::from_secs(CONFIRM_SECS)))
         });
         let mut baseline = BASELINE.lock().unwrap();
         if !is_latest() {

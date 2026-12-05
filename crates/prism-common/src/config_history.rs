@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::Config;
 
 /// Snapshots kept.
-const KEEP: usize = 20;
+const KEEP: usize = 10;
 
 fn history_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")

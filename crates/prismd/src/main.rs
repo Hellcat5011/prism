@@ -488,6 +488,7 @@ fn popup_for(n: &Notification) -> prism_common::NotifOverlayMessage {
         actions: n.actions.clone(),
         desktop_entry: n.desktop_entry.clone(),
         preview: n.preview,
+        progress: n.progress,
     }
 }
 
@@ -504,8 +505,12 @@ impl notifd::Handler for NotifHandler {
         n.image = i.image;
         n.preview = i.preview;
         n.reply_placeholder = i.reply_placeholder;
+        n.progress = i.progress;
         let (popup, silent) = {
             let mut st = lock_state(&state);
+            if i.update_only && st.notifications.get(i.replaces_id).is_none() {
+                return 0;
+            }
             let quiet = st.quiet_for(&n.app_name, &n.desktop_entry);
             if i.transient {
                 n.id = if i.replaces_id != 0 { i.replaces_id } else { st.notifications.reserve_id() };
