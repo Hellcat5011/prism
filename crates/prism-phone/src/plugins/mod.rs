@@ -6,6 +6,7 @@ pub mod mousepad;
 pub mod mpris;
 pub mod notifications;
 pub mod share;
+pub mod telephony;
 
 use crate::core::{Core, Shared};
 use crate::notify::{self, Note};
@@ -27,6 +28,7 @@ pub const INCOMING: &[&str] = &[
     "kdeconnect.notification",
     "kdeconnect.share.request",
     "kdeconnect.share.request.update",
+    "kdeconnect.telephony",
 ];
 
 /// Packet types we send (the phone enables its matching receivers).
@@ -43,6 +45,7 @@ pub const OUTGOING: &[&str] = &[
     "kdeconnect.notification.action",
     "kdeconnect.notification.reply",
     "kdeconnect.share.request",
+    "kdeconnect.telephony.request_mute",
 ];
 
 /// Plugin state that is not part of the per-device view.
@@ -53,6 +56,7 @@ pub struct PluginState {
     pub share: share::ShareState,
     /// Queue of the worker that serves the PC's media players.
     pub mpris: Option<std::sync::mpsc::Sender<mpris::Msg>>,
+    pub calls: telephony::CallState,
 }
 
 /// A paired device just connected (or just got paired).
@@ -70,6 +74,7 @@ pub fn on_disconnected(core: &mut Core, id: &str) {
         d.view.media = None;
         d.view.notifications.clear();
     }
+    telephony::on_disconnected(core, id);
 }
 
 pub fn tick(_core: &mut Core) {}
@@ -82,6 +87,7 @@ pub fn handle(core: &mut Core, id: &str, p: &Packet) {
         "kdeconnect.mpris.request" => return mpris::handle(core, id, p),
         "kdeconnect.notification" => return notifications::handle(core, id, p),
         "kdeconnect.share.request" | "kdeconnect.share.request.update" => return share::handle(core, id, p),
+        "kdeconnect.telephony" => return telephony::handle(core, id, p),
         _ => {}
     }
     let Some(dev) = core.devices.get_mut(id) else { return };
@@ -162,6 +168,8 @@ pub fn on_desktop_action(shared: &Shared, key: &str, action: &str) {
         }
     } else if key.starts_with("notif:") {
         notifications::desktop_action(&mut core, key, action);
+    } else if key.starts_with("call:") {
+        telephony::desktop_action(&mut core, key, action);
     } else {
         share::desktop_action(key, action);
     }

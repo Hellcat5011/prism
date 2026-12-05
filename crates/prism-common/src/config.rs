@@ -256,6 +256,16 @@ pub struct Config {
     pub phone_notifications: bool,
     #[serde(default = "default_true")]
     pub phone_notification_popups: bool,
+    /// A notification when the phone rings (with Mute) or a call was missed.
+    #[serde(default = "default_true")]
+    pub phone_call_notifications: bool,
+    /// Pause the PC's media players during calls: "ringing" (from the first ring),
+    /// "talking" (once answered) or "off". Resumed when the call ends.
+    #[serde(default = "default_phone_call_pause")]
+    pub phone_call_pause: String,
+    /// Also mute the sound during calls (unmuted after, unless it was muted before).
+    #[serde(default)]
+    pub phone_call_mute: bool,
     /// Received files land here (`~` is expanded).
     #[serde(default = "default_phone_download_dir")]
     pub phone_download_dir: String,
@@ -539,6 +549,10 @@ pub fn expand_home(p: &str) -> std::path::PathBuf {
         None if p == "~" => std::path::PathBuf::from(home),
         None => std::path::PathBuf::from(p),
     }
+}
+
+fn default_phone_call_pause() -> String {
+    "ringing".into()
 }
 
 fn default_phone_download_dir() -> String {
@@ -1276,6 +1290,9 @@ impl Default for Config {
             phone_media_control: true,
             phone_notifications: true,
             phone_notification_popups: true,
+            phone_call_notifications: true,
+            phone_call_pause: default_phone_call_pause(),
+            phone_call_mute: false,
             phone_download_dir: default_phone_download_dir(),
             phone_open_received: false,
             phone_tray: false,
