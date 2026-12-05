@@ -21,7 +21,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm --needed git rust clang pkgconf wayland libxkbcommon cairo pango \
-            gdk-pixbuf2 gtk3 dbus ffmpeg pipewire pam
+            gdk-pixbuf2 gtk3 dbus ffmpeg pipewire pam libusb
       - uses: actions/checkout@v4
       - name: Cache Cargo downloads
         uses: actions/cache@v4
@@ -56,7 +56,7 @@ jobs:
       - name: Pack the archive for ~/.local installs
         run: |
           mkdir -p target/release
-          for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd; do
+          for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-mirror prism-rec prism-video prism-secretd; do
             cp "/tmp/pkg/src/prism-$VERSION/target/release/$b" target/release/
           done
           cp "/tmp/pkg/src/prism-$VERSION/target/release/libpam_prism_keyring.so" target/release/

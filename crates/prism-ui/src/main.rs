@@ -22,6 +22,7 @@ mod lyrics;
 mod nc;
 mod osd;
 mod phone;
+mod mirror_client;
 mod phone_client;
 mod keyring_prompter;
 mod secret_prompter;

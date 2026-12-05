@@ -266,6 +266,22 @@ pub struct Config {
     /// Also mute the sound during calls (unmuted after, unless it was muted before).
     #[serde(default)]
     pub phone_call_mute: bool,
+    /// Phone mirroring (prism-mirror, opt in): the Phone card's Mirror tile and page.
+    #[serde(default)]
+    pub phone_mirror_enabled: bool,
+    /// Phone mirror: the phone's sound plays here too (Android 11+).
+    #[serde(default = "default_true")]
+    pub phone_mirror_audio: bool,
+    /// Longest side of the mirrored picture in pixels; 0 = the phone's own resolution.
+    #[serde(default = "default_phone_mirror_max_size")]
+    pub phone_mirror_max_size: u32,
+    #[serde(default = "default_phone_mirror_bitrate")]
+    pub phone_mirror_bitrate_mbps: u32,
+    #[serde(default = "default_phone_mirror_fps")]
+    pub phone_mirror_max_fps: u32,
+    /// Turn the phone's own screen off while mirroring (it keeps working).
+    #[serde(default)]
+    pub phone_mirror_screen_off: bool,
     /// Received files land here (`~` is expanded).
     #[serde(default = "default_phone_download_dir")]
     pub phone_download_dir: String,
@@ -549,6 +565,18 @@ pub fn expand_home(p: &str) -> std::path::PathBuf {
         None if p == "~" => std::path::PathBuf::from(home),
         None => std::path::PathBuf::from(p),
     }
+}
+
+fn default_phone_mirror_max_size() -> u32 {
+    1920
+}
+
+fn default_phone_mirror_bitrate() -> u32 {
+    8
+}
+
+fn default_phone_mirror_fps() -> u32 {
+    60
 }
 
 fn default_phone_call_pause() -> String {
@@ -1293,6 +1321,12 @@ impl Default for Config {
             phone_call_notifications: true,
             phone_call_pause: default_phone_call_pause(),
             phone_call_mute: false,
+            phone_mirror_enabled: false,
+            phone_mirror_audio: true,
+            phone_mirror_max_size: default_phone_mirror_max_size(),
+            phone_mirror_bitrate_mbps: default_phone_mirror_bitrate(),
+            phone_mirror_max_fps: default_phone_mirror_fps(),
+            phone_mirror_screen_off: false,
             phone_download_dir: default_phone_download_dir(),
             phone_open_received: false,
             phone_tray: false,

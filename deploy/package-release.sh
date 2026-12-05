@@ -10,7 +10,7 @@
 # (.github/workflows/release.yml does, for every v* tag). A .sha256 file is written next to it.
 set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd)
+BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-mirror prism-rec prism-video prism-secretd)
 
 BUILD=1
 for arg in "$@"; do
@@ -49,6 +49,9 @@ cp -r "$REPO_DIR/deploy" "$STAGE/"
 mkdir -p "$STAGE/scripts" "$STAGE/assets"
 cp "$REPO_DIR"/scripts/*.py "$REPO_DIR"/scripts/*.sh "$STAGE/scripts/"
 cp -r "$REPO_DIR/assets/logo" "$REPO_DIR/assets/wallpapers" "$STAGE/assets/"
+# prism-mirror carries scrcpy-server (Apache-2.0), which it runs on the phone.
+mkdir -p "$STAGE/assets/scrcpy"
+cp "$REPO_DIR/assets/scrcpy/LICENSE" "$STAGE/assets/scrcpy/"
 cp -r "$REPO_DIR/man" "$STAGE/"
 cp "$REPO_DIR/LICENSE" "$REPO_DIR/README.md" "$STAGE/"
 mkdir -p "$STAGE/docs"

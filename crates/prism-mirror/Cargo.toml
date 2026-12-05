@@ -1,0 +1,17 @@
+[package]
+name = "prism-mirror"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-adb = { path = "../prism-adb" }
+prism-common = { path = "../prism-common" }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+xkbcommon = { version = "0.8", features = ["wayland"] }
+pipewire = { version = "0.10", features = ["v0_3_34"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }

@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/prism-adb",
     "crates/prism-common",
     "crates/prism-capture",
     "crates/prism-ctl",
     "crates/prism-download",
     "crates/prism-lock",
+    "crates/prism-mirror",
     "crates/prism-phone",
     "crates/prism-rec",
     "crates/prism-secret",

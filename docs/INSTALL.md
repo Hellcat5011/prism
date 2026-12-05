@@ -127,7 +127,7 @@ systemctl --user enable --now prismd
 > recompile only what changed. The prebuilt release above skips this.
 
 The installer checks the build dependencies, builds the workspace and installs:
-- the binaries (`prismd`, `prism-ui`, `prism-ctl`, `prism-native-host`, `prism-lock`, `prism-phoned`, `prism-rec`,
+- the binaries (`prismd`, `prism-ui`, `prism-ctl`, `prism-native-host`, `prism-lock`, `prism-phoned`, `prism-mirror`, `prism-rec`,
   `prism-video`) to `~/.local/bin/`;
 - helper scripts to `~/.local/share/prism/scripts/`, and Prism's own wallpaper (the logo on #1A1B26) to
   `~/.local/share/prism/wallpapers/prism.png`, shown on first start with the built-in wallpaper engine until you

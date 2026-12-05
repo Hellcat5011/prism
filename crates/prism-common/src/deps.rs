@@ -143,6 +143,7 @@ pub const DEPS: &[Dep] = &[
     Dep { name: "ddcutil", probe: Probe::Cmd("ddcutil"), what: "brightness of external monitors", arch: "ddcutil", level: Level::Optional, applies: always },
     Dep { name: "tesseract", probe: Probe::Cmd("tesseract"), what: "Copy text from the screen", arch: "tesseract tesseract-data-eng", level: Level::Optional, applies: always },
     Dep { name: "wtype", probe: Probe::Cmd("wtype"), what: "typing an emoji from the emoji picker", arch: "wtype", level: Level::Optional, applies: always },
+    Dep { name: "android-udev", probe: Probe::AnyPath(&["/usr/lib/udev/rules.d/51-android.rules", "/etc/udev/rules.d/51-android.rules"]), what: "phone mirroring over USB (access to the phone's debugging interface)", arch: "android-udev", level: Level::Optional, applies: always },
     Dep { name: "plocate", probe: Probe::Cmd("plocate"), what: "finding files in Search", arch: "plocate", level: Level::Optional, applies: always },
     Dep { name: "checkupdates", probe: Probe::Cmd("checkupdates"), what: "counting package updates", arch: "pacman-contrib", level: Level::Optional, applies: is_arch },
     Dep {

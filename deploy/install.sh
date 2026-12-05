@@ -25,7 +25,7 @@ SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 SHARE_DIR="$DATA_HOME/prism"
-BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd)
+BINARIES=(prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-mirror prism-rec prism-video prism-secretd)
 GREETER_BIN=/usr/local/bin/prism-lock
 GREETD_CONF=/etc/greetd/config.toml
 # pam_prism_keyring for a manual install (the package's is /usr/lib/security/pam_prism_keyring.so).
@@ -473,6 +473,7 @@ if command -v pkg-config >/dev/null 2>&1; then
         "libswscale:ffmpeg"
         "libswresample:ffmpeg"
         "libpipewire-0.3:pipewire (development files)"
+        "libusb-1.0:libusb"
     )
     for d in "${deps[@]}"; do
         pkg-config --exists "${d%%:*}" || missing+=("${d%%:*} (${d#*:})")

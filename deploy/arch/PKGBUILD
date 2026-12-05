@@ -16,7 +16,7 @@ url='https://github.com/Hellcat5011/prism'
 license=('GPL-3.0-or-later' 'OFL-1.1')
 depends=(
     'cairo' 'dbus' 'ffmpeg' 'fontconfig' 'gcc-libs' 'gdk-pixbuf2' 'glib2' 'glibc' 'gtk3'
-    'libxkbcommon' 'pam' 'pango' 'pipewire' 'wayland' 'wireplumber' 'xdg-desktop-portal'
+    'libusb' 'libxkbcommon' 'pam' 'pango' 'pipewire' 'wayland' 'wireplumber' 'xdg-desktop-portal'
     'xdg-utils'
 )
 makedepends=('cargo' 'clang' 'pkgconf')
@@ -38,6 +38,7 @@ optdepends=(
     'tesseract: copy text from the screen'
     'tesseract-data-eng: copy text from the screen'
     'wtype: typing an emoji from the emoji picker'
+    'android-udev: phone mirroring over USB'
     'plocate: finding files in Search'
     'pacman-contrib: counting package updates'
     'python: keybinds viewer and depth wallpapers'
@@ -68,7 +69,7 @@ build() {
 package() {
     cd "prism-$pkgver"
     local b
-    for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-rec prism-video prism-secretd; do
+    for b in prismd prism-ui prism-ctl prism-native-host prism-lock prism-phoned prism-mirror prism-rec prism-video prism-secretd; do
         install -Dm755 "target/release/$b" "$pkgdir/usr/bin/$b"
     done
     # Unlocks Prism's keyring at login (lines in /etc/pam.d added by Settings > System > Use
@@ -108,6 +109,8 @@ package() {
     install -Dm644 deploy/fonts/PixelifySans-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/PixelifySans-OFL.txt"
     install -Dm644 deploy/fonts/WaterBrush-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/WaterBrush-OFL.txt"
     install -Dm644 deploy/fonts/Baloo2-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/Baloo2-OFL.txt"
+    # prism-mirror carries scrcpy-server (Apache-2.0), which it runs on the phone.
+    install -Dm644 assets/scrcpy/LICENSE "$pkgdir/usr/share/licenses/$pkgname/scrcpy-server-LICENSE"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 docs/INSTALL.md "$pkgdir/usr/share/doc/$pkgname/docs/INSTALL.md"
 }

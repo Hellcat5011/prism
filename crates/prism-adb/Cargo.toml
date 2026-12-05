@@ -1,0 +1,17 @@
+[package]
+name = "prism-adb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+ring = "0.17"
+rsa = { version = "0.9", features = ["sha1"] }
+sha1 = { version = "0.10", features = ["oid"] }
+curve25519-dalek = "4"
+base64 = "0.22"
+mdns-sd = "0.22"
+rusb = "0.9"

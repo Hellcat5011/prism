@@ -1,14 +1,17 @@
 //! Phone card (look of the Unison popover): battery ring, name and status with find-my-phone
 //! and send-clipboard buttons; Send Files and Notifications tiles; the phone's media with
-//! controls; transfers; settings and refresh. Sub-pages: phone notifications (with reply) and
-//! pairing. State comes from `phone_client` (prism-phoned); commands go back through it.
+//! controls; transfers; settings and refresh. Sub-pages: phone notifications (with reply),
+//! pairing, and phone mirroring (`phone_mirror_enabled`: a Mirror tile starts prism-mirror;
+//! its page pairs over Wireless debugging). State comes from `phone_client` (prism-phoned)
+//! and `mirror_client` (prism-mirror); commands go back through them.
 
 use prism_common::phone::{MediaCommand, PairStatus, PhoneCommand, PhoneDevice, PhoneMedia, PhoneState, TransferDirection};
 use prism_common::Theme;
 
 use crate::cairo_backend::{self as cb, Cairo};
 use crate::desktop::layout::Rect;
-use crate::launcher::{draw_query, Query, ENTER, ESC};
+use crate::launcher::{draw_query, Query, ENTER, ESC, TAB};
+use crate::mirror_client::{self, MirrorState};
 use crate::phone_client;
 use crate::svg;
 use crate::ui::Style;
@@ -36,6 +39,8 @@ const ICON_BACK: &str = "M19 12H5M12 19l-7-7 7-7";
 /// External link: opens the Phone card from the desktop widget.
 pub const ICON_OPEN: &str = "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6";
 const ICON_SEND: &str = "M22 2 11 13M22 2l-7 20-4-9-9-4z";
+const ICON_CAST: &str = "M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01";
+const ICON_MORE: &str = "M12 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM19 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM5 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2z";
 
 type Rgba = (f64, f64, f64, f64);
 
@@ -63,12 +68,19 @@ enum Act {
     SendReply,
     Dismiss(String),
     CancelTransfer(u64),
+    Mirror,
+    MirrorPage,
+    MirrorFind,
+    MirrorPair,
+    MirrorForget(String),
+    Focus(u8),
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Main,
     Notifications,
+    Mirror,
 }
 
 pub struct PhoneView {
@@ -82,6 +94,14 @@ pub struct PhoneView {
     /// Notification id being replied to, and the text.
     reply: Option<(String, Query)>,
     scroll: crate::ui::Scroller,
+    /// Settings > Phone > Phone Mirroring.
+    mirror_on: bool,
+    mirror_seen: u64,
+    mirror: MirrorState,
+    /// Pairing fields: address and code; which one has the keyboard (0, 1).
+    pair_addr: Query,
+    pair_code: Query,
+    focus: Option<u8>,
 }
 
 /// Unix milliseconds now.
@@ -169,7 +189,24 @@ impl PhoneView {
         phone_client::start(waker.clone());
         phone_client::clear_error();
         let (seen, state) = phone_client::snapshot();
-        PhoneView { waker, seen, state, page: Page::Main, hits: Vec::new(), hover: None, pointer: (0.0, 0.0), reply: None, scroll: crate::ui::Scroller::default() }
+        let mirror_on = prism_common::Config::load().phone_mirror_enabled;
+        PhoneView {
+            waker,
+            seen,
+            state,
+            page: Page::Main,
+            hits: Vec::new(),
+            hover: None,
+            pointer: (0.0, 0.0),
+            reply: None,
+            scroll: crate::ui::Scroller::default(),
+            mirror_on,
+            mirror_seen: mirror_client::generation(),
+            mirror: mirror_client::snapshot(),
+            pair_addr: Query::default(),
+            pair_code: Query::default(),
+            focus: None,
+        }
     }
 
     fn cmd(&self, c: PhoneCommand) {
@@ -237,12 +274,26 @@ impl PhoneView {
         y += 96.0 + 12.0;
 
         // Tiles.
-        let tw = (w - 12.0) / 2.0;
         let unread = d.notifications.len();
-        let tiles = [
+        let mut tiles = vec![
             (ICON_UPLOAD, "Send Files".to_string(), "Pick files to send".to_string(), Act::SendFiles, live),
             (ICON_BELL, "Notifications".to_string(), if unread == 0 { "None".into() } else { format!("{unread} from the phone") }, Act::NotifPage, true),
         ];
+        if self.mirror_on {
+            let m = &self.mirror;
+            let (sub, act) = if let Some(b) = &m.busy {
+                (b.trim_end_matches('…').to_string() + "…", Act::MirrorPage)
+            } else if m.running {
+                ("Mirroring now".to_string(), Act::MirrorPage)
+            } else if m.paired.is_empty() && m.searched && m.usb.is_empty() {
+                ("Set up first".to_string(), Act::MirrorPage)
+            } else {
+                ("Show and control".to_string(), Act::Mirror)
+            };
+            tiles.push((ICON_CAST, "Mirror".to_string(), sub, act, true));
+        }
+        let n = tiles.len() as f64;
+        let tw = (w - 12.0 * (n - 1.0)) / n;
         for (i, (icon, title, sub, act, en)) in tiles.into_iter().enumerate() {
             let r = Rect { x: x + i as f64 * (tw + 12.0), y, w: tw, h: 92.0 };
             let hov = en && self.hovered(&act);
@@ -252,7 +303,11 @@ impl PhoneView {
             cb::draw_pango_text(cr, r.x + 18.0, r.y + 46.0, &title, "Inter, Sans Bold 15px", alpha(style.fg, a), Some((r.w - 30.0) as i32));
             cb::draw_pango_text(cr, r.x + 18.0, r.y + 66.0, &sub, "Inter, Sans 12px", alpha(muted, a), Some((r.w - 30.0) as i32));
             if en {
-                self.hit(r, act);
+                self.hit(r, act.clone());
+            }
+            if matches!(act, Act::Mirror | Act::MirrorPage) {
+                // The page with pairing and the paired phones.
+                self.icon_button(cr, r.x + r.w - 38.0, r.y + 8.0, 30.0, ICON_MORE, Act::MirrorPage, style, true);
             }
         }
         y += 92.0 + 12.0;
@@ -485,6 +540,94 @@ impl PhoneView {
         self.footer(cr, c, style);
     }
 
+    fn draw_mirror(&mut self, cr: *mut Cairo, c: Rect, style: &Style) {
+        let (x, w) = (c.x + PAD, c.w - 2.0 * PAD);
+        let muted = alpha(style.fg, 0.62);
+        let m = self.mirror.clone();
+        self.icon_button(cr, x, c.y + PAD, 36.0, ICON_BACK, Act::Back, style, true);
+        cb::draw_pango_text(cr, x + 48.0, c.y + PAD + 6.0, "Phone Mirror", "Inter, Sans Bold 18px", style.fg, None);
+        let mut y = c.y + PAD + 52.0;
+
+        // Status line.
+        let (status, col) = if let Some(b) = &m.busy {
+            (b.clone(), muted)
+        } else if let Some(e) = &m.error {
+            (e.clone(), (0.95, 0.45, 0.45, 1.0))
+        } else if let Some(n) = &m.notice {
+            (n.clone(), style.accent)
+        } else if m.running {
+            ("The mirror window is open.".to_string(), style.accent)
+        } else {
+            (String::new(), muted)
+        };
+        if !status.is_empty() {
+            let (_, h) = cb::measure_pango_text(cr, &status, "Inter, Sans 13px", w as i32, Some(3));
+            cb::draw_pango_text_wrapped(cr, x, y, &status, "Inter, Sans 13px", col, w as i32, Some(3));
+            y += h as f64 + 12.0;
+        }
+
+        // Start, and the phones it can reach.
+        let can_start = !m.running && m.busy.is_none() && (!m.paired.is_empty() || !m.usb.is_empty());
+        if can_start {
+            self.pill(cr, x, y, "Start Mirroring", Act::Mirror, style, true);
+            y += 44.0;
+        }
+        for u in &m.usb {
+            let r = Rect { x, y, w, h: 48.0 };
+            cb::fill_rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0, alpha(style.fg, 0.06));
+            svg::draw_path(cr, ICON_PHONE, r.x + 14.0, r.y + 13.0, 22.0, style.fg, Some(1.8));
+            cb::draw_pango_text(cr, r.x + 48.0, r.y + 14.0, &format!("{u} · USB"), "Inter, Sans Semi-Bold 14px", style.fg, Some((r.w - 60.0) as i32));
+            y += r.h + 8.0;
+        }
+        for p in &m.paired {
+            let r = Rect { x, y, w, h: 48.0 };
+            cb::fill_rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0, alpha(style.fg, 0.06));
+            svg::draw_path(cr, ICON_PHONE, r.x + 14.0, r.y + 13.0, 22.0, style.fg, Some(1.8));
+            let name = if p.model.is_empty() { p.guid.clone() } else { p.model.clone() };
+            let online = m.online.contains(&p.guid);
+            let label = format!("{name} · {}", if online { "Wireless debugging on" } else if m.searched { "not found on the network" } else { "paired" });
+            cb::draw_pango_text(cr, r.x + 48.0, r.y + 14.0, &label, "Inter, Sans Semi-Bold 14px", style.fg, Some((r.w - 150.0) as i32));
+            self.pill(cr, r.x + r.w - 84.0, r.y + 9.0, "Forget", Act::MirrorForget(p.guid.clone()), style, false);
+            y += r.h + 8.0;
+        }
+        y += 8.0;
+
+        // Pairing.
+        cb::draw_pango_text(cr, x, y, "Pair over Wi-Fi", "Inter, Sans Bold 15px", style.fg, None);
+        y += 26.0;
+        let help = "On the phone: Settings \u{203a} Developer options \u{203a} Wireless debugging \u{203a} Pair device with pairing code. \
+                    Enter the address and code it shows (the address fills in by itself when the phone is found).";
+        let (_, hh) = cb::measure_pango_text(cr, help, "Inter, Sans 12px", w as i32, Some(4));
+        cb::draw_pango_text_wrapped(cr, x, y, help, "Inter, Sans 12px", muted, w as i32, Some(4));
+        y += hh as f64 + 10.0;
+        let fields = [(0u8, w * 0.6, "192.168.1.20:37099"), (1u8, w * 0.4 - 10.0, "Code")];
+        let mut fx = x;
+        for (i, fw, ph) in fields {
+            let r = Rect { x: fx, y, w: fw, h: 36.0 };
+            let focused = self.focus == Some(i);
+            cb::fill_rounded_rect(cr, r.x, r.y, r.w, r.h, 10.0, alpha(style.fg, if focused { 0.14 } else { 0.08 }));
+            let q = if i == 0 { &self.pair_addr } else { &self.pair_code };
+            if focused {
+                draw_query(cr, q, ph, r.x + 10.0, r.y, r.w - 20.0, r.h, "Inter, Sans 14px", style.fg, muted);
+            } else {
+                let (t, col) = if q.text.is_empty() { (ph, alpha(muted, 0.7)) } else { (q.text.as_str(), style.fg) };
+                cb::draw_pango_text(cr, r.x + 10.0, r.y + 9.0, t, "Inter, Sans 14px", col, Some((r.w - 20.0) as i32));
+            }
+            self.hit(r, Act::Focus(i));
+            fx += fw + 10.0;
+        }
+        y += 46.0;
+        let ready = m.busy.is_none() && !self.pair_addr.text.trim().is_empty() && !self.pair_code.text.trim().is_empty();
+        let pw = if ready { self.pill(cr, x, y, "Pair", Act::MirrorPair, style, true) } else { 0.0 };
+        if m.busy.is_none() {
+            self.pill(cr, x + if pw > 0.0 { pw + 10.0 } else { 0.0 }, y, "Search Again", Act::MirrorFind, style, false);
+        }
+        y += 44.0;
+        let notes = "Over USB: plug the phone in with USB debugging on; no pairing needed. \
+                     Some phones turn Wireless debugging off when they lock: unlock and turn it on again before mirroring.";
+        cb::draw_pango_text_wrapped(cr, x, y, notes, "Inter, Sans 12px", muted, w as i32, Some(5));
+    }
+
     fn draw_off(&mut self, cr: *mut Cairo, c: Rect, style: &Style) {
         let (x, w) = (c.x + PAD, c.w - 2.0 * PAD);
         cb::draw_pango_text(cr, x, c.y + PAD, "Phone", "Inter, Sans Bold 22px", style.fg, None);
@@ -517,6 +660,7 @@ impl PhoneView {
             Act::Back => {
                 self.page = Page::Main;
                 self.reply = None;
+                self.focus = None;
             }
             Act::Media(a) => self.cmd(PhoneCommand::Media { device: dev, action: a }),
             Act::Seek(bar) => {
@@ -552,6 +696,23 @@ impl PhoneView {
             }
             Act::SendReply => self.send_reply(),
             Act::CancelTransfer(id) => self.cmd(PhoneCommand::CancelTransfer { id }),
+            Act::Mirror => {
+                mirror_client::start(&self.waker);
+                self.mirror = mirror_client::snapshot();
+            }
+            Act::MirrorPage => {
+                self.page = Page::Mirror;
+                self.focus = None;
+                mirror_client::find(&self.waker);
+            }
+            Act::MirrorFind => mirror_client::find(&self.waker),
+            Act::MirrorPair => {
+                self.focus = None;
+                mirror_client::pair(self.pair_addr.text.clone(), self.pair_code.text.clone(), &self.waker);
+                self.pair_code = Query::default();
+            }
+            Act::MirrorForget(guid) => mirror_client::forget(guid, &self.waker),
+            Act::Focus(i) => self.focus = Some(i),
         }
         Effect::Redraw
     }
@@ -575,6 +736,7 @@ impl CardView for PhoneView {
             Some(st) => match st.primary().cloned() {
                 None => self.draw_pairing(cr, card, style, st),
                 Some(d) if self.page == Page::Notifications => self.draw_notifications(cr, card, style, d),
+                Some(_) if self.page == Page::Mirror => self.draw_mirror(cr, card, style),
                 Some(d) => self.draw_main(cr, card, style, d),
             },
         }
@@ -622,6 +784,21 @@ impl CardView for PhoneView {
                 }
             }
         }
+        if let Some(f) = self.focus.filter(|_| self.page == Page::Mirror) {
+            match special {
+                ESC => self.focus = None,
+                TAB => self.focus = Some(1 - f),
+                ENTER if f == 0 => self.focus = Some(1),
+                ENTER => return self.run(Act::MirrorPair),
+                _ => {
+                    let q = if f == 0 { &mut self.pair_addr } else { &mut self.pair_code };
+                    if q.key(special, typed, ctrl).is_none() {
+                        return Effect::None;
+                    }
+                }
+            }
+            return Effect::Redraw;
+        }
         match special {
             ESC if self.page != Page::Main => {
                 self.page = Page::Main;
@@ -633,6 +810,21 @@ impl CardView for PhoneView {
     }
 
     fn poll(&mut self) -> bool {
+        let mg = mirror_client::generation();
+        if mg != self.mirror_seen {
+            self.mirror_seen = mg;
+            self.mirror = mirror_client::snapshot();
+            // A phone waiting to pair fills in its address.
+            if self.pair_addr.text.is_empty() {
+                if let Some(a) = self.mirror.pairing.first() {
+                    self.pair_addr = Query::default();
+                    for ch in a.chars() {
+                        self.pair_addr.key(0, Some(ch), false);
+                    }
+                }
+            }
+            return true;
+        }
         let seen = phone_client::generation();
         let playing = self.device().and_then(|d| d.media.as_ref()).is_some_and(|m| m.playing);
         if seen != self.seen {
