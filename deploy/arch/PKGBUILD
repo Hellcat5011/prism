@@ -8,7 +8,7 @@
 #
 # The release workflow (.github/workflows/release.yml) builds it for every v* tag.
 pkgname=prism-shell
-pkgver=0.3.6
+pkgver=0.3.7
 pkgrel=1
 pkgdesc='Wayland desktop shell: bar, dock, launcher, notifications, widgets, lock screen and greeter'
 arch=('x86_64')
