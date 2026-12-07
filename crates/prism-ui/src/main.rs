@@ -2628,7 +2628,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
     loop {
         res.take_preloaded();
         // Agent prompts (polkit, network secrets): one card at a time, above everything.
-        if prompt::pending() && !overlays.iter().any(|o| o.is_prompt()) {
+        if prompt::pending() && !overlays.iter().any(|o| o.is_prompt()) && !prompt::screen_locked() {
             match Overlay::open(&conn, &globals, UiMode::Prompt, &mut res, &waker) {
                 Ok(o) => overlays.push(o),
                 Err(e) => eprintln!("[prism-ui] cannot open prompt: {e}"),

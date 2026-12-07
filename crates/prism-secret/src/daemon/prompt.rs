@@ -178,9 +178,17 @@ pub fn unlock_asking(d: &Daemon, name: &str) -> bool {
             ("id", id.clone()),
         ];
         asked = true;
-        d.state().unlock_cards.insert(name.to_string(), id.clone());
+        d.state().unlock_cards.entry(name.to_string()).or_default().push(id.clone());
         let answer = ask::password(d.conn(), &props, false);
-        d.state().unlock_cards.remove(name);
+        {
+            let mut st = d.state();
+            if let Some(ids) = st.unlock_cards.get_mut(name) {
+                ids.retain(|i| *i != id);
+                if ids.is_empty() {
+                    st.unlock_cards.remove(name);
+                }
+            }
+        }
         match answer {
             // Closed: by the user, or because the keyring opened meanwhile (the lock screen).
             ask::Answer::Dismissed => return d.state().colls.get(name).is_some_and(|c| !c.locked()),
@@ -242,9 +250,10 @@ pub fn try_unlock(d: &Daemon, name: &str, pw: &[u8]) -> bool {
         }
     }
     announce_lock_state(d, name, false);
-    // An unlock card still open for it (behind the lock screen) has nothing left to ask.
-    let card = d.state().unlock_cards.get(name).cloned();
-    if let Some(id) = card {
+    // Unlock cards still open or queued for it (other apps', or behind the lock screen) have
+    // nothing left to ask.
+    let cards = d.state().unlock_cards.get(name).cloned().unwrap_or_default();
+    for id in cards {
         ask::done(d.conn(), &id);
     }
     true

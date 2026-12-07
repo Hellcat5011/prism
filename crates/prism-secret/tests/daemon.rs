@@ -741,3 +741,34 @@ fn an_unlock_card_closes_when_the_lock_screen_unlocks() {
     assert!(ok && out == "s3cret", "the waiting app gets its secret: {ok} {out}");
     assert!(sb2.prompter.lock().unwrap().done.contains(&id));
 }
+
+#[test]
+fn every_unlock_card_closes_when_the_lock_screen_unlocks() {
+    let sb = with_login("stale-many");
+    let conn = sb.conn();
+    prism_secret::client::lock_all(&conn).unwrap();
+    sb.prompter.lock().unwrap().hold = true;
+    // Three apps ask while the screen is locked: three cards wait behind the lock screen.
+    let sb2 = Arc::new(sb);
+    let apps: Vec<_> = (0..3)
+        .map(|_| {
+            let s = sb2.clone();
+            std::thread::spawn(move || s.tool(&["lookup", "service", "test", "user", "me"], None))
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sb2.asked().len() < 4 {
+        assert!(std::time::Instant::now() < deadline, "the unlock cards were never asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ids: Vec<String> = sb2.asked()[1..].iter().map(|p| p["id"].clone()).collect();
+    // The screen unlocks with the password: every card is closed, not only the last one.
+    assert!(sb2.unlock_with(b"pw"));
+    for t in apps {
+        let (ok, out) = t.join().unwrap();
+        assert!(ok && out == "s3cret", "each waiting app gets its secret: {ok} {out}");
+    }
+    let done = sb2.prompter.lock().unwrap().done.clone();
+    assert!(ids.iter().all(|id| done.contains(id)), "cards left open: {ids:?} done {done:?}");
+    assert_eq!(sb2.asked().len(), 4, "no card asked again");
+}

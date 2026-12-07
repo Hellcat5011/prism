@@ -127,8 +127,10 @@ pub struct State {
     pub prompts: HashMap<String, prompt::Pending>,
     /// The app behind each bus name seen (until it leaves the bus).
     pub apps: HashMap<String, access::App>,
-    /// The unlock card open for each collection (its prompter id).
-    pub unlock_cards: HashMap<String, String>,
+    /// The unlock cards open (or queued) for each collection, by prompter id: several apps
+    /// can ask for the same locked collection at once (while the screen is locked, say), and
+    /// every one of their cards closes once it opens.
+    pub unlock_cards: HashMap<String, Vec<String>>,
     /// Access answers for unidentified apps, (collection, app id): kept only while their bus
     /// connection lasts (the id ends with "@<unique name>").
     pub transient: HashMap<(String, String), bool>,

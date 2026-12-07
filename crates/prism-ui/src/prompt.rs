@@ -105,6 +105,8 @@ struct Pending {
     req: Request,
     answers: Sender<Option<Vec<String>>>,
     verdict: Receiver<Verdict>,
+    /// A `Retry` message sent while it waited in the queue (shown when it opens).
+    warning: Option<String>,
 }
 
 static QUEUE: Mutex<VecDeque<Pending>> = Mutex::new(VecDeque::new());
@@ -120,20 +122,48 @@ pub fn ask(req: Request) -> Option<Session> {
     let waker = WAKER.lock().unwrap().clone()?;
     let (a_tx, a_rx) = channel();
     let (v_tx, v_rx) = channel();
-    QUEUE.lock().unwrap().push_back(Pending { req, answers: a_tx, verdict: v_rx });
+    QUEUE.lock().unwrap().push_back(Pending { req, answers: a_tx, verdict: v_rx, warning: None });
     waker.wake();
     let waker = waker.clone();
     Some(Session { answers: a_rx, verdict: v_tx, waker })
 }
 
+/// Drop queued prompts their agent closed before they were shown (a keyring that opened from
+/// the lock screen, a polkit request that was cancelled), so they never flash open. Dropping
+/// one drops its answer channel: the agent reads that as dismissed.
+fn prune(queue: &mut VecDeque<Pending>) {
+    queue.retain_mut(|p| loop {
+        match p.verdict.try_recv() {
+            Ok(Verdict::Retry(msg)) => p.warning = Some(msg),
+            Ok(Verdict::Done | Verdict::Cancel) => return false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+        }
+    });
+}
+
+/// The session is locked by Prism's lock screen (prismd's marker). Prompts wait until it is
+/// unlocked: a card mapped under the lock never gets the keyboard back from the compositor,
+/// and unlocking often answers it anyway (the keyring opens with the lock screen's password).
+/// prismd's `Away(false)` after the unlock wakes the run loop to show them.
+pub fn screen_locked() -> bool {
+    prism_common::runtime::dir().join("prism-locked").exists()
+}
+
 /// A prompt is waiting to be shown.
 pub fn pending() -> bool {
-    !QUEUE.lock().unwrap().is_empty()
+    let mut q = QUEUE.lock().unwrap();
+    prune(&mut q);
+    !q.is_empty()
 }
 
 /// The view for the next queued prompt.
 pub fn next_view() -> Option<PromptView> {
-    let p = QUEUE.lock().unwrap().pop_front()?;
+    let p = {
+        let mut q = QUEUE.lock().unwrap();
+        prune(&mut q);
+        q.pop_front()?
+    };
     let values = p
         .req
         .fields
@@ -148,7 +178,7 @@ pub fn next_view() -> Option<PromptView> {
         })
         .collect();
     let focus = p.req.fields.iter().position(|f| f.value.is_empty()).unwrap_or(0);
-    Some(PromptView { req: p.req, values, focus, answers: Some(p.answers), verdict: p.verdict, busy: false, error: None, hover: None, fields: Vec::new(), buttons: [Rect::default(); 2], close: false, selected: 0, first: 0, rows: Vec::new(), palette: None })
+    Some(PromptView { req: p.req, values, focus, answers: Some(p.answers), verdict: p.verdict, busy: false, error: p.warning, hover: None, fields: Vec::new(), buttons: [Rect::default(); 2], close: false, selected: 0, first: 0, rows: Vec::new(), palette: None })
 }
 
 pub struct PromptView {
