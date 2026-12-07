@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "pam-prism-keyring"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
 ]
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "prism-adb"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64 0.22.1",
  "curve25519-dalek",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "prism-capture"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
  "wayland-client",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "prism-common"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
  "prism-secret",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "prism-ctl"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "prism-common",
  "serde",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "prism-download"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aes",
  "cbc",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "prism-lock"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
  "prism-common",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "prism-mirror"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ffmpeg-next",
  "libc",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "prism-phone"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "prism-rec"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ffmpeg-next",
  "libc",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "prism-secret"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aes",
  "argon2",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "prism-ui"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "prism-video"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ffmpeg-next",
  "libc",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "prismd"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "libc",
  "prism-common",
