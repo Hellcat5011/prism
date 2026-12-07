@@ -13,6 +13,10 @@
 //! * Fireflies: the wallpaper at night, lit by a firefly per key; unlocking swarms into daylight.
 //!   Over a video each firefly is a soft hole in the night.
 //! * Halftone: the wallpaper as a dot screen whose dots swell and merge as you type; unlocking merges them into it.
+//! * Bounce: the clock, over a disc with the date cut out of it, drifts and bounces off the screen
+//!   edges, changing colour at each wall; each key throws a ball out of it and speeds it up.
+//!   Checking gathers the balls round the clock, a failure drops them, and unlocking calls them
+//!   home before the disc grows over the screen with the wallpaper in it.
 //!
 //! Everything is drawn with cairo into wl_shm buffers, so the designs behave the same on any
 //! compositor (cage included). Expensive pictures are baked once per size in `Layers`; frames
@@ -36,6 +40,7 @@ pub enum LockTheme {
     Fireflies,
     Halftone,
     Slits,
+    Bounce,
 }
 
 impl LockTheme {
@@ -50,6 +55,7 @@ impl LockTheme {
             "fireflies" => LockTheme::Fireflies,
             "halftone" => LockTheme::Halftone,
             "slits" => LockTheme::Slits,
+            "bounce" => LockTheme::Bounce,
             _ => LockTheme::Classic,
         }
     }
@@ -67,6 +73,7 @@ impl LockTheme {
             LockTheme::Fireflies => 1300.0,
             LockTheme::Halftone => 1000.0,
             LockTheme::Slits => 1200.0,
+            LockTheme::Bounce => 1100.0,
         }
     }
 
@@ -215,6 +222,8 @@ pub struct Fx {
     /// slide) so backspace takes exactly that back.
     slit_edges: Vec<f64>,
     moves: Vec<Vec<(usize, f64)>>,
+    /// Bounce: the clock's flight and the balls.
+    bounce: Option<Bounce>,
 }
 
 /// Sentence: the second line when no notifications are waiting.
@@ -267,12 +276,14 @@ impl Fx {
             order: Vec::new(),
             slit_edges: Vec::new(),
             moves: Vec::new(),
+            bounce: None,
             failed_at: None,
             closing: false,
             pivot: Cell::new(None),
         }
         .with_rings(now)
         .with_slits(now)
+        .with_bounce(now)
     }
 
     /// Slits: strips of slightly uneven widths, each slid out of line (neighbours mostly the
@@ -347,6 +358,17 @@ impl Fx {
         self
     }
 
+    /// Bounce: a random start somewhere on the screen, heading off at a slant.
+    fn with_bounce(mut self, now: Instant) -> Fx {
+        if self.theme == LockTheme::Bounce {
+            let (x0, y0) = (self.next(), self.next());
+            let quarter = (self.next() * 4.0).floor();
+            let angle = quarter * std::f64::consts::FRAC_PI_2 + (0.55 + 0.47 * self.next());
+            self.bounce = Some(Bounce { start: now, angle, x0, y0, kicks: Vec::new(), banked: 0.0, balls: Vec::new(), checking: None, frozen: None });
+        }
+        self
+    }
+
     /// Rings: each ring's turn now.
     fn ring_turns(&self, now: Instant) -> Vec<f64> {
         self.turns.iter().map(|t| t.value(now)).collect()
@@ -400,6 +422,10 @@ impl Fx {
             while self.splashes.iter().filter(|s| !s.dying).count() < least {
                 self.add_splash(now);
             }
+            // Bounce: the clock stops and the balls fly home.
+            if let Some(b) = self.bounce.as_mut() {
+                b.close(now);
+            }
             // Slits: every strip slides home at the same moment.
             if self.theme == LockTheme::Slits {
                 for turn in self.turns.iter_mut() {
@@ -425,6 +451,10 @@ impl Fx {
             if failed_at.is_some() {
                 self.shut.set(0.08, now, SPRING_SHUT);
                 self.drop_splashes(0, now);
+                if self.bounce.is_some() {
+                    let kicks: Vec<(f64, f64)> = (0..MAX_BALLS * 2).map(|_| (self.next(), self.next())).collect();
+                    self.bounce.as_mut().unwrap().drop_balls(now, &kicks);
+                }
                 // Rings: back to their scrambled turns, one after another in a random order.
                 // Slits: the same, with a little bounce.
                 let tau = std::f64::consts::TAU;
@@ -471,6 +501,19 @@ impl Fx {
                     self.turns[i].set(to, now, SPRING_RING);
                 }
             }
+            if !cleared && self.bounce.is_some() {
+                let throws: Vec<(f64, f64)> = (self.typed..typed).map(|_| (self.next(), self.next())).collect();
+                let b = self.bounce.as_mut().unwrap();
+                if typed > self.typed {
+                    for (k, (a, v)) in (self.typed..typed).zip(throws) {
+                        b.throw(k, a, v, now);
+                    }
+                } else {
+                    for _ in typed..self.typed {
+                        b.call_back(now);
+                    }
+                }
+            }
             if self.theme.marks() {
                 for _ in self.typed..typed {
                     self.add_splash(now);
@@ -481,6 +524,10 @@ impl Fx {
             self.level.set(typed as f64, now, SPRING_LEVEL);
         }
         self.splashes.retain(|s| !(s.dying && s.grow.settled(now)));
+        if let Some(b) = self.bounce.as_mut() {
+            b.set_checking(checking && !self.closing, now);
+            b.tidy(now);
+        }
     }
 
     pub fn animating(&self, now: Instant) -> bool {
@@ -490,6 +537,8 @@ impl Fx {
             // Fireflies never stop wandering.
             LockTheme::Fireflies => !self.splashes.is_empty(),
             LockTheme::Halftone => self.shudder(now) > 0.0,
+            // The clock never stops bouncing.
+            LockTheme::Bounce => true,
             _ => false,
         };
         moving || !self.level.settled(now) || !self.shut.settled(now) || self.splashes.iter().any(|s| !s.grow.settled(now))
@@ -535,7 +584,9 @@ pub struct Layers {
     /// a plain copy.
     zoomed: Option<*mut CairoSurface>,
     zoom_pad: i32,
-    }
+    /// Bounce: the clock's mark for the time shown.
+    logo: std::cell::RefCell<Option<BounceLogo>>,
+}
 
 /// Halftone: one dot per cell, coloured from the wallpaper.
 struct Dots {
@@ -582,6 +633,7 @@ impl Layers {
                 LockTheme::Tide => Some(greyed(wall, w, h)),
                 LockTheme::Ink => Some(recoloured(wall, w, h, PAPER_DARK, PAPER)),
                 LockTheme::Fireflies => Some(veiled(wall, w, h, 0.86)),
+                LockTheme::Bounce => Some(veiled(wall, w, h, 0.84)),
                 LockTheme::Halftone => dots.as_ref().map(|d| draw_dots(d, w, h)),
                 _ => None,
             };
@@ -603,7 +655,7 @@ impl Layers {
             let cleared = dots.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
             let zoom_pad = slit_room(h as f64).ceil() as i32;
             let zoomed = (look.theme == LockTheme::Slits).then(|| zoomed(wall, w, h, zoom_pad));
-            Layers { size: (w, h), wall, base, vivid, dots, merged, merged_at: Cell::new(f64::NAN), cleared, cleared_at: Cell::new((f64::NAN, 0.0)), rings, turned, turned_at: Default::default(), zoomed, zoom_pad }
+            Layers { size: (w, h), wall, base, vivid, dots, merged, merged_at: Cell::new(f64::NAN), cleared, cleared_at: Cell::new((f64::NAN, 0.0)), rings, turned, turned_at: Default::default(), zoomed, zoom_pad, logo: Default::default() }
         }
     }
 }
@@ -896,6 +948,12 @@ impl Ctx<'_> {
             let shown = if s.typed_name.is_empty() { "WHO GOES THERE" } else { &s.typed_name };
             let (tw, th) = text_size(self.cr, shown, &font);
             self.text(align.start(x, tw), y - th / 2.0, shown, &font, alpha(ink, if s.typed_name.is_empty() { 0.55 } else { 1.0 }), shadow);
+        } else if s.typed > 0 && self.l.theme == LockTheme::Bounce {
+            // The balls are the dots.
+            if s.status.is_empty() {
+                let (_, th) = text_size(self.cr, "ENTER", &small);
+                self.spaced_at(x, y - th / 2.0, align, "ENTER TO UNLOCK", &small, alpha(ink, 0.6), gap, shadow);
+            }
         } else if s.typed > 0 {
             let (r, step) = (self.px(5.0), self.px(20.0));
             let n = s.typed.min(32);
@@ -1016,6 +1074,7 @@ pub unsafe fn paint(cr: *mut Cairo, look: &Look, scene: &Scene, fx: &Fx, layers:
             LockTheme::Fireflies => fireflies(&mut c, layers),
             LockTheme::Halftone => halftone(&mut c, layers),
             LockTheme::Slits => slits(&mut c, layers),
+            LockTheme::Bounce => bounce(&mut c, layers),
             LockTheme::Classic => {}
         }
         let fade = progress((0.5, 1.0), scene.now.saturating_duration_since(scene.opened).as_secs_f64());
@@ -2004,6 +2063,503 @@ unsafe fn fireflies(c: &mut Ctx, layers: &Layers) {
     }
 }
 
+// ── Bounce ───────────────────────────────────────────────────────────────
+
+/// Bounce (design px at 1440p and seconds): the clock's speed, what a key adds to it (times the
+/// speed, at most `KICK_MAX` at once) and how fast that wears off.
+const BOUNCE_SPEED: f64 = 380.0;
+const KICK: f64 = 0.35;
+const KICK_MAX: f64 = 2.2;
+const KICK_TAU: f64 = 0.8;
+/// A ball: its size, the speed it settles to after being thrown, and how fast it slows down.
+const BALL_R: f64 = 14.0;
+const BALL_CRUISE: f64 = 220.0;
+const BALL_TAU: f64 = 0.35;
+/// How long a ball takes to fly home, falls after a failure (with `GRAVITY`), and how fast
+/// the balls go round the clock while the password is checked.
+const BALL_HOME_S: f64 = 0.35;
+const BALL_FALL_S: f64 = 1.6;
+const GRAVITY: f64 = 3400.0;
+const ORBIT_SPIN: f64 = 2.4;
+/// At most this many balls (the prompt shows as many dots).
+const MAX_BALLS: usize = 32;
+/// The room left at the bottom for the prompt and the footer.
+const BOUNCE_FLOOR: f64 = 210.0;
+/// A corner hit's burst, and the unlock's disc growing over the screen (from, to: seconds).
+const CORNER_S: f64 = 1.2;
+const BOUNCE_GROW: (f64, f64) = (0.45, 1.05);
+/// The trail: this many ghosts, this far apart in time.
+const GHOSTS: usize = 5;
+const GHOST_STEP: f64 = 0.035;
+
+/// A ball thrown by a key. Times are seconds from `Bounce::start`; the path is worked out from
+/// them each frame (closed form), never stepped.
+struct Ball {
+    born: f64,
+    angle: f64,
+    speed: f64,
+    /// Checking: since when it circles the clock, and its place in the ring (index, count).
+    orbit: Option<(f64, usize, usize)>,
+    /// A failure: when it started to fall and the throw it fell with (design px/s).
+    fall: Option<(f64, f64, f64)>,
+    /// Backspace or the unlock: when it started to fly back into the clock.
+    home: Option<f64>,
+}
+
+struct Bounce {
+    start: Instant,
+    /// Direction of flight, and where it started (fractions of the room it moves in).
+    angle: f64,
+    x0: f64,
+    y0: f64,
+    /// Each key's kick (time, amount); kicks long worn off are added up in `banked`.
+    kicks: Vec<(f64, f64)>,
+    banked: f64,
+    balls: Vec<Ball>,
+    checking: Option<f64>,
+    /// The unlock: the clock stops here.
+    frozen: Option<f64>,
+}
+
+impl Bounce {
+    fn t(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.start).as_secs_f64()
+    }
+
+    /// How much faster than its own speed the clock goes at `t`.
+    fn boost(&self, t: f64) -> f64 {
+        self.kicks.iter().filter(|k| t >= k.0).map(|(tk, k)| k * (-(t - tk) / KICK_TAU).exp()).sum()
+    }
+
+    /// How far the clock has flown by `t` (design px): its speed and every kick, integrated.
+    fn dist(&self, t: f64) -> f64 {
+        let t = self.frozen.map_or(t, |f| t.min(f)).max(0.0);
+        let kicked: f64 = self.kicks.iter().filter(|k| t > k.0).map(|(tk, k)| k * (1.0 - (-(t - tk) / KICK_TAU).exp())).sum();
+        BOUNCE_SPEED * (t + KICK_TAU * (self.banked + kicked))
+    }
+
+    fn live(&self) -> impl Iterator<Item = &Ball> {
+        self.balls.iter().filter(|b| b.fall.is_none() && b.home.is_none())
+    }
+
+    /// A key: a kick, and a ball thrown out of the clock (`a`, `v`: random 0..1).
+    fn throw(&mut self, _key: usize, a: f64, v: f64, now: Instant) {
+        let t = self.t(now);
+        let k = KICK.min(KICK_MAX - self.boost(t)).max(0.0);
+        let worn: f64 = self.kicks.iter().filter(|k| t - k.0 > 10.0 * KICK_TAU).map(|k| k.1).sum();
+        self.banked += worn;
+        self.kicks.retain(|k| t - k.0 <= 10.0 * KICK_TAU);
+        self.kicks.push((t, k));
+        if self.live().count() < MAX_BALLS {
+            self.balls.push(Ball { born: t, angle: a * std::f64::consts::TAU, speed: 850.0 + 350.0 * v, orbit: None, fall: None, home: None });
+        }
+    }
+
+    /// Backspace: the newest ball flies back in.
+    fn call_back(&mut self, now: Instant) {
+        let t = self.t(now);
+        if let Some(b) = self.balls.iter_mut().rev().find(|b| b.fall.is_none() && b.home.is_none()) {
+            b.home = Some(t);
+        }
+    }
+
+    fn set_checking(&mut self, on: bool, now: Instant) {
+        let t = self.t(now);
+        if on && self.checking.is_none() {
+            self.checking = Some(t);
+            let n = self.live().count();
+            for (i, b) in self.balls.iter_mut().filter(|b| b.fall.is_none() && b.home.is_none()).enumerate() {
+                b.orbit = Some((t, i, n));
+            }
+        } else if !on {
+            self.checking = None;
+        }
+    }
+
+    /// A failure: every ball drops off the screen (`r`: random 0..1 pairs for the throws).
+    fn drop_balls(&mut self, now: Instant, r: &[(f64, f64)]) {
+        let t = self.t(now);
+        for (i, b) in self.balls.iter_mut().filter(|b| b.fall.is_none() && b.home.is_none()).enumerate() {
+            let (rx, ry) = r.get(i).copied().unwrap_or((0.5, 0.5));
+            b.fall = Some((t, (rx - 0.5) * 500.0, -150.0 - 400.0 * ry));
+        }
+    }
+
+    /// The unlock: the clock stops, the balls fly home.
+    fn close(&mut self, now: Instant) {
+        let t = self.t(now);
+        self.frozen = Some(t);
+        for b in self.balls.iter_mut().filter(|b| b.fall.is_none() && b.home.is_none()) {
+            b.home = Some(t);
+        }
+    }
+
+    fn tidy(&mut self, now: Instant) {
+        let t = self.t(now);
+        self.balls.retain(|b| !b.home.is_some_and(|h| t - h > BALL_HOME_S) && !b.fall.is_some_and(|f| t - f.0 > BALL_FALL_S));
+    }
+}
+
+/// `u` (distance along one axis, unfolded) folded into 0..`span` like a ball between two walls:
+/// the position, how many walls it has hit, how far it has gone since the last one (infinite
+/// before the first) and which way it now goes.
+fn fold(u: f64, span: f64, heading: f64) -> (f64, u64, f64, f64) {
+    if span <= 1.0 {
+        return (0.0, 0, f64::INFINITY, 1.0);
+    }
+    let n = (u / span).floor();
+    let m = u - n * span;
+    let even = (n as i64).rem_euclid(2) == 0;
+    let pos = if even { m } else { span - m };
+    let hits = n.abs() as u64;
+    let since = if hits == 0 { f64::INFINITY } else if heading >= 0.0 { m } else { span - m };
+    (pos, hits, since, if even { heading.signum() } else { -heading.signum() })
+}
+
+/// The clock's mark, drawn once per text and size as an alpha mask: heavy italic digits over a
+/// flat disc with the date cut out of it.
+pub struct BounceLogo {
+    key: String,
+    surf: *mut CairoSurface,
+    w: f64,
+    h: f64,
+    /// The disc's middle (from the top) and radii.
+    disc_y: f64,
+    disc_rx: f64,
+    disc_ry: f64,
+}
+
+impl Drop for BounceLogo {
+    fn drop(&mut self) {
+        unsafe { cb::cairo_surface_destroy(self.surf) };
+    }
+}
+
+/// "WEDNESDAY / NOVEMBER 18" as "WED 18 NOV".
+fn short_date(date: &str) -> String {
+    let words: Vec<&str> = date.split_whitespace().filter(|w| *w != "/").collect();
+    let three = |w: &str| w.chars().take(3).collect::<String>();
+    match words.as_slice() {
+        [day, month, n] => format!("{}  {}  {}", three(day), n, three(month)),
+        _ => date.to_string(),
+    }
+}
+
+unsafe fn bounce_logo(c: &Ctx) -> BounceLogo {
+    let (s, l) = (c.s, c.l);
+    let label = short_date(&s.date);
+    let df = l.f("Heavy Italic", c.px(150.0));
+    let lf = l.f("Black Italic", c.px(22.0));
+    let (tw, th) = text_size(c.cr, &s.clock, &df);
+    let pad = c.px(28.0);
+    // Inter's digits fill about 0.2 to 0.8 of the line; the layout is moved up so they start at
+    // the top.
+    let lift = th * 0.19;
+    let (rx, ry) = (tw * 0.5, c.px(34.0));
+    let disc_y = th * 0.62 + c.px(16.0) + ry;
+    let (w, h) = ((tw + 2.0 * pad).ceil(), (disc_y + ry + c.px(6.0)).ceil());
+    unsafe {
+        let surf = cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w as i32, h as i32);
+        let cr = cb::cairo_create(surf);
+        cb::draw_pango_text(cr, pad, -lift, &s.clock, &df, WHITE, None);
+        cb::cairo_save(cr);
+        cb::cairo_translate(cr, w / 2.0, disc_y);
+        cb::cairo_scale(cr, rx, ry);
+        cb::cairo_new_path(cr);
+        cb::cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+        cb::cairo_restore(cr);
+        cb::cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+        cb::cairo_fill(cr);
+        cb::cairo_set_operator(cr, cb::CAIRO_OPERATOR_DEST_OUT);
+        let (lw, lh) = text_size(cr, &label, &lf);
+        cb::draw_pango_text(cr, (w - lw) / 2.0, disc_y - lh / 2.0, &label, &lf, WHITE, None);
+        cb::cairo_destroy(cr);
+        cb::cairo_surface_flush(surf);
+        BounceLogo { key: String::new(), surf, w, h, disc_y, disc_rx: rx, disc_ry: ry }
+    }
+}
+
+/// The mark centred at (`x`, `y`), squashed by (`sx`, `sy`), in `col`.
+unsafe fn draw_logo(cr: *mut Cairo, logo: &BounceLogo, x: f64, y: f64, sx: f64, sy: f64, col: Rgba) {
+    unsafe {
+        cb::cairo_save(cr);
+        cb::cairo_translate(cr, x, y);
+        cb::cairo_scale(cr, sx, sy);
+        cb::cairo_set_source_rgba(cr, col.0, col.1, col.2, col.3);
+        cb::cairo_mask_surface(cr, logo.surf, -logo.w / 2.0, -logo.h / 2.0);
+        cb::cairo_restore(cr);
+    }
+}
+
+/// The `n`-th colour: the theme's primary turned round the colour wheel, light enough to
+/// read on the dark night.
+fn bounce_hue(primary: Rgba, n: u64) -> Rgba {
+    let (r, g, b) = (primary.0, primary.1, primary.2);
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    let d = mx - mn;
+    let h = if d < 1e-6 {
+        0.9
+    } else if mx == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if mx == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    let h = (h + n as f64 * 0.137).fract();
+    let (l, s) = (0.78, 0.55);
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let ch = |t: f64| {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    (ch(h + 1.0 / 3.0), ch(h), ch(h - 1.0 / 3.0), 1.0)
+}
+
+/// Where the clock is at a moment: its middle, walls hit on each axis, seconds since the last
+/// hit on each, and which way it goes.
+struct Flight {
+    x: f64,
+    y: f64,
+    hits: u64,
+    since: (f64, f64),
+    dir: (f64, f64),
+}
+
+/// The room the clock flies in on this screen.
+struct Arena<'a> {
+    b: &'a Bounce,
+    sc: f64,
+    w: f64,
+    h: f64,
+    lw: f64,
+    lh: f64,
+}
+
+impl Arena<'_> {
+    fn span(&self) -> (f64, f64) {
+        (self.w - self.lw, self.h - self.sc * BOUNCE_FLOOR - self.lh)
+    }
+
+    fn flight(&self, t: f64) -> Flight {
+        let b = self.b;
+        let (sx, sy) = self.span();
+        let d = b.dist(t) * self.sc;
+        let (cos, sin) = (b.angle.cos(), b.angle.sin());
+        let (x, hx, dx, vx) = fold(b.x0 * sx.max(0.0) + d * cos, sx, cos);
+        let (y, hy, dy, vy) = fold(b.y0 * sy.max(0.0) + d * sin, sy, sin);
+        // Distance since a wall into seconds, at the speed now (close enough for a short while).
+        let moving = b.frozen.is_none_or(|f| t < f);
+        let v = BOUNCE_SPEED * self.sc * (1.0 + b.boost(t));
+        let secs = |dist: f64, part: f64| if moving { dist / (v * part.abs()).max(1.0) } else { f64::INFINITY };
+        Flight { x: x + self.lw / 2.0, y: y + self.lh / 2.0, hits: hx + hy, since: (secs(dx, cos), secs(dy, sin)), dir: (vx, vy) }
+    }
+
+    /// A ball's free path: thrown from the clock, slowing to its cruise, bouncing off every edge.
+    fn free(&self, ball: &Ball, t: f64) -> (f64, f64) {
+        let from = self.flight(ball.born);
+        let dt = (t - ball.born).max(0.0);
+        let d = self.sc * (BALL_CRUISE * dt + (ball.speed - BALL_CRUISE) * BALL_TAU * (1.0 - (-dt / BALL_TAU).exp()));
+        let r = self.sc * BALL_R;
+        let (cos, sin) = (ball.angle.cos(), ball.angle.sin());
+        let x = fold((from.x - r).max(0.0) + d * cos, self.w - 2.0 * r, cos).0 + r;
+        let y = fold((from.y - r).max(0.0) + d * sin, self.h - 2.0 * r, sin).0 + r;
+        (x, y)
+    }
+
+    /// Free, drawn into its place round the clock while the password is checked.
+    fn held(&self, ball: &Ball, t: f64) -> (f64, f64) {
+        let p = self.free(ball, t);
+        let Some((since, i, n)) = ball.orbit else { return p };
+        let f = 1.0 - (-(t - since).max(0.0) * 9.0).exp();
+        let c = self.flight(t);
+        let a = i as f64 / n.max(1) as f64 * std::f64::consts::TAU + (t - since) * ORBIT_SPIN;
+        let (ox, oy) = (c.x + a.cos() * self.lw * 0.62, c.y + a.sin() * self.lh * 0.85);
+        (p.0 + (ox - p.0) * f, p.1 + (oy - p.1) * f)
+    }
+
+    fn ball(&self, ball: &Ball, t: f64) -> (f64, f64) {
+        let fallen = |t: f64| match ball.fall {
+            Some((at, vx, vy)) if t > at => {
+                let p = self.held(ball, at);
+                let d = t - at;
+                (p.0 + self.sc * vx * d, p.1 + self.sc * (vy * d + GRAVITY * d * d / 2.0))
+            }
+            _ => self.held(ball, t),
+        };
+        match ball.home {
+            Some(at) if t > at => {
+                let p = fallen(at);
+                let k = ((t - at) / BALL_HOME_S).clamp(0.0, 1.0);
+                let e = 1.0 - (1.0 - k).powi(3);
+                let c = self.flight(t);
+                (p.0 + (c.x - p.0) * e, p.1 + (c.y - p.1) * e)
+            }
+            _ => fallen(t),
+        }
+    }
+}
+
+unsafe fn bounce(c: &mut Ctx, layers: &Layers) {
+    let Some(b) = c.fx.bounce.as_ref() else { return };
+    let (cr, s, l) = (c.cr, c.s, c.l);
+    let (w, h, sc) = (c.w, c.h, c.sc);
+    let tau = std::f64::consts::TAU;
+    let t = b.t(s.now);
+    let closing = c.closing_t();
+    let key = format!("{}|{}|{}", s.clock, s.date, sc);
+    unsafe {
+        if layers.logo.borrow().as_ref().is_none_or(|g| g.key != key) {
+            let mut g = bounce_logo(c);
+            g.key = key;
+            *layers.logo.borrow_mut() = Some(g);
+        }
+        let logo = layers.logo.borrow();
+        let logo = logo.as_ref().unwrap();
+        let arena = Arena { b, sc, w, h, lw: logo.w, lh: logo.h };
+        if let Some(base) = layers.base {
+            c.paint_surface(base, 1.0);
+        }
+        let now = arena.flight(t);
+        let col = bounce_hue(l.primary, now.hits);
+        let boost = b.boost(t);
+
+        // A corner: both walls at once, the moment everyone waits for.
+        let (tx, ty) = now.since;
+        if tx.is_finite() && ty.is_finite() && (tx - ty).abs() < 0.05 && tx.max(ty) < CORNER_S {
+            let d = tx.max(ty);
+            let (_, floor_h) = arena.span();
+            let kx = if now.dir.0 > 0.0 { 0.0 } else { w };
+            let ky = if now.dir.1 > 0.0 { 0.0 } else { floor_h + logo.h };
+            cb::cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.12 * (-d * 5.0).exp());
+            cb::cairo_paint(cr);
+            let fade = 1.0 - d / CORNER_S;
+            for i in 0..70u64 {
+                let a = noise(now.hits, i) * tau / 4.0;
+                let v = sc * (300.0 + 1000.0 * noise(now.hits, 100 + i));
+                let r = v * (1.0 - (-d * 3.0).exp()) / 1.6;
+                let x = kx + if kx == 0.0 { 1.0 } else { -1.0 } * a.cos() * r;
+                let y = ky + if ky == 0.0 { 1.0 } else { -1.0 } * a.sin() * r;
+                cb::fill_circle(cr, x, y, sc * (5.0 + 7.0 * noise(now.hits, 200 + i)) * fade, alpha(bounce_hue(l.primary, i), fade));
+            }
+        }
+
+        // The balls, under the clock.
+        let gone = closing.map_or(0.0, |ct| progress((0.5, 1.0), ct - BOUNCE_GROW.0));
+        for ball in &b.balls {
+            let (x, y) = arena.ball(ball, t);
+            let bc = bounce_hue(l.primary, arena.flight(ball.born).hits + (ball.born * 7.0) as u64 % 3);
+            let mut r = sc * BALL_R;
+            let age = t - ball.born;
+            if age < 0.15 {
+                r *= 0.4 + 0.6 * age / 0.15;
+            }
+            if let Some(at) = ball.home {
+                r *= 1.0 - 0.5 * ((t - at) / BALL_HOME_S).clamp(0.0, 1.0);
+            }
+            let a = 1.0 - gone;
+            cb::fill_circle(cr, x, y, r + sc * 5.0, alpha(bc, 0.18 * a));
+            cb::fill_circle(cr, x, y, r, alpha(bc, a));
+            cb::fill_circle(cr, x - r * 0.3, y - r * 0.35, r * 0.35, (1.0, 1.0, 1.0, 0.5 * a));
+        }
+
+        // A failure shakes the clock.
+        let shake = c.fx.failed_at.map_or(0.0, |f| {
+            let d = s.now.saturating_duration_since(f).as_secs_f64();
+            if d < 0.8 { sc * 18.0 * (-d * 5.0).exp() * (d * 55.0).sin() } else { 0.0 }
+        });
+
+        let grow = closing.map_or(0.0, |ct| {
+            let k = ((ct - BOUNCE_GROW.0) / (BOUNCE_GROW.1 - BOUNCE_GROW.0)).clamp(0.0, 1.0);
+            1.0 - (1.0 - k).powi(3)
+        });
+        if grow > 0.0 {
+            // The disc grows from under the digits until the wallpaper fills the screen.
+            let (ex, ey) = (now.x, now.y - logo.h / 2.0 + logo.disc_y);
+            let far = (w * w + h * h).sqrt() * 1.1;
+            let (rx, ry) = (logo.disc_rx + (far - logo.disc_rx) * grow, logo.disc_ry + (far - logo.disc_ry) * grow);
+            let ellipse = || {
+                cb::cairo_save(cr);
+                cb::cairo_translate(cr, ex, ey);
+                cb::cairo_scale(cr, rx, ry);
+                cb::cairo_new_path(cr);
+                cb::cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, tau);
+                cb::cairo_restore(cr);
+            };
+            cb::cairo_save(cr);
+            if l.video.is_some() {
+                ellipse();
+                cb::cairo_set_operator(cr, cb::CAIRO_OPERATOR_DEST_OUT);
+                cb::cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
+                cb::cairo_fill(cr);
+                cb::cairo_set_operator(cr, cb::CAIRO_OPERATOR_OVER);
+            } else {
+                ellipse();
+                cb::cairo_clip(cr);
+                c.paint_surface(layers.wall, 1.0);
+            }
+            cb::cairo_restore(cr);
+            if grow < 1.0 {
+                ellipse();
+                cb::cairo_set_source_rgba(cr, col.0, col.1, col.2, 0.45 * (1.0 - grow));
+                cb::cairo_fill(cr);
+            }
+            if grow < 0.5 {
+                draw_logo(cr, logo, now.x, now.y, 1.0 + grow, 1.0 + grow, alpha(col, 1.0 - grow / 0.5));
+            }
+        } else {
+            // A short trail of ghosts, stronger while the keys speed it up.
+            if b.frozen.is_none() {
+                let strength = 0.35 + 0.65 * boost.min(1.0);
+                for k in (1..=GHOSTS).rev() {
+                    let g = arena.flight(t - k as f64 * GHOST_STEP);
+                    let a = 0.16 * strength * (1.0 - k as f64 / (GHOSTS + 1) as f64);
+                    draw_logo(cr, logo, g.x + shake, g.y, 1.0, 1.0, alpha(bounce_hue(l.primary, g.hits), a));
+                }
+            }
+            // Squash against the wall just hit, and a little pulse on each key.
+            let (mut sx, mut sy) = (1.0, 1.0);
+            for (since, horizontal) in [(now.since.0, true), (now.since.1, false)] {
+                if since < 0.6 {
+                    let amp = 0.16 * (-since * 7.0).exp() * (since * 26.0).cos();
+                    if horizontal {
+                        sx -= amp;
+                        sy += amp * 0.6;
+                    } else {
+                        sy -= amp;
+                        sx += amp * 0.6;
+                    }
+                }
+            }
+            if let Some(&(tk, _)) = b.kicks.last() {
+                let d = t - tk;
+                if (0.0..0.5).contains(&d) {
+                    let p = 0.07 * (-d * 9.0).exp() * (d * 30.0).cos();
+                    sx += p;
+                    sy += p;
+                }
+            }
+            draw_logo(cr, logo, now.x + shake + sc * 2.0, now.y + sc * 7.0, sx, sy, (0.0, 0.0, 0.0, 0.45));
+            draw_logo(cr, logo, now.x + shake, now.y, sx, sy, col);
+        }
+    }
+    let ink = alpha(WHITE, text_fade(closing));
+    if ink.3 > 0.0 {
+        c.prompt(w / 2.0, h - c.px(140.0), Align::Center, ink, true);
+        c.footer(ink, true);
+        c.preview_banner(ink);
+    }
+}
+
 // ── Halftone ─────────────────────────────────────────────────────────────
 
 /// Halftone: every dot `merge` (0 to 1) of the way from its own size to one that overlaps its
@@ -2190,7 +2746,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    const THEMES: [(LockTheme, &str); 9] = [
+    const THEMES: [(LockTheme, &str); 10] = [
         (LockTheme::Stencil, "stencil"),
         (LockTheme::Sentence, "sentence"),
         (LockTheme::Aperture, "aperture"),
@@ -2200,6 +2756,7 @@ mod tests {
         (LockTheme::Fireflies, "fireflies"),
         (LockTheme::Halftone, "halftone"),
         (LockTheme::Slits, "slits"),
+        (LockTheme::Bounce, "bounce"),
     ];
 
     fn look(theme: LockTheme) -> Look {
@@ -2300,6 +2857,81 @@ mod tests {
             }
             drop(fx);
         }
+    }
+
+    /// Bounce through checking, a failure, a backspace and a corner hit: every ball stays a real
+    /// point and the frames paint. With PRISM_LOCK_RENDER_DIR set they are written as PNGs.
+    #[test]
+    fn bounce_states_paint() {
+        let dir = std::env::var("PRISM_LOCK_RENDER_DIR").ok();
+        let (w, h) = (2560, 1440);
+        let l = look(LockTheme::Bounce);
+        let layers = Layers::render(&l, w, h);
+        let ms = |t0: Instant, m: u64| t0 + Duration::from_millis(m);
+        let paint_at = |name: &str, f: &Fx, now: Instant, t0: Instant, typed: usize, failed: bool| {
+            let b = f.bounce.as_ref().unwrap();
+            let logo = layers.logo.borrow();
+            if let Some(g) = logo.as_ref() {
+                let arena = Arena { b, sc: h as f64 / super::super::DESIGN_H, w: w as f64, h: h as f64, lw: g.w, lh: g.h };
+                let t = b.t(now);
+                for ball in &b.balls {
+                    let (x, y) = arena.ball(ball, t);
+                    assert!(x.is_finite() && y.is_finite(), "{name}");
+                }
+            }
+            drop(logo);
+            let mut sc = scene(now, t0, None, typed, Mode::Lock);
+            if failed {
+                sc.status = "WRONG PASSWORD".into();
+                sc.status_error = true;
+            }
+            let img = unsafe { cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h) };
+            let cr = unsafe { cb::cairo_create(img) };
+            unsafe { paint(cr, &l, &sc, f, &layers, w, h) };
+            unsafe { cb::cairo_destroy(cr) };
+            if let Some(d) = &dir {
+                let path = std::ffi::CString::new(format!("{d}/bounce-{name}.png")).unwrap();
+                unsafe { cb::cairo_surface_write_to_png(img, path.as_ptr()) };
+            }
+            unsafe { cb::cairo_surface_destroy(img) };
+        };
+        let t0 = Instant::now();
+        let mut f = Fx::new(LockTheme::Bounce, t0);
+        paint_at("warmup", &f, ms(t0, 100), t0, 0, false);
+        for n in 1..=8 {
+            f.sync(n, false, None, false, ms(t0, 1000 + n as u64 * 180));
+        }
+        f.sync(7, false, None, false, ms(t0, 2700));
+        paint_at("backspace", &f, ms(t0, 2850), t0, 7, false);
+        f.sync(7, true, None, false, ms(t0, 3200));
+        paint_at("checking", &f, ms(t0, 3900), t0, 7, false);
+        let failed = ms(t0, 4300);
+        f.sync(7, false, Some(failed), false, failed);
+        f.sync(0, false, Some(failed), false, ms(t0, 4350));
+        paint_at("wrong", &f, ms(t0, 4600), t0, 0, true);
+        f.sync(0, false, Some(failed), false, ms(t0, 6200));
+        assert!(f.bounce.as_ref().unwrap().balls.is_empty(), "fallen balls are dropped");
+
+        // A corner: aimed so both walls come at the same moment.
+        let mut f = Fx::new(LockTheme::Bounce, t0);
+        {
+            let b = f.bounce.as_mut().unwrap();
+            b.angle = std::f64::consts::FRAC_PI_4 + std::f64::consts::PI;
+            let g = layers.logo.borrow();
+            let g = g.as_ref().unwrap();
+            let sc = h as f64 / super::super::DESIGN_H;
+            let (sx, sy) = (w as f64 - g.w, h as f64 - sc * BOUNCE_FLOOR - g.h);
+            let d = sx.min(sy) * 0.5;
+            b.x0 = d / sx;
+            b.y0 = d / sy;
+        }
+        let hit = (h as f64 / super::super::DESIGN_H * BOUNCE_SPEED).recip() * {
+            let b = f.bounce.as_ref().unwrap();
+            let g = layers.logo.borrow();
+            let g = g.as_ref().unwrap();
+            b.x0 * (w as f64 - g.w) * std::f64::consts::SQRT_2
+        };
+        paint_at("corner", &f, t0 + Duration::from_secs_f64(hit + 0.12), t0, 0, false);
     }
 
     /// The swollen dots reach past the screen edges at any size (a dot off the right edge once
