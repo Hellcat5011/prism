@@ -123,6 +123,12 @@ remove_user_files() {
     rmdir "$DATA_HOME/applications" "$DATA_HOME/man/man1" "$DATA_HOME/man" \
         "$DATA_HOME/dbus-1/services" "$DATA_HOME/dbus-1" \
         "$DATA_HOME/xdg-desktop-portal/portals" "$DATA_HOME/xdg-desktop-portal" 2>/dev/null || true
+    # Written by prismd for mpv's media controls (mpv.rs); only Prism's own copy.
+    mpv_script="${MPV_HOME:-$CONFIG_HOME/mpv}/scripts/prism-mpris.lua"
+    if [ -f "$mpv_script" ] && head -n1 "$mpv_script" | grep -q '^-- prism-mpris:'; then
+        rm -f "$mpv_script"
+    fi
+    rm -rf "${XDG_RUNTIME_DIR:-/nonexistent}/prism-mpv-art"
     if [ -d "$DATA_HOME/fonts/prism" ]; then
         rm -rf "$DATA_HOME/fonts/prism"
         fc-cache -f >/dev/null 2>&1 || true
@@ -630,6 +636,19 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
     systemctl --user try-restart xdg-desktop-portal.service || true
+fi
+# mpv media controls (prismd's mpv.rs): an installed mpv-mpris keeps the job, and Prism then
+# adds nothing to mpv; otherwise prismd writes prism-mpris.lua into mpv's scripts folder.
+if command -v mpv >/dev/null 2>&1; then
+    mpv_mpris=""
+    for f in "${MPV_HOME:-$CONFIG_HOME/mpv}"/scripts/mpris*.so /etc/mpv/scripts/mpris*.so /usr/local/etc/mpv/scripts/mpris*.so /usr/share/mpv/scripts/mpris*.so /usr/lib/mpv-mpris/mpris*.so; do
+        if [ -e "$f" ]; then mpv_mpris="$f"; break; fi
+    done
+    if [ -n "$mpv_mpris" ]; then
+        echo "mpv-mpris is installed ($mpv_mpris): it keeps mpv's media controls; Prism adds nothing to mpv."
+    else
+        echo "mpv media controls: prismd adds ${MPV_HOME:-$CONFIG_HOME/mpv}/scripts/prism-mpris.lua when it starts (Settings > System > mpv Media Controls)."
+    fi
 fi
 
 echo "[7/11] Copy text (OCR) for the screenshot overlay..."

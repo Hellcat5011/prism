@@ -326,6 +326,11 @@ pub struct Config {
     /// Serve MPD as an MPRIS player (org.mpris.MediaPlayer2.mpd), replacing mpd-mpris.
     #[serde(default)]
     pub mpd_mpris_enabled: bool,
+    /// Serve every mpv as an MPRIS player (org.mpris.MediaPlayer2.mpv.instance<pid>) through a
+    /// script prismd puts in mpv's scripts folder, replacing mpv-mpris. Left to mpv-mpris when
+    /// that is installed.
+    #[serde(default = "default_true")]
+    pub mpv_mpris_enabled: bool,
     /// MPD host name or socket path (a path starts with '/').
     #[serde(default = "default_mpd_host")]
     pub mpd_host: String,
@@ -1342,6 +1347,7 @@ impl Default for Config {
             capture_audio_mic: false,
             capture_last_mode: default_capture_mode(),
             mpd_mpris_enabled: false,
+            mpv_mpris_enabled: true,
             mpd_host: default_mpd_host(),
             mpd_port: default_mpd_port(),
             mpd_password: String::new(),

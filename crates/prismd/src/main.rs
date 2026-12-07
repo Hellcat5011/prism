@@ -23,6 +23,7 @@ mod gamma;
 mod goa_watch;
 mod idle;
 mod mpd;
+mod mpv;
 mod notifd;
 mod obex;
 mod recording;
@@ -760,6 +761,7 @@ fn apply_config(st: &DaemonState) {
     apply_blur(&st.config);
     apply_phone(&st.config);
     mpd::apply(&st.config);
+    mpv::apply(&st.config);
     obex::apply(&st.config);
     battery::apply(&st.config);
     drives::apply(&st.config);
@@ -1829,6 +1831,7 @@ fn main() {
     apply_blur(&cfg);
     apply_phone(&cfg);
     mpd::apply(&cfg);
+    mpv::apply(&cfg);
     obex::apply(&cfg);
     battery::apply(&cfg);
     drives::apply(&cfg);
