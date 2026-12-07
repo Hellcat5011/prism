@@ -26,6 +26,8 @@ Targets & Commands:
   notes [toggle|open|close]         the Notes card
   calendar [toggle|open|close|refresh]   the Calendar card; refresh: read calendars and feeds again
   timer [start <5m|90s|1h30m>|add <1m>|pause|resume|cancel|status]
+  pomodoro [start|skip|stop]        focus sessions and breaks (lengths in Settings > Notifications)
+  qr [<text>|clipboard|wifi]        show a QR code (the clipboard's text, or the Wi-Fi network)
   stopwatch [toggle|reset]
   switcher [next|prev|show|close]   window switcher (bind next/prev to Alt+Tab / Alt+Shift+Tab)
   gamemode [on|off]                 silent, performance profile, no animations or blur
@@ -190,6 +192,16 @@ fn parse_command(args: &[String]) -> Result<IpcCommand, String> {
             };
             Ok(IpcCommand::Timer(act))
         }
+        "pomodoro" | "pomo" => {
+            use prism_common::ipc::TimerAction as T;
+            Ok(IpcCommand::Timer(match args.get(1).map(String::as_str) {
+                None | Some("start") => T::PomodoroStart,
+                Some("skip") | Some("next") => T::PomodoroSkip,
+                Some("stop") | Some("cancel") => T::Cancel,
+                Some(other) => return Err(format!("unknown pomodoro action '{other}'")),
+            }))
+        }
+        "qr" => Ok(IpcCommand::Qr(args[1..].join(" "))),
         "stopwatch" => {
             use prism_common::ipc::TimerAction as T;
             Ok(IpcCommand::Timer(match args.get(1).map(String::as_str) {

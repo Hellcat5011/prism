@@ -10,7 +10,7 @@ use prism_common::ipc::{IpcCommand, TimerAction, TimerState};
 
 use crate::waker::Waker;
 
-static STATE: Mutex<(u64, TimerState)> = Mutex::new((0, TimerState { end_ms: None, paused_ms: None, total_ms: 0, sw_start_ms: None, sw_acc_ms: 0 }));
+static STATE: Mutex<(u64, TimerState)> = Mutex::new((0, TimerState { end_ms: None, paused_ms: None, total_ms: 0, sw_start_ms: None, sw_acc_ms: 0, pomo: None }));
 static WANTED: AtomicBool = AtomicBool::new(false);
 static START: Once = Once::new();
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);

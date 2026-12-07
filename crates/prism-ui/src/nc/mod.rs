@@ -216,6 +216,9 @@ enum Hit {
     TimerAdd(i32),
     TimerPause,
     TimerCancel,
+    /// Pomodoro: start a cycle, skip to the next phase.
+    PomoStart,
+    PomoSkip,
     SwToggle,
     SwReset,
     /// "Show N more" under a long group.
@@ -255,6 +258,8 @@ enum Hit {
     WifiRefresh,
     NetRow(usize),
     NetForget(usize),
+    /// The connected network as a QR code (qr.rs).
+    NetShare(usize),
     NetConnect(usize),
     PwField,
     PwJoin,
@@ -718,7 +723,10 @@ impl NcView {
         let flags = self.snap.flags;
         let now = unix_ms();
         let timer_sub = match (flags.timer.remaining(now), flags.timer.sw_start_ms) {
-            (Some(left), _) if flags.timer.end_ms.is_some() => prism_common::ipc::clock_text(left),
+            (Some(left), _) if flags.timer.end_ms.is_some() => match flags.timer.pomo {
+                Some(pm) => format!("{} {}", pm.phase.label(), prism_common::ipc::clock_text(left)),
+                None => prism_common::ipc::clock_text(left),
+            },
             (Some(left), _) => format!("Paused {}", prism_common::ipc::clock_text(left)),
             (None, Some(_)) => format!("Stopwatch {}", prism_common::ipc::clock_text(flags.timer.stopwatch(now))),
             _ => "Off".into(),
@@ -1142,11 +1150,13 @@ impl NcView {
             _ => 0.0,
         };
         cb::stroke_circle(cr, cx, cy, ring_r, alpha(p.fg, 0.15), 6.0);
+        // A Pomodoro break draws its ring in the text colour, focus in the accent.
+        let on_break = t.pomo.is_some_and(|pm| pm.phase != prism_common::ipc::PomoPhase::Focus);
         if frac > 0.0 {
             unsafe {
                 cb::cairo_save(cr);
                 cb::cairo_set_line_width(cr, 6.0);
-                let c = p.primary;
+                let c = if on_break { alpha(p.fg, 0.75) } else { p.primary };
                 cb::cairo_set_source_rgba(cr, c.0, c.1, c.2, c.3);
                 let a0 = -std::f64::consts::FRAC_PI_2;
                 cb::cairo_new_path(cr);
@@ -1159,10 +1169,34 @@ impl NcView {
         let text = left.map(prism_common::ipc::clock_text).unwrap_or_else(|| "00:00".into());
         let (tw, th) = text_size(cr, &text, &big);
         cb::draw_pango_text(cr, cx - tw / 2.0, cy - th / 2.0 - 6.0, &text, &big, if left.is_some() { p.fg } else { alpha(p.fg, 0.45) }, None);
-        let state = if t.end_ms.is_some() { "Running" } else if t.paused_ms.is_some() { "Paused" } else { "Pick a time" };
+        let state = match t.pomo {
+            Some(pm) if t.paused_ms.is_some() => format!("{} \u{b7} Paused", pm.phase.label()),
+            Some(pm) => pm.phase.label().to_string(),
+            None if t.end_ms.is_some() => "Running".into(),
+            None if t.paused_ms.is_some() => "Paused".into(),
+            None => "Pick a time".into(),
+        };
         let small = font(11.0, "");
-        let (sw, _) = text_size(cr, state, &small);
-        cb::draw_pango_text(cr, cx - sw / 2.0, cy + th / 2.0 - 4.0, state, &small, alpha(p.fg, 0.6), None);
+        let (sw, _) = text_size(cr, &state, &small);
+        cb::draw_pango_text(cr, cx - sw / 2.0, cy + th / 2.0 - 4.0, &state, &small, alpha(p.fg, 0.6), None);
+        // Pomodoro: one dot per focus session of the cycle, filled when done.
+        if let Some(pm) = t.pomo {
+            let every = pm.long_every.max(1);
+            let done = if pm.phase == prism_common::ipc::PomoPhase::LongBreak { every } else { pm.done % every };
+            let (dr, gap) = (3.5, 7.0);
+            let total_w = every as f64 * 2.0 * dr + (every as f64 - 1.0) * gap;
+            let dy = cy + th / 2.0 + 14.0;
+            for i in 0..every {
+                let dx = cx - total_w / 2.0 + dr + i as f64 * (2.0 * dr + gap);
+                if i < done {
+                    cb::fill_circle(cr, dx, dy, dr, p.primary);
+                } else if i == done && pm.phase == prism_common::ipc::PomoPhase::Focus {
+                    cb::stroke_circle(cr, dx, dy, dr - 0.75, p.primary, 1.5);
+                } else {
+                    cb::stroke_circle(cr, dx, dy, dr - 0.75, alpha(p.fg, 0.35), 1.5);
+                }
+            }
+        }
         let mut y = cy + ring_r + 16.0;
         // Controls for a set timer, presets otherwise.
         let row = |labels: &[(String, Hit)], y: f64, v: &mut Self| {
@@ -1176,7 +1210,12 @@ impl NcView {
         };
         if left.is_some() {
             let pause = if t.end_ms.is_some() { "Pause" } else { "Resume" };
-            row(&[(pause.into(), Hit::TimerPause), ("+1 min".into(), Hit::TimerAdd(60)), ("Cancel".into(), Hit::TimerCancel)], y, self);
+            if t.pomo.is_some() {
+                let skip = if on_break { "Skip Break" } else { "Skip" };
+                row(&[(pause.into(), Hit::TimerPause), (skip.into(), Hit::PomoSkip), ("Stop".into(), Hit::TimerCancel)], y, self);
+            } else {
+                row(&[(pause.into(), Hit::TimerPause), ("+1 min".into(), Hit::TimerAdd(60)), ("Cancel".into(), Hit::TimerCancel)], y, self);
+            }
             y += 40.0;
         } else {
             let presets: Vec<(String, Hit)> = [1u32, 5, 10].iter().map(|m| (format!("{m} min"), Hit::TimerPreset(m * 60))).collect();
@@ -1184,6 +1223,8 @@ impl NcView {
             y += 40.0;
             let presets: Vec<(String, Hit)> = [15u32, 25, 60].iter().map(|m| (format!("{m} min"), Hit::TimerPreset(m * 60))).collect();
             row(&presets, y, self);
+            y += 40.0;
+            row(&[("Start Pomodoro".into(), Hit::PomoStart)], y, self);
             y += 40.0;
         }
         // Stopwatch.
@@ -1689,7 +1730,7 @@ impl NcView {
         let err_h = if error.is_some() { 6.0 + 16.0 } else { 0.0 };
         let h = 52.0 + extra_inner + err_h + 6.0;
         let row = Rect { x: r.x, y: r.y, w: r.w, h };
-        let hovered = matches!(self.hover, Some(Hit::NetRow(j) | Hit::NetForget(j) | Hit::NetConnect(j)) if j == i);
+        let hovered = matches!(self.hover, Some(Hit::NetRow(j) | Hit::NetForget(j) | Hit::NetConnect(j) | Hit::NetShare(j)) if j == i);
         if n.active {
             cb::fill_rounded_rect(cr, row.x, row.y, row.w, row.h, RADIUS, alpha(p.fg, 0.16));
         } else if hovered {
@@ -1709,6 +1750,13 @@ impl NcView {
         widgets::button(cr, cb_r, label, "", true, n.active, net.connecting.is_none(), hv!(self, Hit::NetConnect(i)), p);
         if net.connecting.is_none() {
             self.hits.push((Hit::NetConnect(i), cb_r));
+        }
+        if n.active {
+            let (sh, sw) = widgets::button_size(cr, "Share", "", true);
+            bx -= 12.0 + sw;
+            let sr = Rect { x: bx, y: r.y + (52.0 - sh) / 2.0, w: sw, h: sh };
+            widgets::button(cr, sr, "Share", "", true, false, true, hv!(self, Hit::NetShare(i)), p);
+            self.hits.push((Hit::NetShare(i), sr));
         }
         if n.known && !n.active {
             let (fh, fw) = widgets::button_size(cr, "Forget", "", true);
@@ -2364,6 +2412,8 @@ impl NcView {
                 self.timer(a);
             }
             Hit::TimerCancel => self.timer(TimerAction::Cancel),
+            Hit::PomoStart => self.timer(TimerAction::PomodoroStart),
+            Hit::PomoSkip => self.timer(TimerAction::PomodoroSkip),
             Hit::SwToggle => self.timer(TimerAction::StopwatchToggle),
             Hit::SwReset => self.timer(TimerAction::StopwatchReset),
             Hit::GroupMore(gi) => {
@@ -2477,6 +2527,8 @@ impl NcView {
                     self.send(StatusRequest::ForgetWifi(n.ssid.clone()));
                 }
             }
+            // The QR card replaces the Control Centre.
+            Hit::NetShare(_) => crate::post_command(prism_common::UiCommand::WifiQr),
             Hit::PwField => {}
             Hit::PwJoin => self.submit_password(),
             Hit::BtSwitch => self.send(StatusRequest::SetBluetooth(!self.snap.bt.powered)),

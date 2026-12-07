@@ -2,7 +2,8 @@
 //! (text up to 10 lines, images as previews). Enter or a click copies the item and closes;
 //! Ctrl+Backspace or the bin button clears the history (pinned entries stay). The selected
 //! entry has buttons: pin (Ctrl+P; pinned entries are listed first and never expire), copy the
-//! text in an image (Ctrl+T, tesseract) and delete (Shift+Delete). The list refreshes every
+//! text in an image (Ctrl+T, tesseract), show text as a QR code (Ctrl+Q, qr.rs) and delete
+//! (Shift+Delete). The list refreshes every
 //! second while open, as in QML.
 
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ const BTN_GAP: f64 = 4.0;
 enum Btn {
     Pin,
     Ocr,
+    Qr,
     Delete,
 }
 
@@ -41,6 +43,7 @@ impl Btn {
             Btn::Pin if pinned => "Unpin (Ctrl+P)",
             Btn::Pin => "Pin (Ctrl+P)",
             Btn::Ocr => "Copy Text in Image (Ctrl+T)",
+            Btn::Qr => "Show as QR Code (Ctrl+Q)",
             Btn::Delete => "Delete (Shift+Delete)",
         }
     }
@@ -189,6 +192,14 @@ impl ClipboardView {
                 self.refilter_keeping("");
                 self.selected = keep.min(self.results.len().saturating_sub(1));
             }
+            Btn::Qr => {
+                if item.is_image {
+                    return Effect::None;
+                }
+                // The QR card replaces this one.
+                crate::post_command(prism_common::UiCommand::Qr { title: "Clipboard Entry".into(), text: item.content.clone() });
+                return Effect::None;
+            }
             Btn::Ocr => {
                 let Some(path) = item.image_path.as_deref().map(|p| std::path::PathBuf::from(p.trim_start_matches("file://"))) else { return Effect::None };
                 crate::capture::copy_text_from(path, prism_common::Config::load().ocr_language, false);
@@ -297,9 +308,7 @@ impl CardView for ClipboardView {
                 let color = crate::ui::mix(fg, inv, on);
                 if ri == self.selected {
                     let mut btns = vec![Btn::Pin];
-                    if it.is_image {
-                        btns.push(Btn::Ocr);
-                    }
+                    btns.push(if it.is_image { Btn::Ocr } else { Btn::Qr });
                     btns.push(Btn::Delete);
                     let n = btns.len() as f64;
                     let bar = Rect { x: row.x + row.w - 8.0 - n * BTN - (n - 1.0) * BTN_GAP - 4.0, y: row.y + 6.0, w: n * BTN + (n - 1.0) * BTN_GAP + 8.0, h: BTN + 8.0 };
@@ -313,6 +322,7 @@ impl CardView for ClipboardView {
                         let (name, on_icon) = match b {
                             Btn::Pin => ("pin", it.pinned),
                             Btn::Ocr => ("scan-text", false),
+                            Btn::Qr => ("qr", false),
                             Btn::Delete => ("trash", false),
                         };
                         let icon_c = if b == Btn::Delete { crate::ui::mix(fg, cb::hex_to_rgba(&theme.error, 1.0), hot) } else { fg };
@@ -401,6 +411,7 @@ impl CardView for ClipboardView {
         match (special, typed) {
             (_, Some('p' | 'P')) if ctrl => return self.press(Btn::Pin),
             (_, Some('t' | 'T')) if ctrl && self.selected_item().is_some_and(|i| i.is_image) => return self.press(Btn::Ocr),
+            (_, Some('q' | 'Q')) if ctrl && self.selected_item().is_some_and(|i| !i.is_image) => return self.press(Btn::Qr),
             (DELETE, _) if shift && !ctrl => return self.press(Btn::Delete),
             _ => {}
         }

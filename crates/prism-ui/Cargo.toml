@@ -28,3 +28,4 @@ base64 = "0.22"
 getrandom = "0.2"
 # Sound page level meters (meters.rs)
 pipewire = { version = "0.10", features = ["v0_3_34"] }
+qrcode = { version = "0.15.0", default-features = false }

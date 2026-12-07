@@ -72,6 +72,12 @@ pub enum UiCommand {
     DownloadConfirm(DownloadAsk),
     /// Open Settings on this tab (index into `SETTINGS_TABS`).
     SettingsTab(usize),
+    /// Open the annotation editor on this screenshot (annotate.rs).
+    Annotate(String),
+    /// Show `text` as a QR code under `title`; an empty `text` shows the clipboard's text.
+    Qr { title: String, text: String },
+    /// Show the connected Wi-Fi network as a QR code (name and password, to join from a phone).
+    WifiQr,
 }
 
 /// Messages sent to the running notification popup overlay.
@@ -210,6 +216,11 @@ pub enum IpcCommand {
     /// Timer and stopwatch.
     #[serde(rename = "timer")]
     Timer(TimerAction),
+
+    /// Show a QR code: of `text`, of the clipboard's text (empty), or of the connected Wi-Fi
+    /// network ("wifi").
+    #[serde(rename = "qr")]
+    Qr(String),
 
     /// Phone sync: forwarded to prism-phoned.
     #[serde(rename = "phone")]
@@ -392,6 +403,66 @@ pub struct TimerState {
     pub sw_start_ms: Option<i64>,
     /// ... on top of what it counted before (pauses).
     pub sw_acc_ms: i64,
+    /// The countdown is a Pomodoro session.
+    #[serde(default)]
+    pub pomo: Option<Pomodoro>,
+}
+
+/// A Pomodoro cycle: focus sessions with short breaks between them and a long break after
+/// every `long_every` sessions.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pomodoro {
+    pub phase: PomoPhase,
+    /// Focus sessions finished in this cycle.
+    pub done: u32,
+    /// Focus sessions before a long break.
+    pub long_every: u32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PomoPhase {
+    #[default]
+    Focus,
+    ShortBreak,
+    LongBreak,
+}
+
+impl PomoPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            PomoPhase::Focus => "Focus",
+            PomoPhase::ShortBreak => "Short break",
+            PomoPhase::LongBreak => "Long break",
+        }
+    }
+}
+
+impl Pomodoro {
+    /// The phase after this one ends (with `done` counted on).
+    pub fn next(self) -> Pomodoro {
+        let every = self.long_every.max(1);
+        match self.phase {
+            PomoPhase::Focus => {
+                let done = self.done + 1;
+                let phase = if done.is_multiple_of(every) { PomoPhase::LongBreak } else { PomoPhase::ShortBreak };
+                Pomodoro { phase, done, long_every: every }
+            }
+            PomoPhase::ShortBreak => Pomodoro { phase: PomoPhase::Focus, ..self },
+            // A long break ends the cycle: the count starts over.
+            PomoPhase::LongBreak => Pomodoro { phase: PomoPhase::Focus, done: 0, long_every: every },
+        }
+    }
+
+    /// "Focus 2 of 4": the session in progress (or the one a break leads to).
+    pub fn round_text(self) -> String {
+        let every = self.long_every.max(1);
+        match self.phase {
+            PomoPhase::Focus => format!("Focus {} of {every}", self.done % every + 1),
+            PomoPhase::ShortBreak => format!("Break \u{b7} {} of {every} done", self.done % every),
+            PomoPhase::LongBreak => "Long break".into(),
+        }
+    }
 }
 
 impl TimerState {
@@ -456,6 +527,10 @@ pub enum TimerAction {
     /// Start or pause the stopwatch.
     StopwatchToggle,
     StopwatchReset,
+    /// Start a Pomodoro cycle with a focus session.
+    PomodoroStart,
+    /// End the current Pomodoro phase now and go on to the next.
+    PomodoroSkip,
     /// JSON `TimerState`.
     State,
 }
@@ -812,6 +887,22 @@ pub fn request(cmd: &IpcCommand) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod timer_tests {
     use super::*;
+
+    #[test]
+    fn pomodoro_cycle() {
+        let mut p = Pomodoro { phase: PomoPhase::Focus, done: 0, long_every: 3 };
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            p = p.next();
+            seen.push((p.phase, p.done));
+        }
+        use PomoPhase::*;
+        assert_eq!(seen, vec![(ShortBreak, 1), (Focus, 1), (ShortBreak, 2), (Focus, 2), (LongBreak, 3), (Focus, 0), (ShortBreak, 1)]);
+        assert_eq!(Pomodoro { phase: Focus, done: 1, long_every: 4 }.round_text(), "Focus 2 of 4");
+        // Older prismd state without the field still reads.
+        let t: TimerState = serde_json::from_str(r#"{"end_ms":null,"paused_ms":null,"total_ms":0,"sw_start_ms":null,"sw_acc_ms":0}"#).unwrap();
+        assert!(t.pomo.is_none());
+    }
 
     #[test]
     fn durations() {

@@ -78,22 +78,79 @@ fn lock_state(state: &Mutex<DaemonState>) -> std::sync::MutexGuard<'_, DaemonSta
 static CAFFEINATE: AtomicBool = AtomicBool::new(false);
 
 /// Timer and stopwatch (shown in the Control Centre, `prism-ctl timer`).
-static TIMER: Mutex<prism_common::ipc::TimerState> = Mutex::new(prism_common::ipc::TimerState { end_ms: None, paused_ms: None, total_ms: 0, sw_start_ms: None, sw_acc_ms: 0 });
+static TIMER: Mutex<prism_common::ipc::TimerState> = Mutex::new(prism_common::ipc::TimerState { end_ms: None, paused_ms: None, total_ms: 0, sw_start_ms: None, sw_acc_ms: 0, pomo: None });
 static TIMER_WATCH: std::sync::Once = std::sync::Once::new();
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Silent mode as it was before a Pomodoro focus session turned it on (put back for breaks and
+/// when the cycle ends).
+static POMO_RESTORE: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Silent mode for the Pomodoro phase that starts now: on for focus (if `pomodoro_silent`),
+/// as before for a break or when the cycle ends (`phase` None).
+fn pomo_silent(state: &Mutex<DaemonState>, phase: Option<prism_common::ipc::PomoPhase>) {
+    let mut st = lock_state(state);
+    let mut restore = POMO_RESTORE.lock().unwrap();
+    if phase == Some(prism_common::ipc::PomoPhase::Focus) && st.config.pomodoro_silent {
+        if restore.is_none() {
+            *restore = Some(std::mem::replace(&mut st.silent, true));
+        }
+    } else if let Some(was) = restore.take() {
+        st.silent = was;
+    }
+}
+
+/// Length of a Pomodoro phase in ms.
+fn pomo_len(c: &Config, phase: prism_common::ipc::PomoPhase) -> i64 {
+    use prism_common::ipc::PomoPhase as P;
+    let min = match phase {
+        P::Focus => c.pomodoro_focus_minutes,
+        P::ShortBreak => c.pomodoro_short_break_minutes,
+        P::LongBreak => c.pomodoro_long_break_minutes,
+    };
+    min.clamp(1, 24 * 60) as i64 * 60_000
+}
+
+/// Go on to the Pomodoro phase after the current one: running, or paused at its full length
+/// when `pomodoro_auto_continue` is off (or `paused`).
+fn pomo_advance(t: &mut prism_common::ipc::TimerState, c: &Config, now: i64, paused: bool) {
+    let Some(p) = t.pomo else { return };
+    let next = p.next();
+    let len = pomo_len(c, next.phase);
+    t.pomo = Some(next);
+    t.total_ms = len;
+    if paused || !c.pomodoro_auto_continue {
+        (t.end_ms, t.paused_ms) = (None, Some(len));
+    } else {
+        (t.end_ms, t.paused_ms) = (Some(now + len), None);
+    }
+}
+
+fn post_timer_notification(summary: String, body: String, urgent: bool) {
+    thread::spawn(move || {
+        if let Ok(c) = zbus::blocking::Connection::session() {
+            let mut hints: std::collections::HashMap<&str, zbus::zvariant::Value> = std::collections::HashMap::new();
+            hints.insert("urgency", zbus::zvariant::Value::U8(if urgent { 2 } else { 1 }));
+            const D: &str = "org.freedesktop.Notifications";
+            let _ = c.call_method(Some(D), "/org/freedesktop/Notifications", Some(D), "Notify", &("Timer", 0u32, "alarm-symbolic", summary.as_str(), body.as_str(), Vec::<&str>::new(), hints, if urgent { -1i32 } else { 8000 }));
+        }
+    });
+}
+
 /// Apply a timer action; returns the new state.
-fn timer_action(a: prism_common::ipc::TimerAction) -> prism_common::ipc::TimerState {
-    use prism_common::ipc::TimerAction as A;
+fn timer_action(state: &Arc<Mutex<DaemonState>>, a: prism_common::ipc::TimerAction) -> prism_common::ipc::TimerState {
+    use prism_common::ipc::{Pomodoro, PomoPhase, TimerAction as A};
     let now = now_ms();
+    let config = lock_state(state).config.clone();
     let mut t = TIMER.lock().unwrap();
+    let was_pomo = t.pomo;
     match a {
         A::Start(secs) => {
             let ms = secs.max(1) as i64 * 1000;
-            (t.end_ms, t.paused_ms, t.total_ms) = (Some(now + ms), None, ms);
+            (t.end_ms, t.paused_ms, t.total_ms, t.pomo) = (Some(now + ms), None, ms, None);
         }
         A::Add(secs) => {
             let d = secs * 1000;
@@ -117,44 +174,73 @@ fn timer_action(a: prism_common::ipc::TimerAction) -> prism_common::ipc::TimerSt
                 t.end_ms = Some(now + p);
             }
         }
-        A::Cancel => (t.end_ms, t.paused_ms, t.total_ms) = (None, None, 0),
+        A::Cancel => (t.end_ms, t.paused_ms, t.total_ms, t.pomo) = (None, None, 0, None),
         A::StopwatchToggle => match t.sw_start_ms.take() {
             Some(s) => t.sw_acc_ms += now - s,
             None => t.sw_start_ms = Some(now),
         },
         A::StopwatchReset => (t.sw_start_ms, t.sw_acc_ms) = (None, 0),
+        A::PomodoroStart => {
+            let len = pomo_len(&config, PomoPhase::Focus);
+            t.pomo = Some(Pomodoro { phase: PomoPhase::Focus, done: 0, long_every: config.pomodoro_long_break_every.clamp(1, 12) });
+            (t.end_ms, t.paused_ms, t.total_ms) = (Some(now + len), None, len);
+        }
+        A::PomodoroSkip => {
+            // The next phase starts at once (it was asked for), unless the timer was paused.
+            let paused = t.end_ms.is_none();
+            pomo_advance(&mut t, &config, now, true);
+            if !paused {
+                if let Some(p) = t.paused_ms.take() {
+                    t.end_ms = Some(now + p);
+                }
+            }
+        }
         A::State => {}
     }
-    let state = *t;
+    let new_state = *t;
     drop(t);
-    TIMER_WATCH.call_once(|| {
-        thread::spawn(|| loop {
+    if new_state.pomo.map(|p| p.phase) != was_pomo.map(|p| p.phase) {
+        pomo_silent(state, new_state.pomo.map(|p| p.phase));
+    }
+    let state = state.clone();
+    TIMER_WATCH.call_once(move || {
+        thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(250));
+            let config = lock_state(&state).config.clone();
             let fired = {
                 let mut t = TIMER.lock().unwrap();
                 match t.end_ms {
                     Some(e) if e <= now_ms() => {
-                        (t.end_ms, t.paused_ms) = (None, None);
-                        Some(t.total_ms)
+                        let before = (t.total_ms, t.pomo);
+                        if t.pomo.is_some() {
+                            pomo_advance(&mut t, &config, now_ms(), false);
+                        } else {
+                            (t.end_ms, t.paused_ms) = (None, None);
+                        }
+                        Some((before, t.pomo, t.end_ms.is_some()))
                     }
                     _ => None,
                 }
             };
-            if let Some(total) = fired {
-                play_notification_sound();
-                let body = format!("Your {} timer is done.", prism_common::ipc::clock_text(total));
-                thread::spawn(move || {
-                    if let Ok(c) = zbus::blocking::Connection::session() {
-                        let mut hints: std::collections::HashMap<&str, zbus::zvariant::Value> = std::collections::HashMap::new();
-                        hints.insert("urgency", zbus::zvariant::Value::U8(2));
-                        const D: &str = "org.freedesktop.Notifications";
-                        let _ = c.call_method(Some(D), "/org/freedesktop/Notifications", Some(D), "Notify", &("Timer", 0u32, "alarm-symbolic", "Time's up", body.as_str(), Vec::<&str>::new(), hints, -1i32));
-                    }
-                });
+            let Some(((total, was), next, running)) = fired else { continue };
+            play_notification_sound();
+            match (was, next) {
+                (Some(_), Some(n)) => {
+                    pomo_silent(&state, Some(n.phase));
+                    let mins = prism_common::ipc::clock_text(pomo_len(&config, n.phase));
+                    let (summary, body) = match n.phase {
+                        PomoPhase::Focus => ("Back to focus".to_string(), format!("{} \u{b7} {mins}", n.round_text())),
+                        PomoPhase::ShortBreak => ("Time for a short break".to_string(), format!("{mins} \u{b7} {} of {} sessions done", n.done % n.long_every.max(1), n.long_every.max(1))),
+                        PomoPhase::LongBreak => ("Time for a long break".to_string(), format!("{mins} \u{b7} {} sessions done", n.long_every.max(1))),
+                    };
+                    let body = if running { body } else { format!("{body}\nResume the timer to start.") };
+                    post_timer_notification(summary, body, false);
+                }
+                _ => post_timer_notification("Time's up".into(), format!("Your {} timer is done.", prism_common::ipc::clock_text(total)), true),
             }
         });
     });
-    state
+    new_state
 }
 
 /// Game mode, and what it changed (silent mode, power profile) to put back afterwards.
@@ -856,8 +942,19 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                 Ok(_) => IpcResponse::Ok(None),
                 Err(e) => IpcResponse::Error(e),
             },
+            Ok(IpcCommand::Qr(what)) => {
+                let cmd = match what.trim() {
+                    "wifi" => prism_common::UiCommand::WifiQr,
+                    "" | "clipboard" => prism_common::UiCommand::Qr { title: "Clipboard".into(), text: String::new() },
+                    _ => prism_common::UiCommand::Qr { title: "QR Code".into(), text: what },
+                };
+                match send_ui(&cmd) {
+                    Ok(_) => IpcResponse::Ok(None),
+                    Err(e) => IpcResponse::Error(e),
+                }
+            }
             Ok(IpcCommand::Timer(action)) => {
-                let t = timer_action(action);
+                let t = timer_action(&state, action);
                 IpcResponse::Ok(serde_json::to_string(&t).ok())
             }
             Ok(IpcCommand::Download(action)) => {

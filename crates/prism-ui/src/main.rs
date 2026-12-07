@@ -54,6 +54,8 @@ mod shadow;
 mod spotlight;
 mod toasts;
 mod trim;
+mod annotate;
+mod qr;
 mod download_confirm;
 mod downloads_card;
 mod compedit;
@@ -144,6 +146,10 @@ enum UiMode {
     Prompt,
     /// Trim a recording (trim.rs).
     Trim,
+    /// Annotate a screenshot (annotate.rs).
+    Annotate,
+    /// A QR code (qr.rs).
+    Qr,
     /// Confirm a browser download (download_confirm.rs).
     DownloadConfirm,
     /// Prism's downloads (downloads_card.rs).
@@ -676,7 +682,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for UiState {
                             let is_modal = matches!(
                                 state.mode,
                                 UiMode::Launcher | UiMode::Spotlight | UiMode::Clipboard | UiMode::Emoji |
-                                UiMode::Settings | UiMode::NotificationCenter | UiMode::Power | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide
+                                UiMode::Settings | UiMode::NotificationCenter | UiMode::Power | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::Annotate | UiMode::Qr | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide
                             );
 
                             if is_modal && cw > 0 && ch > 0
@@ -1257,6 +1263,8 @@ impl UiState {
             UiMode::Event => centered(event_card::CARD_W, event_card::CARD_H),
             UiMode::Calendar => centered(calendar_card::CARD_W, calendar_card::CARD_H),
             UiMode::Trim => centered(trim::CARD_W, trim::CARD_H),
+            UiMode::Annotate => centered(annotate::CARD_W, annotate::CARD_H),
+            UiMode::Qr => centered(qr::CARD_W, qr::CARD_H),
             UiMode::DownloadConfirm => centered(download_confirm::CARD_W, download_confirm::CARD_H),
             UiMode::Downloads => centered(downloads_card::CARD_W, downloads_card::CARD_H),
             UiMode::CompEdit => centered(compedit::CARD_W.min(sw - 40.0), compedit::CARD_H.min(sh - 40.0)),
@@ -1600,7 +1608,7 @@ impl UiState {
                         is_animating |= v.animating();
                     }
                 }
-                UiMode::Launcher | UiMode::Spotlight | UiMode::Power | UiMode::Clipboard | UiMode::Emoji | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide => {
+                UiMode::Launcher | UiMode::Spotlight | UiMode::Power | UiMode::Clipboard | UiMode::Emoji | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::Annotate | UiMode::Qr | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide => {
                     let card = self.design_card();
                     self.card_bounds = self.desired_card_rect();
                     let (style, theme) = (self.style.clone(), self.theme.clone());
@@ -1940,6 +1948,8 @@ fn mode_from_name(name: &str) -> Option<UiMode> {
         "calendar" => UiMode::Calendar,
         "phone" => UiMode::Phone,
         "trim" => UiMode::Trim,
+        "annotate" => UiMode::Annotate,
+        "qr" => UiMode::Qr,
         "download-confirm" => UiMode::DownloadConfirm,
         "downloads" => UiMode::Downloads,
         "shortcuts" | "window-rules" => UiMode::CompEdit,
@@ -1949,6 +1959,19 @@ fn mode_from_name(name: &str) -> Option<UiMode> {
         "desktop-edit" | "edit-mode" => UiMode::DesktopEdit,
         _ => return None,
     })
+}
+
+/// The run loop's own command queue, for worker threads (a notification action) that open a
+/// card in this process.
+static SELF_COMMANDS: std::sync::Mutex<Option<(std::sync::mpsc::Sender<prism_common::UiCommand>, Waker)>> = std::sync::Mutex::new(None);
+
+/// Queue `cmd` for the run loop, as if prismd had sent it.
+pub fn post_command(cmd: prism_common::UiCommand) {
+    if let Some((tx, w)) = SELF_COMMANDS.lock().unwrap().as_ref() {
+        if tx.send(cmd).is_ok() {
+            w.wake();
+        }
+    }
 }
 
 fn mode_name(mode: &UiMode) -> &'static str {
@@ -1967,6 +1990,8 @@ fn mode_name(mode: &UiMode) -> &'static str {
         UiMode::Phone => "phone",
         UiMode::Prompt => "prompt",
         UiMode::Trim => "trim",
+        UiMode::Annotate => "annotate",
+        UiMode::Qr => "qr",
         UiMode::DownloadConfirm => "download-confirm",
         UiMode::Downloads => "downloads",
         UiMode::CompEdit => "shortcuts",
@@ -2028,7 +2053,7 @@ impl Overlay {
                 &style,
             )),
             UiMode::Launcher | UiMode::Spotlight | UiMode::Wallpaper | UiMode::Clipboard | UiMode::Emoji
-            | UiMode::Settings | UiMode::Power | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide => Some(Transition::enter(Motion::Scale, &style)),
+            | UiMode::Settings | UiMode::Power | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::Annotate | UiMode::Qr | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide => Some(Transition::enter(Motion::Scale, &style)),
             _ => None,
         };
         // Rows of the new card start hidden; the entrance restarts with its first shown frame.
@@ -2138,6 +2163,8 @@ impl Overlay {
             UiMode::Calendar => state.view = Some(Box::new(calendar_card::CalendarView::new())),
             UiMode::Phone => state.view = Some(Box::new(phone::PhoneView::new(waker.clone()))),
             UiMode::Trim => state.view = Some(Box::new(trim::TrimView::new(waker.clone()))),
+            UiMode::Annotate => state.view = Some(Box::new(annotate::AnnotateView::new(waker.clone()))),
+            UiMode::Qr => state.view = Some(Box::new(qr::QrView::new(waker.clone()))),
             UiMode::DownloadConfirm => state.view = Some(Box::new(download_confirm::DownloadConfirmView::new(waker.clone()))),
             UiMode::Downloads => state.view = Some(Box::new(downloads_card::DownloadsView::new(waker.clone()))),
             UiMode::CompEdit => state.view = Some(Box::new(compedit::CompEditView::new())),
@@ -2156,7 +2183,7 @@ impl Overlay {
         let uses_card_surface = matches!(
             state.mode,
             UiMode::Launcher | UiMode::Spotlight | UiMode::Wallpaper | UiMode::Clipboard | UiMode::Emoji
-                | UiMode::Settings | UiMode::NotificationCenter | UiMode::Power | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide
+                | UiMode::Settings | UiMode::NotificationCenter | UiMode::Power | UiMode::Keybinds | UiMode::Notes | UiMode::Event | UiMode::Calendar | UiMode::Phone | UiMode::Prompt | UiMode::Trim | UiMode::Annotate | UiMode::Qr | UiMode::DownloadConfirm | UiMode::Downloads | UiMode::CompEdit | UiMode::Guide
         );
         if uses_card_surface {
             // The power menu blurs the whole screen behind its dim. Mapped first so it stays below
@@ -2543,6 +2570,7 @@ fn run(initial: Option<UiMode>, toast: Option<prism_common::NotifOverlayMessage>
 
     // Commands from prismd (daemon only).
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<prism_common::UiCommand>();
+    *SELF_COMMANDS.lock().unwrap() = Some((cmd_tx.clone(), waker.clone()));
     if daemon {
         let path = prism_common::get_ui_socket_path();
         let _ = std::fs::remove_file(&path);
@@ -3197,6 +3225,18 @@ fn handle_command(
             trim::set_pending(path.into());
             UiCommand::Open("trim".into())
         }
+        UiCommand::Annotate(path) => {
+            annotate::set_pending(path.into());
+            UiCommand::Open("annotate".into())
+        }
+        UiCommand::Qr { title, text } => {
+            qr::set_pending(qr::Source::Text { title, text });
+            UiCommand::Open("qr".into())
+        }
+        UiCommand::WifiQr => {
+            qr::set_pending(qr::Source::Wifi);
+            UiCommand::Open("qr".into())
+        }
         UiCommand::DownloadConfirm(ask) => {
             download_confirm::set_pending(ask);
             UiCommand::Open("download-confirm".into())
@@ -3256,7 +3296,7 @@ fn handle_command(
             }
         }
         // Handled by the run loop (it owns the inhibitor and the picker).
-        UiCommand::Caffeinate(_) | UiCommand::GameMode(_) | UiCommand::Away(_) | UiCommand::Switcher(_) | UiCommand::ColorPicker(_) | UiCommand::Capture(_) | UiCommand::Recording(_) | UiCommand::Downloads(_) | UiCommand::DownloadDone(_) | UiCommand::DownloadFailed { .. } | UiCommand::Trim(_) | UiCommand::Wallpaper(_) | UiCommand::Search(_) | UiCommand::SettingsTab(_) | UiCommand::DownloadConfirm(_) => {}
+        UiCommand::Caffeinate(_) | UiCommand::GameMode(_) | UiCommand::Away(_) | UiCommand::Switcher(_) | UiCommand::ColorPicker(_) | UiCommand::Capture(_) | UiCommand::Recording(_) | UiCommand::Downloads(_) | UiCommand::DownloadDone(_) | UiCommand::DownloadFailed { .. } | UiCommand::Trim(_) | UiCommand::Annotate(_) | UiCommand::Qr { .. } | UiCommand::WifiQr | UiCommand::Wallpaper(_) | UiCommand::Search(_) | UiCommand::SettingsTab(_) | UiCommand::DownloadConfirm(_) => {}
         UiCommand::EditMode(action) => {
             let open = edit.as_ref().map(|e| !e.finished()).unwrap_or(false);
             let want_open = match action.as_str() {

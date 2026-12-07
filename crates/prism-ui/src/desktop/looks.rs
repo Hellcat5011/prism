@@ -437,7 +437,8 @@ pub fn draw_orbit_clock(cr: *mut Cairo, w: f64, h: f64, p: &WidgetPosition, look
 
 /// What the timer shows: a countdown, else a stopwatch that has counted, else nothing set.
 enum Showing {
-    Countdown { left: i64, frac: f64, running: bool },
+    /// `phase`: the Pomodoro phase's name when the countdown is one.
+    Countdown { left: i64, frac: f64, running: bool, phase: Option<&'static str> },
     Stopwatch { ms: i64, running: bool },
     Idle,
 }
@@ -446,7 +447,7 @@ fn showing(t: &TimerState) -> Showing {
     let now = now_ms();
     if let Some(left) = t.remaining(now) {
         let frac = if t.total_ms > 0 { (left as f64 / t.total_ms as f64).clamp(0.0, 1.0) } else { 0.0 };
-        return Showing::Countdown { left, frac, running: t.end_ms.is_some() };
+        return Showing::Countdown { left, frac, running: t.end_ms.is_some(), phase: t.pomo.map(|p| p.phase.label()) };
     }
     let ms = t.stopwatch(now);
     if ms > 0 || t.sw_start_ms.is_some() {
@@ -498,7 +499,7 @@ fn timer_chips(cr: *mut Cairo, cx: f64, cy: f64, d: f64, family: &str, look: &Lo
 
 fn timer_text(s: &Showing) -> (String, &'static str) {
     match s {
-        Showing::Countdown { left, running, .. } => (clock_text(*left), if *running { "Timer" } else { "Paused" }),
+        Showing::Countdown { left, running, phase, .. } => (clock_text(*left), if !*running { "Paused" } else { phase.unwrap_or("Timer") }),
         Showing::Stopwatch { ms, running } => (clock_text(*ms), if *running { "Stopwatch" } else { "Stopwatch paused" }),
         Showing::Idle => ("00:00".into(), "Start a timer"),
     }

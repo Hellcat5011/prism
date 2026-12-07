@@ -930,9 +930,9 @@ pub fn write_png(img: &mut Image, path: &std::path::Path) -> Result<(), String> 
     Ok(())
 }
 
-/// "Screenshot saved" with Open / Show in folder / Delete; actions are handled on a thread that
-/// waits for the user's choice.
-fn notify(path: &std::path::Path, saved: bool, copied: bool, w: u32, h: u32) {
+/// "Screenshot saved" with Open / Annotate / Folder / Delete; actions are handled on a thread
+/// that waits for the user's choice. Annotate opens the annotation card (annotate.rs).
+pub(crate) fn notify(path: &std::path::Path, saved: bool, copied: bool, w: u32, h: u32) {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
         use std::collections::HashMap;
@@ -944,7 +944,7 @@ fn notify(path: &std::path::Path, saved: bool, copied: bool, w: u32, h: u32) {
         hints.insert("desktop-entry", Value::from("prism-capture"));
         // Prism's notification UI shows the picture as a large preview, not as the icon.
         hints.insert("x-prism-preview", Value::from(true));
-        let actions: Vec<&str> = if saved { vec!["open", "Open", "folder", "Show in folder", "delete", "Delete"] } else { vec!["open", "Open"] };
+        let actions: Vec<&str> = if saved { vec!["open", "Open", "annotate", "Annotate", "folder", "Folder", "delete", "Delete"] } else { vec!["open", "Open", "annotate", "Annotate"] };
         let clip = if copied { " · copied to the clipboard" } else { "" };
         let body = if saved { format!("{w} × {h}{clip}\n{}", path.display()) } else { format!("{w} × {h}{clip}") };
         const D: &str = "org.freedesktop.Notifications";
@@ -971,6 +971,7 @@ fn notify(path: &std::path::Path, saved: bool, copied: bool, w: u32, h: u32) {
                             "delete" => {
                                 let _ = std::fs::remove_file(&path);
                             }
+                            "annotate" => crate::post_command(prism_common::UiCommand::Annotate(p.clone())),
                             _ => {}
                         }
                         return;

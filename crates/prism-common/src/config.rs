@@ -470,6 +470,22 @@ pub struct Config {
     pub silent_schedule_start: String,
     #[serde(default = "default_silent_end")]
     pub silent_schedule_end: String,
+    /// Pomodoro (NC Timer page): minutes of a focus session, a short and a long break, and
+    /// focus sessions before the long break.
+    #[serde(default = "default_pomo_focus")]
+    pub pomodoro_focus_minutes: u32,
+    #[serde(default = "default_pomo_short")]
+    pub pomodoro_short_break_minutes: u32,
+    #[serde(default = "default_pomo_long")]
+    pub pomodoro_long_break_minutes: u32,
+    #[serde(default = "default_pomo_every")]
+    pub pomodoro_long_break_every: u32,
+    /// Silent mode during focus sessions (put back for breaks and at the end).
+    #[serde(default = "default_true")]
+    pub pomodoro_silent: bool,
+    /// The next phase starts by itself; off: it waits, paused, for Resume.
+    #[serde(default = "default_true")]
+    pub pomodoro_auto_continue: bool,
     /// prismd announces removable drives (replaces udiskie).
     #[serde(default = "default_true")]
     pub drives_enabled: bool,
@@ -986,6 +1002,10 @@ fn default_wallpaper_dir() -> String { "~/Pictures/Wallpapers".to_string() }
 fn default_wallpaper_filters_enabled() -> bool { true }
 fn default_calendar_reminder() -> u32 { 10 }
 fn default_replay_seconds() -> u32 { 30 }
+fn default_pomo_focus() -> u32 { 25 }
+fn default_pomo_short() -> u32 { 5 }
+fn default_pomo_long() -> u32 { 15 }
+fn default_pomo_every() -> u32 { 4 }
 fn default_matugen_mode() -> String { "smart".to_string() }
 fn default_matugen_scheme() -> String { "scheme-smart".to_string() }
 fn default_max_results() -> u32 { 20 }
@@ -1395,6 +1415,12 @@ impl Default for Config {
             silent_schedule_enabled: false,
             silent_schedule_start: default_silent_start(),
             silent_schedule_end: default_silent_end(),
+            pomodoro_focus_minutes: default_pomo_focus(),
+            pomodoro_short_break_minutes: default_pomo_short(),
+            pomodoro_long_break_minutes: default_pomo_long(),
+            pomodoro_long_break_every: default_pomo_every(),
+            pomodoro_silent: true,
+            pomodoro_auto_continue: true,
             drives_enabled: true,
             drives_automount: true,
             network_agent_enabled: false,
