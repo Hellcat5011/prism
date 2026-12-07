@@ -7,6 +7,9 @@
 //! * Ink: a paper-white wallpaper that keys drop bleeding ink blots onto; unlocking floods it.
 //! * Rings: the wallpaper cut into concentric rings turned out of line; each key turns them, and
 //!   unlocking turns every ring on until the picture lines up.
+//! * Slits: the wallpaper, zoomed in, cut into tall strips slid up and down out of line;
+//!   each key slides one strip (its neighbours follow a little), and unlocking slides them all
+//!   back together while the zoom eases out.
 //! * Fireflies: the wallpaper at night, lit by a firefly per key; unlocking swarms into daylight.
 //!   Over a video each firefly is a soft hole in the night.
 //! * Halftone: the wallpaper as a dot screen whose dots swell and merge as you type; unlocking merges them into it.
@@ -32,6 +35,7 @@ pub enum LockTheme {
     Rings,
     Fireflies,
     Halftone,
+    Slits,
 }
 
 impl LockTheme {
@@ -45,6 +49,7 @@ impl LockTheme {
             "rings" => LockTheme::Rings,
             "fireflies" => LockTheme::Fireflies,
             "halftone" => LockTheme::Halftone,
+            "slits" => LockTheme::Slits,
             _ => LockTheme::Classic,
         }
     }
@@ -61,12 +66,13 @@ impl LockTheme {
             LockTheme::Rings => 1500.0,
             LockTheme::Fireflies => 1300.0,
             LockTheme::Halftone => 1000.0,
+            LockTheme::Slits => 1200.0,
         }
     }
 
     /// The design reworks the wallpaper picture itself, which a video wallpaper does not allow.
     pub fn needs_picture(self) -> bool {
-        matches!(self, LockTheme::Tide | LockTheme::Ink | LockTheme::Halftone | LockTheme::Rings)
+        matches!(self, LockTheme::Tide | LockTheme::Ink | LockTheme::Halftone | LockTheme::Rings | LockTheme::Slits)
     }
 
 
@@ -90,6 +96,17 @@ const SPRING_RING_HOME: Params = (0.6, 0.72);
 const SPRING_RING_DONE: Params = (0.75, 0.9);
 /// Rings: how many rings the wallpaper is cut into.
 const RINGS: usize = 8;
+/// Slits: a key's strip, its neighbours (softer, so they trail it), the way back after a
+/// failure (a little bounce) and the unlock (every strip at once).
+const SPRING_SLIT: Params = (0.45, 0.74);
+const SPRING_SLIT_NEAR: Params = (0.62, 0.78);
+const SPRING_SLIT_HOME: Params = (0.6, 0.55);
+const SPRING_SLIT_DONE: Params = (0.8, 0.86);
+/// Slits: how many strips, how far the wallpaper is zoomed (the strips slide within the extra
+/// height), and how much of a key's slide its neighbours take.
+const SLITS: usize = 13;
+const SLIT_ZOOM: f64 = 1.4;
+const SLIT_RIPPLE: f64 = 0.3;
 /// Ink: how long a blot keeps bleeding outward (s).
 const BLEED_S: f64 = 4.0;
 /// Halftone: how long a failure shakes the dots (s).
@@ -186,12 +203,18 @@ pub struct Fx {
     /// Sentence: what it says without notifications, chosen once per lock.
     idle_line: &'static str,
     /// Rings: each ring's turn (radians) as a spring, the scrambled turn it rests at, and how far
-    /// one key turns it.
+    /// one key turns it. Slits: each strip's slide (-1 to 1 of the room the zoom leaves), the
+    /// same for the rest.
     turns: Vec<Spring>,
     home: Vec<f64>,
     steps: Vec<f64>,
     /// Rings: which ring the n-th key turns (every ring once, in a random order, then again).
+    /// Slits: which strip the n-th key slides.
     order: Vec<usize>,
+    /// Slits: the strips' edges (0 to 1 across the screen), and what each key moved (strip,
+    /// slide) so backspace takes exactly that back.
+    slit_edges: Vec<f64>,
+    moves: Vec<Vec<(usize, f64)>>,
 }
 
 /// Sentence: the second line when no notifications are waiting.
@@ -242,11 +265,67 @@ impl Fx {
             home: Vec::new(),
             steps: Vec::new(),
             order: Vec::new(),
+            slit_edges: Vec::new(),
+            moves: Vec::new(),
             failed_at: None,
             closing: false,
             pivot: Cell::new(None),
         }
         .with_rings(now)
+        .with_slits(now)
+    }
+
+    /// Slits: strips of slightly uneven widths, each slid out of line (neighbours mostly the
+    /// other way); a key slides one by its own step.
+    fn with_slits(mut self, now: Instant) -> Fx {
+        if self.theme == LockTheme::Slits {
+            let widths: Vec<f64> = (0..SLITS as u64).map(|i| 0.8 + 0.4 * noise(self.seed, 80 + i)).collect();
+            let total: f64 = widths.iter().sum();
+            let mut x = 0.0;
+            self.slit_edges.push(0.0);
+            for wd in &widths {
+                x += wd / total;
+                self.slit_edges.push(x);
+            }
+            *self.slit_edges.last_mut().unwrap() = 1.0;
+            for i in 0..SLITS as u64 {
+                let alt = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let side = if noise(self.seed, 90 + i) < 0.25 { -alt } else { alt };
+                let home = side * (0.6 + 0.4 * noise(self.seed, 100 + i));
+                self.home.push(home);
+                self.turns.push(Spring::new(home, now, SPRING_SLIT));
+                let dir = if noise(self.seed, 110 + i) < 0.5 { -1.0 } else { 1.0 };
+                self.steps.push(dir * (0.55 + 0.35 * noise(self.seed, 120 + i)));
+            }
+            let mut order: Vec<usize> = (0..SLITS).collect();
+            order.sort_by(|a, b| noise(self.seed, 130 + *a as u64).total_cmp(&noise(self.seed, 130 + *b as u64)));
+            self.order = order;
+        }
+        self
+    }
+
+    /// Slits: slide strip `i` by up to `by` (kept within the room), returning how far it went.
+    fn slide(&mut self, i: usize, by: f64, now: Instant, params: Params) -> f64 {
+        let from = self.turns[i].to;
+        let to = (from + by).clamp(-1.0, 1.0);
+        self.turns[i].set(to, now, params);
+        to - from
+    }
+
+    /// Slits: one key's slide, its strip by its step (turned back at the edge of the room) and
+    /// each neighbour a share of that.
+    fn slide_key(&mut self, k: usize, now: Instant) {
+        let i = self.order[k % self.order.len()];
+        let step = self.steps[i];
+        let by = if (self.turns[i].to + step).abs() > 1.0 { -step } else { step };
+        let d = self.slide(i, by, now, SPRING_SLIT);
+        let mut moved = vec![(i, d)];
+        for n in [i.wrapping_sub(1), i + 1] {
+            if n < SLITS {
+                moved.push((n, self.slide(n, d * SLIT_RIPPLE, now, SPRING_SLIT_NEAR)));
+            }
+        }
+        self.moves.push(moved);
     }
 
     /// Rings: every ring turned out of line, by at least a little, alternately one way and the
@@ -321,10 +400,16 @@ impl Fx {
             while self.splashes.iter().filter(|s| !s.dying).count() < least {
                 self.add_splash(now);
             }
+            // Slits: every strip slides home at the same moment.
+            if self.theme == LockTheme::Slits {
+                for turn in self.turns.iter_mut() {
+                    turn.set(0.0, now, SPRING_SLIT_DONE);
+                }
+            }
             // Rings: each ring keeps turning the way it was going until it lines up, the inner
             // ones first.
             let tau = std::f64::consts::TAU;
-            for (i, turn) in self.turns.iter_mut().enumerate() {
+            for (i, turn) in self.turns.iter_mut().enumerate().filter(|_| self.theme == LockTheme::Rings) {
                 let (x, v) = turn.sample(now);
                 let dir = if v.abs() > 0.05 { v.signum() } else { self.steps[i].signum() };
                 let mut to = if dir > 0.0 { (x / tau).ceil() * tau } else { (x / tau).floor() * tau };
@@ -341,14 +426,17 @@ impl Fx {
                 self.shut.set(0.08, now, SPRING_SHUT);
                 self.drop_splashes(0, now);
                 // Rings: back to their scrambled turns, one after another in a random order.
+                // Slits: the same, with a little bounce.
                 let tau = std::f64::consts::TAU;
                 let salt = self.next();
+                let slits = self.theme == LockTheme::Slits;
                 for (i, turn) in self.turns.iter_mut().enumerate() {
                     let (x, v) = turn.sample(now);
-                    let home = self.home[i] + tau * ((x - self.home[i]) / tau).round();
-                    let start = now + std::time::Duration::from_secs_f64(0.5 * noise((salt * 1e15) as u64, i as u64));
-                    *turn = Spring { x0: x, v0: v, to: home, start, params: SPRING_RING_HOME };
+                    let home = if slits { self.home[i] } else { self.home[i] + tau * ((x - self.home[i]) / tau).round() };
+                    let start = now + std::time::Duration::from_secs_f64(if slits { 0.35 } else { 0.5 } * noise((salt * 1e15) as u64, i as u64));
+                    *turn = Spring { x0: x, v0: v, to: home, start, params: if slits { SPRING_SLIT_HOME } else { SPRING_RING_HOME } };
                 }
+                self.moves.clear();
             }
         }
         // The aperture opens again once it has snapped shut.
@@ -359,7 +447,23 @@ impl Fx {
             // Rings: each key turns one ring a step; backspace turns that ring back. The password
             // being cleared after a failure is not a turn: the rings are already going home.
             let cleared = typed == 0 && self.failed_at.is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() < 1.5);
-            if !cleared && !self.order.is_empty() {
+            // Slits: each key slides a strip and nudges its neighbours; backspace slides exactly
+            // those back.
+            if !cleared && self.theme == LockTheme::Slits {
+                if typed > self.typed {
+                    for k in self.typed..typed {
+                        self.slide_key(k, now);
+                    }
+                } else {
+                    for _ in typed..self.typed {
+                        for (j, (i, d)) in self.moves.pop().unwrap_or_default().into_iter().enumerate() {
+                            let params = if j == 0 { SPRING_SLIT } else { SPRING_SLIT_NEAR };
+                            let to = self.turns[i].to - d;
+                            self.turns[i].set(to, now, params);
+                        }
+                    }
+                }
+            } else if !cleared && !self.order.is_empty() {
                 let (keys, sign) = if typed > self.typed { (self.typed..typed, 1.0) } else { (typed..self.typed, -1.0) };
                 for k in keys {
                     let i = self.order[k % self.order.len()];
@@ -382,7 +486,7 @@ impl Fx {
     pub fn animating(&self, now: Instant) -> bool {
         let moving = match self.theme {
             LockTheme::Ink => self.splashes.iter().any(|s| s.age(now) < BLEED_S),
-            LockTheme::Rings => self.turns.iter().any(|t| !t.settled(now)),
+            LockTheme::Rings | LockTheme::Slits => self.turns.iter().any(|t| !t.settled(now)),
             // Fireflies never stop wandering.
             LockTheme::Fireflies => !self.splashes.is_empty(),
             LockTheme::Halftone => self.shudder(now) > 0.0,
@@ -426,7 +530,12 @@ pub struct Layers {
     rings: Option<RingMap>,
     turned: Option<*mut CairoSurface>,
     turned_at: std::cell::RefCell<Vec<f64>>,
-}
+    /// Slits: the wallpaper zoomed by `SLIT_ZOOM` about the middle, cut to the screen's width
+    /// and the zoomed height (`zoom_pad` rows above and below the screen), so a strip at rest is
+    /// a plain copy.
+    zoomed: Option<*mut CairoSurface>,
+    zoom_pad: i32,
+    }
 
 /// Halftone: one dot per cell, coloured from the wallpaper.
 struct Dots {
@@ -444,7 +553,7 @@ impl Drop for Layers {
     fn drop(&mut self) {
         unsafe {
             cb::cairo_surface_destroy(self.wall);
-            for s in [self.base, self.vivid, self.merged, self.cleared, self.turned].into_iter().flatten() {
+            for s in [self.base, self.vivid, self.merged, self.cleared, self.turned, self.zoomed].into_iter().flatten() {
                 cb::cairo_surface_destroy(s);
             }
         }
@@ -492,7 +601,9 @@ impl Layers {
             let turned = rings.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
             let merged = dots.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
             let cleared = dots.is_some().then(|| cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h));
-            Layers { size: (w, h), wall, base, vivid, dots, merged, merged_at: Cell::new(f64::NAN), cleared, cleared_at: Cell::new((f64::NAN, 0.0)), rings, turned, turned_at: Default::default() }
+            let zoom_pad = slit_room(h as f64).ceil() as i32;
+            let zoomed = (look.theme == LockTheme::Slits).then(|| zoomed(wall, w, h, zoom_pad));
+            Layers { size: (w, h), wall, base, vivid, dots, merged, merged_at: Cell::new(f64::NAN), cleared, cleared_at: Cell::new((f64::NAN, 0.0)), rings, turned, turned_at: Default::default(), zoomed, zoom_pad }
         }
     }
 }
@@ -864,6 +975,7 @@ pub unsafe fn paint(cr: *mut Cairo, look: &Look, scene: &Scene, fx: &Fx, layers:
             LockTheme::Rings => rings(&mut c, layers),
             LockTheme::Fireflies => fireflies(&mut c, layers),
             LockTheme::Halftone => halftone(&mut c, layers),
+            LockTheme::Slits => slits(&mut c, layers),
             LockTheme::Classic => {}
         }
         let fade = progress((0.5, 1.0), scene.now.saturating_duration_since(scene.opened).as_secs_f64());
@@ -1514,6 +1626,113 @@ unsafe fn rings(c: &mut Ctx, layers: &Layers) {
     }
 }
 
+// ── Slits ────────────────────────────────────────────────────────────────
+
+/// Slits: how far (pixels) a strip may slide either way on a screen `h` high: the room the zoom
+/// leaves above and below.
+fn slit_room(h: f64) -> f64 {
+    (SLIT_ZOOM - 1.0) / 2.0 * h
+}
+
+/// Puts the wallpaper on `cr`'s source zoomed by `zoom` about the screen's middle and slid down
+/// by `dy`, edge pixels repeated beyond it.
+unsafe fn zoomed_source(cr: *mut Cairo, wall: *mut CairoSurface, w: f64, h: f64, zoom: f64, dy: f64) {
+    unsafe {
+        cb::cairo_translate(cr, w / 2.0, h / 2.0 + dy);
+        cb::cairo_scale(cr, zoom, zoom);
+        cb::cairo_translate(cr, -w / 2.0, -h / 2.0);
+        cb::cairo_set_source_surface(cr, wall, 0.0, 0.0);
+        cb::cairo_pattern_set_filter(cb::cairo_get_source(cr), cb::CAIRO_FILTER_BILINEAR);
+        cb::cairo_pattern_set_extend(cb::cairo_get_source(cr), 3);
+    }
+}
+
+/// Slits: the wallpaper zoomed by `SLIT_ZOOM`, `pad` rows taller than the screen above and below.
+unsafe fn zoomed(wall: *mut CairoSurface, w: i32, h: i32, pad: i32) -> *mut CairoSurface {
+    unsafe {
+        let s = cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h + 2 * pad);
+        let cr = cb::cairo_create(s);
+        cb::cairo_translate(cr, 0.0, pad as f64);
+        zoomed_source(cr, wall, w as f64, h as f64, SLIT_ZOOM, 0.0);
+        cb::cairo_set_operator(cr, cb::CAIRO_OPERATOR_SOURCE);
+        cb::cairo_paint(cr);
+        cb::cairo_destroy(cr);
+        cb::cairo_surface_flush(s);
+        s
+    }
+}
+
+unsafe fn slits(c: &mut Ctx, layers: &Layers) {
+    let closing = c.closing_t();
+    let (w, h, cr) = (c.w, c.h, c.cr);
+    let room = slit_room(h);
+    let slides = c.fx.ring_turns(c.s.now);
+    let edges: Vec<f64> = c.fx.slit_edges.iter().map(|e| (e * w).round()).collect();
+    // The zoom eases out with the unlock, so the last frame is the wallpaper as it is.
+    let done = closing.map_or(0.0, |t| progress(SPRING_SLIT_DONE, t).clamp(0.0, 1.0));
+    let zoom = 1.0 + (SLIT_ZOOM - 1.0) * (1.0 - done);
+    // Seams fade as the strips come into line.
+    let off = slides.iter().fold(0.0f64, |m, s| m.max(s.abs()));
+    let seam = if closing.is_some() { (off / 0.15).min(1.0) * (1.0 - done) } else { 1.0 };
+    unsafe {
+        for (i, s) in slides.iter().enumerate() {
+            let (x0, x1) = (edges[i], edges[i + 1]);
+            if x1 <= x0 {
+                continue;
+            }
+            cb::cairo_save(cr);
+            cb::cairo_rectangle(cr, x0, 0.0, x1 - x0, h);
+            cb::cairo_clip(cr);
+            cb::cairo_set_operator(cr, cb::CAIRO_OPERATOR_SOURCE);
+            match layers.zoomed.filter(|_| closing.is_none()) {
+                // At rest and while typing: a copy of the baked zoom, whole pixels.
+                Some(z) => {
+                    cb::cairo_set_source_surface(cr, z, 0.0, (s * room).round() - layers.zoom_pad as f64);
+                    cb::cairo_pattern_set_extend(cb::cairo_get_source(cr), 3);
+                }
+                None => zoomed_source(cr, layers.wall, w, h, zoom, s * room),
+            }
+            cb::cairo_paint(cr);
+            cb::cairo_restore(cr);
+        }
+        slit_seams(c, &edges, seam);
+    }
+    let ink = alpha(WHITE, text_fade(closing));
+    if ink.3 > 0.0 {
+        corner_block(c, ink, true);
+    }
+}
+
+/// Slits: the cuts at `edges` (pixels; the screen's sides left out), at `seam` strength.
+unsafe fn slit_seams(c: &Ctx, edges: &[f64], seam: f64) {
+    let (h, cr) = (c.h, c.cr);
+    unsafe {
+        if seam > 0.01 {
+            let sc = c.sc;
+            for &x in &edges[1..edges.len() - 1] {
+                // A soft shadow either side, then the cut: dark with a fine lit line.
+                let spread = 14.0 * sc;
+                let g = cb::cairo_pattern_create_linear(x - spread, 0.0, x + spread, 0.0);
+                cb::cairo_pattern_add_color_stop_rgba(g, 0.0, 0.0, 0.0, 0.0, 0.0);
+                cb::cairo_pattern_add_color_stop_rgba(g, 0.5, 0.0, 0.0, 0.0, 0.22 * seam);
+                cb::cairo_pattern_add_color_stop_rgba(g, 1.0, 0.0, 0.0, 0.0, 0.0);
+                cb::cairo_set_source(cr, g);
+                cb::cairo_rectangle(cr, x - spread, 0.0, 2.0 * spread, h);
+                cb::cairo_fill(cr);
+                cb::cairo_pattern_destroy(g);
+                let line = (3.0 * sc).round().max(1.5);
+                cb::cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45 * seam);
+                cb::cairo_rectangle(cr, x - line / 2.0, 0.0, line, h);
+                cb::cairo_fill(cr);
+                let lit = (1.0 * sc).round().max(1.0);
+                cb::cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.12 * seam);
+                cb::cairo_rectangle(cr, x - lit / 2.0, 0.0, lit, h);
+                cb::cairo_fill(cr);
+            }
+        }
+    }
+}
+
 // ── Fireflies ────────────────────────────────────────────────────────────
 
 /// Fireflies: how lit each point is (0 to 255), at 1/`LIGHT_SCALE` of the screen's size.
@@ -1917,7 +2136,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    const THEMES: [(LockTheme, &str); 8] = [
+    const THEMES: [(LockTheme, &str); 9] = [
         (LockTheme::Stencil, "stencil"),
         (LockTheme::Sentence, "sentence"),
         (LockTheme::Aperture, "aperture"),
@@ -1926,6 +2145,7 @@ mod tests {
         (LockTheme::Rings, "rings"),
         (LockTheme::Fireflies, "fireflies"),
         (LockTheme::Halftone, "halftone"),
+        (LockTheme::Slits, "slits"),
     ];
 
     fn look(theme: LockTheme) -> Look {
@@ -2112,6 +2332,80 @@ mod tests {
         fx.sync(5, false, None, true, home);
         let done = home + Duration::from_millis(LockTheme::Rings.closing_ms() as u64);
         assert!(fx.ring_turns(done).iter().all(|a| off(*a) < 0.01), "{:?}", fx.ring_turns(done));
+    }
+
+    /// Slits start out of line, a key slides one strip and nudges its neighbours, backspace
+    /// takes exactly that back, a failure sends them home and the unlock lines every strip up
+    /// at once.
+    #[test]
+    fn slits_scramble_ripple_and_line_up() {
+        let t0 = Instant::now();
+        let mut fx = Fx::new(LockTheme::Slits, t0);
+        let start = fx.ring_turns(t0);
+        assert_eq!(start.len(), SLITS);
+        assert_eq!(fx.slit_edges.len(), SLITS + 1);
+        assert!(fx.slit_edges.windows(2).all(|e| e[1] > e[0]));
+        assert!(start.iter().all(|s| s.abs() > 0.35 && s.abs() <= 1.0));
+        fx.sync(1, false, None, false, t0);
+        let later = t0 + Duration::from_secs(3);
+        let now = fx.ring_turns(later);
+        let moved: Vec<f64> = now.iter().zip(&start).map(|(a, b)| (a - b).abs()).collect();
+        let key = fx.order[0];
+        assert!(moved[key] > 0.3, "{moved:?}");
+        for (i, m) in moved.iter().enumerate() {
+            let near = i + 1 == key || i == key + 1;
+            if near {
+                assert!(*m > 0.0 && *m <= moved[key] * SLIT_RIPPLE + 1e-6, "{i}: {moved:?}");
+            } else if i != key {
+                assert!(*m < 1e-6, "{i}: {moved:?}");
+            }
+        }
+        assert!(now.iter().all(|s| s.abs() <= 1.0 + 1e-3));
+        fx.sync(0, false, None, false, later);
+        let back = later + Duration::from_secs(3);
+        assert!(fx.ring_turns(back).iter().zip(&start).all(|(a, b)| (a - b).abs() < 0.01), "backspace undoes the ripple");
+        for n in 1..=12 {
+            fx.sync(n, false, None, false, back);
+        }
+        assert!(fx.turns.iter().all(|t| t.to.abs() <= 1.0));
+        fx.sync(0, false, Some(back), false, back);
+        let home = back + Duration::from_secs(4);
+        assert!(fx.ring_turns(home).iter().zip(&start).all(|(a, b)| (a - b).abs() < 0.01));
+        fx.sync(4, false, None, false, home);
+        fx.sync(4, false, None, true, home);
+        assert!(fx.turns.iter().all(|t| t.start == home), "every strip starts home at once");
+        let done = home + Duration::from_millis(LockTheme::Slits.closing_ms() as u64);
+        assert!(fx.ring_turns(done).iter().all(|s| s.abs() < 0.01), "{:?}", fx.ring_turns(done));
+    }
+
+    /// The strips draw at any screen size, at rest (copies of the baked zoom) and while
+    /// unlocking (zoomed from the wallpaper each frame).
+    #[test]
+    fn slits_draw_at_any_screen_size() {
+        let mut l = look(LockTheme::Slits);
+        l.wallpaper = None;
+        for (w, h) in [(2560, 1440), (1366, 768), (1001, 613), (64, 37)] {
+            let layers = Layers::render(&l, w, h);
+            assert!(layers.zoomed.is_some());
+            let t0 = Instant::now();
+            let mut fx = Fx::new(LockTheme::Slits, t0);
+            fx.sync(3, false, None, false, t0 + Duration::from_millis(2900));
+            for closing in [None, Some(t0 + Duration::from_secs(3))] {
+                let sc = scene(t0 + Duration::from_secs(3), t0, closing, 0, Mode::Lock);
+                let img = unsafe { cb::cairo_image_surface_create(cb::CAIRO_FORMAT_ARGB32, w, h) };
+                let cr = unsafe { cb::cairo_create(img) };
+                let started = Instant::now();
+                unsafe { paint(cr, &l, &sc, &fx, &layers, w, h) };
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                unsafe {
+                    cb::cairo_destroy(cr);
+                    cb::cairo_surface_destroy(img);
+                }
+                if std::env::var("PRISM_LOCK_RENDER_DIR").is_ok() {
+                    println!("slits {w}x{h} closing={} {ms:.1} ms", closing.is_some());
+                }
+            }
+        }
     }
 
     #[test]

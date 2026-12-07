@@ -191,7 +191,7 @@ enum Control {
 
 /// Lock screen designs that rework the wallpaper picture; a video wallpaper does not allow them, so
 /// they are left out of the lists while one is set (prism-lock would show Classic instead).
-const PICTURE_THEMES: &[&str] = &["tide", "ink", "halftone", "rings"];
+const PICTURE_THEMES: &[&str] = &["tide", "ink", "halftone", "rings", "slits"];
 
 fn video_wallpaper(c: &Config) -> bool {
     c.wallpaper_daemon == "prism-video"
@@ -208,7 +208,7 @@ fn shown_theme(c: &Config, id: &str) -> String {
     if video_wallpaper(c) && PICTURE_THEMES.contains(&id) { "classic".into() } else { id.to_string() }
 }
 
-const LOCK_THEMES: &[(&str, &str)] = &[("Classic", "classic"), ("Stencil", "stencil"), ("Sentence", "sentence"), ("Aperture", "aperture"), ("Tide", "tide"), ("Ink", "ink"), ("Fireflies", "fireflies"), ("Halftone", "halftone"), ("Rings", "rings")];
+const LOCK_THEMES: &[(&str, &str)] = &[("Classic", "classic"), ("Stencil", "stencil"), ("Sentence", "sentence"), ("Aperture", "aperture"), ("Tide", "tide"), ("Ink", "ink"), ("Fireflies", "fireflies"), ("Halftone", "halftone"), ("Rings", "rings"), ("Slits", "slits")];
 const THEME_FILTER_NOTE: &str = "Every theme shows your current wallpaper, including any wallpaper filter applied to it.";
 /// Settings > Widgets.
 const WIDGETS_TAB: usize = 3;
