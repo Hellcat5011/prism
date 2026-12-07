@@ -4185,7 +4185,7 @@ mod tests {
         assert_eq!(shown_theme(&c, &c.lockscreen_theme), "rings");
         c.wallpaper_daemon = "prism-video".into();
         let ids: Vec<String> = lock_theme_options(&c).into_iter().map(|(_, v)| v).collect();
-        assert_eq!(ids, ["classic", "stencil", "sentence", "aperture", "fireflies"]);
+        assert_eq!(ids, ["classic", "stencil", "sentence", "aperture", "fireflies", "bounce"]);
         assert_eq!(shown_theme(&c, &c.lockscreen_theme), "classic");
     }
 
