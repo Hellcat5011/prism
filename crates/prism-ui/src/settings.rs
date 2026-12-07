@@ -189,9 +189,10 @@ enum Control {
     Heading,
 }
 
-/// Lock screen designs that rework the wallpaper picture; a video wallpaper does not allow them, so
-/// they are left out of the lists while one is set (prism-lock would show Classic instead).
-const PICTURE_THEMES: &[&str] = &["tide", "ink", "halftone", "rings", "slits"];
+/// Lock screen designs that rework the wallpaper picture (Bounce: its dark veil would hide a
+/// video); a video wallpaper does not allow them, so they are left out of the lists while one is
+/// set (prism-lock would show Classic instead).
+const PICTURE_THEMES: &[&str] = &["tide", "ink", "halftone", "rings", "slits", "bounce"];
 
 fn video_wallpaper(c: &Config) -> bool {
     c.wallpaper_daemon == "prism-video"
@@ -4185,7 +4186,7 @@ mod tests {
         assert_eq!(shown_theme(&c, &c.lockscreen_theme), "rings");
         c.wallpaper_daemon = "prism-video".into();
         let ids: Vec<String> = lock_theme_options(&c).into_iter().map(|(_, v)| v).collect();
-        assert_eq!(ids, ["classic", "stencil", "sentence", "aperture", "fireflies", "bounce"]);
+        assert_eq!(ids, ["classic", "stencil", "sentence", "aperture", "fireflies"]);
         assert_eq!(shown_theme(&c, &c.lockscreen_theme), "classic");
     }
 

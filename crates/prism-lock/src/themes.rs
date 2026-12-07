@@ -16,7 +16,8 @@
 //! * Bounce: the clock, over a disc with the date cut out of it, drifts and bounces off the screen
 //!   edges, changing colour at each wall; each key throws a ball out of it and speeds it up.
 //!   Checking gathers the balls round the clock, a failure drops them, and unlocking calls them
-//!   home before the disc grows over the screen with the wallpaper in it.
+//!   home before the disc grows over the screen with the wallpaper in it. Not offered over a
+//!   video wallpaper (its veil would hide the video).
 //!
 //! Everything is drawn with cairo into wl_shm buffers, so the designs behave the same on any
 //! compositor (cage included). Expensive pictures are baked once per size in `Layers`; frames
@@ -78,8 +79,9 @@ impl LockTheme {
     }
 
     /// The design reworks the wallpaper picture itself, which a video wallpaper does not allow.
+    /// Bounce too: its dark veil would leave a video barely visible.
     pub fn needs_picture(self) -> bool {
-        matches!(self, LockTheme::Tide | LockTheme::Ink | LockTheme::Halftone | LockTheme::Rings | LockTheme::Slits)
+        matches!(self, LockTheme::Tide | LockTheme::Ink | LockTheme::Halftone | LockTheme::Rings | LockTheme::Slits | LockTheme::Bounce)
     }
 
 
