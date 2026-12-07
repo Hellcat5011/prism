@@ -810,6 +810,19 @@ fn bright(c: Rgba) -> Rgba {
 enum Align {
     Left,
     Center,
+    /// `x` is the right edge.
+    Right,
+}
+
+impl Align {
+    /// Where text `tw` wide starts when aligned at `x`.
+    fn start(self, x: f64, tw: f64) -> f64 {
+        match self {
+            Align::Left => x,
+            Align::Center => x - tw / 2.0,
+            Align::Right => x - tw,
+        }
+    }
 }
 
 struct Ctx<'a> {
@@ -828,6 +841,32 @@ impl Ctx<'_> {
         (v * self.sc).round()
     }
 
+    /// Where the clock block sits (Settings > Lock Screen > Alignment).
+    fn side(&self) -> Align {
+        if self.l.center {
+            Align::Center
+        } else if self.l.right {
+            Align::Right
+        } else {
+            Align::Left
+        }
+    }
+
+    /// `margin` in from the edge of that side; the middle of the screen when centred.
+    fn edge(&self, margin: f64) -> f64 {
+        match self.side() {
+            Align::Left => margin,
+            Align::Center => self.w / 2.0,
+            Align::Right => self.w - margin,
+        }
+    }
+
+    /// `text` aligned at `x`.
+    fn text_at(&self, x: f64, y: f64, align: Align, text: &str, font: &str, color: Rgba, shadow: bool) {
+        let tw = if align == Align::Left { 0.0 } else { text_size(self.cr, text, font).0 };
+        self.text(align.start(x, tw), y, text, font, color, shadow);
+    }
+
     fn text(&self, x: f64, y: f64, text: &str, font: &str, color: Rgba, shadow: bool) {
         if shadow {
             cb::draw_pango_text(self.cr, x + 1.0, y + 1.5, text, font, (0.0, 0.0, 0.0, 0.55 * color.3), None);
@@ -843,8 +882,8 @@ impl Ctx<'_> {
     }
 
     fn spaced_at(&self, x: f64, y: f64, align: Align, text: &str, font: &str, color: Rgba, spacing: f64, shadow: bool) {
-        let tx = if align == Align::Center { x - spaced_width(self.cr, text, font, spacing) / 2.0 } else { x };
-        self.spaced(tx, y, text, font, color, spacing, shadow);
+        let tw = if align == Align::Left { 0.0 } else { spaced_width(self.cr, text, font, spacing) };
+        self.spaced(align.start(x, tw), y, text, font, color, spacing, shadow);
     }
 
     /// The password dots, the typed user name, or a hint; then the status line under them.
@@ -856,13 +895,16 @@ impl Ctx<'_> {
             let font = self.l.f("Medium", self.px(24.0));
             let shown = if s.typed_name.is_empty() { "WHO GOES THERE" } else { &s.typed_name };
             let (tw, th) = text_size(self.cr, shown, &font);
-            let tx = if align == Align::Center { x - tw / 2.0 } else { x };
-            self.text(tx, y - th / 2.0, shown, &font, alpha(ink, if s.typed_name.is_empty() { 0.55 } else { 1.0 }), shadow);
+            self.text(align.start(x, tw), y - th / 2.0, shown, &font, alpha(ink, if s.typed_name.is_empty() { 0.55 } else { 1.0 }), shadow);
         } else if s.typed > 0 {
             let (r, step) = (self.px(5.0), self.px(20.0));
             let n = s.typed.min(32);
             let total = (n - 1) as f64 * step;
-            let x0 = if align == Align::Center { x - total / 2.0 } else { x + r };
+            let x0 = match align {
+                Align::Left => x + r,
+                Align::Center => x - total / 2.0,
+                Align::Right => x - r - total,
+            };
             for i in 0..n {
                 let cx = x0 + i as f64 * step;
                 if shadow {
@@ -879,10 +921,8 @@ impl Ctx<'_> {
         let warn = bright(self.l.primary);
         if !s.status.is_empty() {
             let font = self.l.f("Medium", self.px(14.0));
-            let (tw, _) = text_size(self.cr, &s.status, &font);
-            let tx = if align == Align::Center { x - tw / 2.0 } else { x };
             let c = if s.status_error { bright(self.l.error) } else { alpha(ink, 0.75) };
-            self.text(tx, line, &s.status, &font, alpha(c, ink.3), shadow);
+            self.text_at(x, line, align, &s.status, &font, alpha(c, ink.3), shadow);
         } else if s.caps_lock {
             self.spaced_at(x, line, align, "CAPS LOCK IS ON", &small, alpha(warn, ink.3), gap, shadow);
         }
@@ -1024,7 +1064,9 @@ unsafe fn stencil(c: &mut Ctx, layers: &Layers) {
     let size = (300.0 * (0.76 * w / pw).min(0.54 * h / ph)).round();
     let font = l.f("Black", size);
     let (tw, th) = text_size(cr, &s.clock, &font);
-    let (ox, oy) = ((w - tw) / 2.0, h * 0.44 - th / 2.0);
+    let side = c.side();
+    let edge = c.edge(c.px(120.0)).clamp(0.0, w);
+    let (ox, oy) = (side.start(edge, tw).clamp(0.0, (w - tw).max(0.0)), h * 0.44 - th / 2.0);
     let level = c.fx.level(s.now).min(16.0);
     let closing = c.closing_t();
     let fly = closing.map_or(0.0, |t| progress((0.62, 1.0), t));
@@ -1033,7 +1075,7 @@ unsafe fn stencil(c: &mut Ctx, layers: &Layers) {
         cb::cairo_paint(cr);
 
         // Where the zoom is anchored: the middle of the time, then a digit it can fly through.
-        let mut anchor = (w / 2.0, h * 0.44);
+        let mut anchor = (ox + tw / 2.0, h * 0.44);
         if closing.is_some() {
             let p = c.fx.pivot.get().unwrap_or_else(|| {
                 cb::cairo_new_path(cr);
@@ -1071,8 +1113,13 @@ unsafe fn stencil(c: &mut Ctx, layers: &Layers) {
         if ink.3 > 0.0 {
             let df = l.f("Bold", c.px(17.0));
             let y = oy + th + c.px(6.0);
-            c.spaced_at(w / 2.0, y, Align::Center, &s.date, &df, alpha(ink, 0.85), c.px(7.0), false);
-            c.prompt(w / 2.0, y + c.px(74.0), Align::Center, ink, false);
+            let x = match side {
+                Align::Left => ox,
+                Align::Center => ox + tw / 2.0,
+                Align::Right => ox + tw,
+            };
+            c.spaced_at(x, y, side, &s.date, &df, alpha(ink, 0.85), c.px(7.0), false);
+            c.prompt(x, y + c.px(74.0), side, ink, false);
             c.footer(ink, false);
             c.preview_banner(ink);
         }
@@ -1138,8 +1185,9 @@ unsafe fn sentence(c: &mut Ctx, layers: &Layers) {
         c.reveal_wallpaper(layers, progress((0.75, 1.0), t - 0.15));
     }
     let mut index = 0;
+    let (side, edge) = (c.side(), c.edge(margin));
     for (row, words) in [&first, &second].into_iter().enumerate() {
-        let mut x = margin;
+        let mut x = side.start(edge, line_width(&font, words));
         let y = top + row as f64 * line_h * 1.12;
         // The password replaces the second half of the sentence.
         let row_alpha = if row == 1 && !s.entering_user { 1.0 - hide } else { 1.0 };
@@ -1158,30 +1206,32 @@ unsafe fn sentence(c: &mut Ctx, layers: &Layers) {
     let ink = alpha(WHITE, leave(index));
     let below = top + 2.0 * line_h * 1.12 + c.px(30.0);
     if s.entering_user {
-        c.prompt(margin, below, Align::Left, ink, true);
+        c.prompt(edge, below, side, ink, true);
     } else if s.typed > 0 {
         let (r, step) = (size * 0.13, size * 0.46);
         let y = top + line_h * 1.12 + line_h / 2.0;
-        for i in 0..s.typed.min(28) {
-            cb::fill_circle(cr, margin + r + i as f64 * step, y, r, alpha(accent, hide * leave(index)));
+        let n = s.typed.min(28);
+        let x0 = side.start(edge, 2.0 * r + (n - 1) as f64 * step) + r;
+        for i in 0..n {
+            cb::fill_circle(cr, x0 + i as f64 * step, y, r, alpha(accent, hide * leave(index)));
         }
-        sentence_status(c, margin, below, ink);
+        sentence_status(c, edge, side, below, ink);
     } else {
-        c.prompt(margin, below, Align::Left, ink, true);
+        c.prompt(edge, below, side, ink, true);
     }
     c.footer(ink, true);
     c.preview_banner(ink);
 }
 
-fn sentence_status(c: &Ctx, x: f64, y: f64, ink: Rgba) {
+fn sentence_status(c: &Ctx, x: f64, align: Align, y: f64, ink: Rgba) {
     let s = c.s;
     if !s.status.is_empty() {
         let font = c.l.f("Medium", c.px(15.0));
         let col = if s.status_error { bright(c.l.error) } else { alpha(ink, 0.75) };
-        c.text(x, y, &s.status, &font, alpha(col, ink.3), true);
+        c.text_at(x, y, align, &s.status, &font, alpha(col, ink.3), true);
     } else if s.caps_lock {
         let font = c.l.f("Bold", c.px(11.0));
-        c.spaced(x, y, "CAPS LOCK IS ON", &font, alpha(bright(c.l.primary), ink.3), c.px(3.0), true);
+        c.spaced_at(x, y, align, "CAPS LOCK IS ON", &font, alpha(bright(c.l.primary), ink.3), c.px(3.0), true);
     }
 }
 
@@ -1190,6 +1240,7 @@ fn sentence_status(c: &Ctx, x: f64, y: f64, ink: Rgba) {
 unsafe fn aperture(c: &mut Ctx, layers: &Layers) {
     let (cr, s, l) = (c.cr, c.s, c.l);
     let (w, h) = (c.w, c.h);
+    // The window stays in the middle; only the time, date and prompt follow the alignment.
     let (cx, cy) = (w / 2.0, h * 0.40);
     let base = h * 0.235;
     let closing = c.closing_t();
@@ -1223,11 +1274,12 @@ unsafe fn aperture(c: &mut Ctx, layers: &Layers) {
     if ink.3 > 0.0 {
         let y = h * 0.775;
         let cf = l.f("Medium", c.px(40.0));
-        let (tw, th) = text_size(cr, &s.clock, &cf);
-        c.text((w - tw) / 2.0, y, &s.clock, &cf, ink, false);
+        let (_, th) = text_size(cr, &s.clock, &cf);
+        let (side, x) = (c.side(), c.edge(c.px(96.0)));
+        c.text_at(x, y, side, &s.clock, &cf, ink, false);
         let df = l.f("Bold", c.px(11.0));
-        c.spaced_at(w / 2.0, y + th + c.px(4.0), Align::Center, &s.date, &df, alpha(ink, 0.6), c.px(4.0), false);
-        c.prompt(w / 2.0, y + th + c.px(52.0), Align::Center, ink, false);
+        c.spaced_at(x, y + th + c.px(4.0), side, &s.date, &df, alpha(ink, 0.6), c.px(4.0), false);
+        c.prompt(x, y + th + c.px(52.0), side, ink, false);
         c.footer(ink, false);
         c.preview_banner(ink);
     }
@@ -1303,31 +1355,33 @@ unsafe fn tide(c: &mut Ctx, layers: &Layers) {
     }
 }
 
-/// Time, date and prompt in the bottom-left corner, then the footer.
+/// Time, date and prompt at the bottom on the aligned side, then the footer.
 fn corner_block(c: &mut Ctx, ink: Rgba, shadow: bool) {
     let (s, l) = (c.s, c.l);
-    let (x, mut y) = (c.px(96.0), c.h - c.px(300.0));
+    let (side, x, mut y) = (c.side(), c.edge(c.px(96.0)), c.h - c.px(300.0));
     let cf = l.f("Bold", c.px(72.0));
     let (_, th) = text_size(c.cr, &s.clock, &cf);
-    c.text(x, y, &s.clock, &cf, ink, shadow);
+    c.text_at(x, y, side, &s.clock, &cf, ink, shadow);
     y += th + c.px(2.0);
     let df = l.f("Bold", c.px(12.0));
-    c.spaced(x, y, &s.date, &df, alpha(ink, 0.85), c.px(4.0), shadow);
-    c.prompt(x, y + c.px(52.0), Align::Left, ink, shadow);
+    c.spaced_at(x, y, side, &s.date, &df, alpha(ink, 0.85), c.px(4.0), shadow);
+    c.prompt(x, y + c.px(52.0), side, ink, shadow);
     c.footer(ink, shadow);
     c.preview_banner(ink);
 }
 
-/// A large light time centred at `y`, the date and prompt under it, then the footer.
+/// A large light time with its middle at height `y` on the aligned side, the date and prompt
+/// under it, then the footer.
 fn center_block(c: &mut Ctx, y: f64, ink: Rgba, shadow: bool) {
     let (s, l) = (c.s, c.l);
+    let (side, x) = (c.side(), c.edge(c.px(150.0)));
     let cf = l.f("Light", c.px(112.0));
-    let (tw, th) = text_size(c.cr, &s.clock, &cf);
-    c.text((c.w - tw) / 2.0, y - th / 2.0, &s.clock, &cf, ink, shadow);
+    let (_, th) = text_size(c.cr, &s.clock, &cf);
+    c.text_at(x, y - th / 2.0, side, &s.clock, &cf, ink, shadow);
     let df = l.f("Bold", c.px(13.0));
     let dy = y + th / 2.0 + c.px(2.0);
-    c.spaced_at(c.w / 2.0, dy, Align::Center, &s.date, &df, alpha(ink, 0.85), c.px(5.0), shadow);
-    c.prompt(c.w / 2.0, dy + c.px(70.0), Align::Center, ink, shadow);
+    c.spaced_at(x, dy, side, &s.date, &df, alpha(ink, 0.85), c.px(5.0), shadow);
+    c.prompt(x, dy + c.px(70.0), side, ink, shadow);
     c.footer(ink, shadow);
     c.preview_banner(ink);
 }
@@ -2157,6 +2211,7 @@ mod tests {
             background: (0.07, 0.06, 0.09, 1.0),
             container: (0.28, 0.16, 0.36, 1.0),
             right: true,
+            center: false,
             session_controls: true,
             font: "Inter".into(),
             wallpaper: std::env::var("PRISM_LOCK_RENDER_WALL").ok(),

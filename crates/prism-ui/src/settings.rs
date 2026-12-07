@@ -208,6 +208,20 @@ fn shown_theme(c: &Config, id: &str) -> String {
     if video_wallpaper(c) && PICTURE_THEMES.contains(&id) { "classic".into() } else { id.to_string() }
 }
 
+/// The lock screen shows Classic (picked, or what the wallpaper allows).
+fn lock_is_classic(c: &Config) -> bool {
+    shown_theme(c, &c.lockscreen_theme) == "classic"
+}
+
+/// Settings > Lock Screen > Alignment: Classic has no centred layout.
+fn lock_alignment_options(c: &Config) -> Vec<(String, String)> {
+    if lock_is_classic(c) {
+        opts(&[("Left", "left"), ("Right", "right")])
+    } else {
+        opts(&[("Left", "left"), ("Center", "center"), ("Right", "right")])
+    }
+}
+
 const LOCK_THEMES: &[(&str, &str)] = &[("Classic", "classic"), ("Stencil", "stencil"), ("Sentence", "sentence"), ("Aperture", "aperture"), ("Tide", "tide"), ("Ink", "ink"), ("Fireflies", "fireflies"), ("Halftone", "halftone"), ("Rings", "rings"), ("Slits", "slits")];
 const THEME_FILTER_NOTE: &str = "Every theme shows your current wallpaper, including any wallpaper filter applied to it.";
 /// Settings > Widgets.
@@ -1034,8 +1048,8 @@ fn rows() -> Vec<Row> {
         preview(10, Kind::Lock, always),
         Row { tab: 10, title: "Lock Screen Theme", subtitle: "The design of the lock screen.", visible: always,
             control: Combo { options: lock_theme_options, get: |c| shown_theme(c, &c.lockscreen_theme), set: |c, v| c.lockscreen_theme = v.to_string(), fonts: false } },
-        Row { tab: 10, title: "Alignment", subtitle: "Align the lock screen elements to the left or right edge (Classic theme).", visible: |c| c.lockscreen_theme == "classic" || c.greeter_theme == "classic",
-            control: Combo { options: |_| opts(&[("Left", "left"), ("Right", "right")]), get: |c| c.lockscreen_alignment.clone(), set: |c, v| c.lockscreen_alignment = v.to_string(), fonts: false } },
+        Row { tab: 10, title: "Alignment", subtitle: "Where the clock, date and password field sit, in every theme. Center is offered for every theme except Classic, which then stays on the left. The greeter uses the same alignment.", visible: always,
+            control: Combo { options: lock_alignment_options, get: |c| if lock_is_classic(c) && c.lockscreen_alignment == "center" { "left".into() } else { c.lockscreen_alignment.clone() }, set: |c, v| c.lockscreen_alignment = v.to_string(), fonts: false } },
         Row { tab: 10, title: "Power Menu", subtitle: "Allow Suspend, Reboot and Shutdown directly from the lock screen.", visible: always,
             control: Switch(|c| c.show_lockscreen_session_controls, |c, v| c.show_lockscreen_session_controls = v) },
         note(10, THEME_FILTER_NOTE),

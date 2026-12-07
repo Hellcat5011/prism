@@ -117,6 +117,8 @@ struct Look {
     /// primary_container: the solid colour of the Stencil design (`fg` reads on it).
     container: Rgba,
     right: bool,
+    /// Alignment "center": every design but Classic (which keeps the left side) centres.
+    center: bool,
     session_controls: bool,
     font: String,
     wallpaper: Option<String>,
@@ -146,10 +148,11 @@ impl Look {
                 "/var/lib/greetd/quickshell-greeter/wallpaper.jpg".into(),
             ],
         };
-        let mut right = cfg.lockscreen_alignment == "right";
-        if mode == Mode::Greeter {
-            right = greetd::load_greeter_config().lockscreen_alignment == "right";
-        }
+        let alignment = match mode {
+            Mode::Lock => cfg.lockscreen_alignment.clone(),
+            Mode::Greeter => greetd::load_greeter_config().lockscreen_alignment,
+        };
+        let (right, center) = (alignment == "right", alignment == "center");
         // PRISM_LOCK_THEME tries a design without changing the settings.
         let theme_id = std::env::var("PRISM_LOCK_THEME").unwrap_or_else(|_| match mode {
             Mode::Lock => cfg.lockscreen_theme.clone(),
@@ -174,6 +177,7 @@ impl Look {
             background: cb::hex_to_rgba(&theme.background, 1.0),
             container: cb::hex_to_rgba(&theme.primary_container, 1.0),
             right,
+            center,
             session_controls: cfg.show_lockscreen_session_controls,
             font,
             wallpaper: candidates.into_iter().find(|p| std::path::Path::new(p).exists()),
@@ -1629,7 +1633,7 @@ fn render(args: &[String]) -> Result<(), String> {
     if mode == Mode::Greeter {
         // Colours and picture as they will be synced to the greeter.
         let lock = Look::load(Mode::Lock);
-        app.look = Look { theme: app.look.theme, right: app.look.right, video: None, ..lock };
+        app.look = Look { theme: app.look.theme, right: app.look.right, center: app.look.center, video: None, ..lock };
         app.preview = false;
     }
     // As it looks a few seconds after it came up.
