@@ -897,6 +897,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                 Ok(prism_common::phone::PhoneReply::Ok { message }) => IpcResponse::Ok(message),
                 Ok(prism_common::phone::PhoneReply::Error { message }) => IpcResponse::Error(message),
                 Ok(prism_common::phone::PhoneReply::State { state }) => IpcResponse::Ok(serde_json::to_string(&state).ok()),
+                Ok(prism_common::phone::PhoneReply::Sms { sms }) => IpcResponse::Ok(serde_json::to_string(&sms).ok()),
                 Err(e) => IpcResponse::Error(e),
             },
             Ok(IpcCommand::Capture(action)) => {

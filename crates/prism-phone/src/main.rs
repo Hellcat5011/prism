@@ -28,6 +28,7 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let listener = ctl::bind()?;
+    plugins::sms::clear_files();
     let dir = identity::data_dir();
     let ident = identity::load_or_create(&dir)?;
     let tls = tls::configs(&ident)?;

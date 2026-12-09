@@ -147,6 +147,99 @@ pub struct PhoneTransfer {
     pub path: Option<String>,
 }
 
+/// Text messages of one phone (KDE Connect's SMS plugin). Sent as `PhoneReply::Sms` on the
+/// subscription, apart from `PhoneState`, and only while someone has asked for them
+/// (`PhoneCommand::SmsOpen`): it is larger and private.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct SmsState {
+    pub device: String,
+    /// The conversation list is still arriving from the phone.
+    pub loading: bool,
+    /// Newest first: the latest message of each conversation.
+    pub conversations: Vec<SmsMessage>,
+    /// The conversation being read.
+    pub thread: Option<SmsThread>,
+    /// The phone's contacts (names for numbers, and recipients for a new message).
+    pub contacts: Vec<SmsContact>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct SmsThread {
+    pub thread_id: i64,
+    /// Oldest first.
+    pub messages: Vec<SmsMessage>,
+    /// Waiting for the phone (first page or older messages).
+    pub loading: bool,
+    /// Older messages may exist on the phone.
+    pub more: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct SmsMessage {
+    /// The phone's `_id` (SMS and MMS are counted apart; with `date_ms` it is unique). -1 while
+    /// a message sent from here waits for the phone to report it.
+    pub uid: i64,
+    pub thread_id: i64,
+    /// Phone numbers (or e-mail addresses) of the other people; for a received group message
+    /// the sender comes first.
+    pub addresses: Vec<String>,
+    pub body: String,
+    /// Unix milliseconds.
+    pub date_ms: i64,
+    /// Android's message box: 1 received, 2 sent, 3 draft, 4 outbox, 5 failed, 6 queued.
+    pub kind: i32,
+    pub read: bool,
+    /// Which SIM (Android's subscription id; -1 = default).
+    pub sub_id: i64,
+    pub attachments: Vec<SmsAttachment>,
+}
+
+impl SmsMessage {
+    pub fn outgoing(&self) -> bool {
+        self.kind != 1
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct SmsAttachment {
+    pub part_id: i64,
+    pub mime: String,
+    pub unique_id: String,
+    /// Small preview the phone sent along, cached under `phone_runtime_dir()`.
+    pub thumb_path: Option<String>,
+    /// The whole file once fetched (`PhoneCommand::SmsAttachment`).
+    pub file_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct SmsContact {
+    pub name: String,
+    pub numbers: Vec<String>,
+}
+
+/// Digits of a phone number for comparing ("+1 (555) 010-2000" and "5550102000" match on their
+/// last 9 digits); e-mail addresses compare lowercased.
+pub fn sms_address_key(a: &str) -> String {
+    if a.contains('@') {
+        return a.trim().to_lowercase();
+    }
+    let d: String = a.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() > 9 { d[d.len() - 9..].to_string() } else { d }
+}
+
+/// The contact name for an address, else the address.
+pub fn sms_name(contacts: &[SmsContact], address: &str) -> String {
+    let k = sms_address_key(address);
+    if !k.is_empty() {
+        for c in contacts {
+            if c.numbers.iter().any(|n| sms_address_key(n) == k) {
+                return c.name.clone();
+            }
+        }
+    }
+    address.to_string()
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaCommand {
@@ -191,6 +284,19 @@ pub enum PhoneCommand {
     SendText { device: Option<String>, text: String },
     SendUrl { device: Option<String>, url: String },
     CancelTransfer { id: u64 },
+    /// Start following text messages: conversations and contacts are fetched and `Sms` lines
+    /// follow on subscriptions.
+    SmsOpen { device: Option<String> },
+    /// Stop following them (the card closed); the messages are dropped from memory.
+    SmsClose,
+    /// Read one conversation (`thread_id`), latest messages first.
+    SmsThread { device: Option<String>, thread_id: i64 },
+    /// Older messages of the open conversation.
+    SmsOlder { device: Option<String> },
+    /// Send a message. `attachments` are file paths (sent as MMS).
+    SmsSend { device: Option<String>, addresses: Vec<String>, text: String, sub_id: i64, attachments: Vec<String> },
+    /// Fetch an attachment's whole file.
+    SmsAttachment { device: Option<String>, part_id: i64, unique_id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -199,6 +305,7 @@ pub enum PhoneReply {
     Ok { message: Option<String> },
     Error { message: String },
     State { state: PhoneState },
+    Sms { sms: SmsState },
 }
 
 /// Send one command to prism-phoned and return its reply.
@@ -226,5 +333,15 @@ mod tests {
         assert_eq!(serde_json::from_str::<PhoneCommand>(&s).unwrap(), c);
         let r: PhoneReply = serde_json::from_str(r#"{"reply":"ok","message":null}"#).unwrap();
         assert_eq!(r, PhoneReply::Ok { message: None });
+    }
+
+    #[test]
+    fn sms_addresses_match_across_formats() {
+        assert_eq!(sms_address_key("+1 (555) 010-2000"), sms_address_key("5550102000"));
+        assert_eq!(sms_address_key("+44 7700 900123"), sms_address_key("07700900123"));
+        assert_ne!(sms_address_key("5550102000"), sms_address_key("5550102001"));
+        let c = vec![SmsContact { name: "Ann".into(), numbers: vec!["+15550102000".into()] }];
+        assert_eq!(sms_name(&c, "(555) 010-2000"), "Ann");
+        assert_eq!(sms_name(&c, "12345"), "12345");
     }
 }

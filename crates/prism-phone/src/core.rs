@@ -388,6 +388,9 @@ impl Core {
         s.set_write_timeout(Some(Duration::from_millis(500))).ok();
         let mut s = s;
         if write_reply(&mut s, &PhoneReply::State { state: self.state() }) {
+            if self.plugins.sms.dev.is_some() {
+                write_reply(&mut s, &PhoneReply::Sms { sms: self.plugins.sms.state.clone() });
+            }
             self.subscribers.push(s);
         }
     }
@@ -397,6 +400,21 @@ impl Core {
             return;
         }
         let reply = PhoneReply::State { state: self.state() };
+        self.subscribers.retain_mut(|s| write_reply(s, &reply));
+    }
+
+    /// Text messages changed (only while followed, `plugins::sms`).
+    pub fn publish_sms(&mut self) {
+        if self.subscribers.is_empty() || self.plugins.sms.dev.is_none() {
+            return;
+        }
+        let reply = PhoneReply::Sms { sms: self.plugins.sms.state.clone() };
+        self.subscribers.retain_mut(|s| write_reply(s, &reply));
+    }
+
+    /// Text messages are no longer followed: clients drop theirs.
+    pub fn publish_sms_closed(&mut self) {
+        let reply = PhoneReply::Sms { sms: Default::default() };
         self.subscribers.retain_mut(|s| write_reply(s, &reply));
     }
 
@@ -494,6 +512,11 @@ impl Core {
                 self.forget(&id);
                 Ok(None)
             }
+            PhoneCommand::SmsClose => {
+                crate::plugins::sms::close(self);
+                self.publish_sms_closed();
+                Ok(None)
+            }
             PhoneCommand::Ping { device } => {
                 let id = self.resolve_connected(&device)?;
                 self.send(&id, Packet::new("kdeconnect.ping", json!({})));
@@ -512,7 +535,12 @@ impl Core {
                     | PhoneCommand::NotificationDismiss { device, .. }
                     | PhoneCommand::SendFiles { device, .. }
                     | PhoneCommand::SendText { device, .. }
-                    | PhoneCommand::SendUrl { device, .. } => self.resolve_connected(device)?,
+                    | PhoneCommand::SendUrl { device, .. }
+                    | PhoneCommand::SmsOpen { device }
+                    | PhoneCommand::SmsThread { device, .. }
+                    | PhoneCommand::SmsOlder { device }
+                    | PhoneCommand::SmsSend { device, .. }
+                    | PhoneCommand::SmsAttachment { device, .. } => self.resolve_connected(device)?,
                     _ => String::new(),
                 };
                 crate::plugins::command(self, &id, other)

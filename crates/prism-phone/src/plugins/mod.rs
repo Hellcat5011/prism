@@ -6,6 +6,7 @@ pub mod mousepad;
 pub mod mpris;
 pub mod notifications;
 pub mod share;
+pub mod sms;
 pub mod telephony;
 
 use crate::core::{Core, Shared};
@@ -29,6 +30,10 @@ pub const INCOMING: &[&str] = &[
     "kdeconnect.share.request",
     "kdeconnect.share.request.update",
     "kdeconnect.telephony",
+    "kdeconnect.sms.messages",
+    "kdeconnect.sms.attachment_file",
+    "kdeconnect.contacts.response_uids_timestamps",
+    "kdeconnect.contacts.response_vcards",
 ];
 
 /// Packet types we send (the phone enables its matching receivers).
@@ -46,6 +51,12 @@ pub const OUTGOING: &[&str] = &[
     "kdeconnect.notification.reply",
     "kdeconnect.share.request",
     "kdeconnect.telephony.request_mute",
+    "kdeconnect.sms.request",
+    "kdeconnect.sms.request_conversations",
+    "kdeconnect.sms.request_conversation",
+    "kdeconnect.sms.request_attachment",
+    "kdeconnect.contacts.request_all_uids_timestamps",
+    "kdeconnect.contacts.request_vcards_by_uid",
 ];
 
 /// Plugin state that is not part of the per-device view.
@@ -57,6 +68,7 @@ pub struct PluginState {
     /// Queue of the worker that serves the PC's media players.
     pub mpris: Option<std::sync::mpsc::Sender<mpris::Msg>>,
     pub calls: telephony::CallState,
+    pub sms: sms::SmsCore,
 }
 
 /// A paired device just connected (or just got paired).
@@ -75,9 +87,12 @@ pub fn on_disconnected(core: &mut Core, id: &str) {
         d.view.notifications.clear();
     }
     telephony::on_disconnected(core, id);
+    sms::on_disconnected(core, id);
 }
 
-pub fn tick(_core: &mut Core) {}
+pub fn tick(core: &mut Core) {
+    sms::tick(core);
+}
 
 pub fn handle(core: &mut Core, id: &str, p: &Packet) {
     match p.kind.as_str() {
@@ -88,6 +103,7 @@ pub fn handle(core: &mut Core, id: &str, p: &Packet) {
         "kdeconnect.notification" => return notifications::handle(core, id, p),
         "kdeconnect.share.request" | "kdeconnect.share.request.update" => return share::handle(core, id, p),
         "kdeconnect.telephony" => return telephony::handle(core, id, p),
+        k if k.starts_with("kdeconnect.sms.") || k.starts_with("kdeconnect.contacts.") => return sms::handle(core, id, p),
         _ => {}
     }
     let Some(dev) = core.devices.get_mut(id) else { return };
@@ -140,6 +156,11 @@ pub fn command(core: &mut Core, id: &str, cmd: PhoneCommand) -> Result<Option<St
         PhoneCommand::SendText { text, .. } => share::send_text(core, id, Some(&text), None),
         PhoneCommand::SendUrl { url, .. } => share::send_text(core, id, None, Some(&url)),
         PhoneCommand::CancelTransfer { id: tid } => share::cancel(core, tid),
+        PhoneCommand::SmsOpen { .. } => sms::open(core, id),
+        PhoneCommand::SmsThread { thread_id, .. } => sms::thread(core, id, thread_id),
+        PhoneCommand::SmsOlder { .. } => sms::older(core, id),
+        PhoneCommand::SmsSend { addresses, text, sub_id, attachments, .. } => sms::send(core, id, addresses, text, sub_id, attachments),
+        PhoneCommand::SmsAttachment { part_id, unique_id, .. } => sms::fetch_attachment(core, id, part_id, &unique_id),
         other => Err(format!("not supported: {other:?}")),
     }
 }

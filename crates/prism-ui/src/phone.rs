@@ -1,11 +1,11 @@
 //! Phone card (look of the Unison popover): battery ring, name and status with find-my-phone
 //! and send-clipboard buttons; Send Files and Notifications tiles; the phone's media with
 //! controls; transfers; settings and refresh. Sub-pages: phone notifications (with reply),
-//! pairing, and phone mirroring (`phone_mirror_enabled`: a Mirror tile starts prism-mirror;
+//! text messages (`phone_sms.rs`), pairing, and phone mirroring (`phone_mirror_enabled`: a Mirror tile starts prism-mirror;
 //! its page pairs over Wireless debugging). State comes from `phone_client` (prism-phoned)
 //! and `mirror_client` (prism-mirror); commands go back through them.
 
-use prism_common::phone::{MediaCommand, PairStatus, PhoneCommand, PhoneDevice, PhoneMedia, PhoneState, TransferDirection};
+use prism_common::phone::{phone_request, MediaCommand, PairStatus, PhoneCommand, PhoneDevice, PhoneMedia, PhoneState, TransferDirection};
 use prism_common::Theme;
 
 use crate::cairo_backend::{self as cb, Cairo};
@@ -17,6 +17,9 @@ use crate::svg;
 use crate::ui::Style;
 use crate::view::{CardView, Effect};
 use crate::waker::Waker;
+
+#[path = "phone_sms.rs"]
+mod sms;
 
 pub const CARD_W: f64 = 480.0;
 pub const CARD_H: f64 = 600.0;
@@ -74,6 +77,14 @@ enum Act {
     MirrorPair,
     MirrorForget(String),
     Focus(u8),
+    SmsPage,
+    SmsThread(i64),
+    SmsNew,
+    SmsPick(String),
+    SmsSend,
+    SmsAttach,
+    SmsUnattach(usize),
+    SmsFile(i64, String, Option<String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -81,6 +92,9 @@ enum Page {
     Main,
     Notifications,
     Mirror,
+    Sms,
+    SmsThread,
+    SmsNew,
 }
 
 pub struct PhoneView {
@@ -102,6 +116,22 @@ pub struct PhoneView {
     pair_addr: Query,
     pair_code: Query,
     focus: Option<u8>,
+    /// Text messages: followed since the Messages page was first opened (until the card closes).
+    sms_opened: bool,
+    sms: Option<prism_common::phone::SmsState>,
+    sms_search: Query,
+    sms_text: Query,
+    sms_to: Query,
+    /// The conversation shown, or the recipients of a new one.
+    sms_thread_id: Option<i64>,
+    sms_new: Option<Vec<String>>,
+    /// Files to send with the next message; the file picker's answers.
+    sms_files: Vec<String>,
+    sms_picked: (std::sync::mpsc::Sender<Vec<String>>, std::sync::mpsc::Receiver<Vec<String>>),
+    /// Older messages were asked for when the conversation had this many.
+    sms_older_asked: usize,
+    /// An attachment to open once the phone has sent it.
+    sms_want_file: Option<i64>,
 }
 
 /// Unix milliseconds now.
@@ -206,6 +236,17 @@ impl PhoneView {
             pair_addr: Query::default(),
             pair_code: Query::default(),
             focus: None,
+            sms_opened: false,
+            sms: None,
+            sms_search: Query::default(),
+            sms_text: Query::default(),
+            sms_to: Query::default(),
+            sms_thread_id: None,
+            sms_new: None,
+            sms_files: Vec::new(),
+            sms_picked: std::sync::mpsc::channel(),
+            sms_older_asked: 0,
+            sms_want_file: None,
         }
     }
 
@@ -279,6 +320,9 @@ impl PhoneView {
             (ICON_UPLOAD, "Send Files".to_string(), "Pick files to send".to_string(), Act::SendFiles, live),
             (ICON_BELL, "Notifications".to_string(), if unread == 0 { "None".into() } else { format!("{unread} from the phone") }, Act::NotifPage, true),
         ];
+        if d.supports("kdeconnect.sms.request_conversations") {
+            tiles.push((sms::ICON_MSG, "Messages".to_string(), "Texts".to_string(), Act::SmsPage, true));
+        }
         if self.mirror_on {
             let m = &self.mirror;
             let (sub, act) = if let Some(b) = &m.busy {
@@ -292,25 +336,37 @@ impl PhoneView {
             };
             tiles.push((ICON_CAST, "Mirror".to_string(), sub, act, true));
         }
-        let n = tiles.len() as f64;
+        // One row of tall tiles, or two rows of short ones for four.
+        let grid = tiles.len() > 3;
+        let cols = if grid { 2 } else { tiles.len() };
+        let n = cols as f64;
         let tw = (w - 12.0 * (n - 1.0)) / n;
+        let th = if grid { 60.0 } else { 92.0 };
         for (i, (icon, title, sub, act, en)) in tiles.into_iter().enumerate() {
-            let r = Rect { x: x + i as f64 * (tw + 12.0), y, w: tw, h: 92.0 };
+            let (col, row) = (i % cols, i / cols);
+            let r = Rect { x: x + col as f64 * (tw + 12.0), y: y + row as f64 * (th + 10.0), w: tw, h: th };
             let hov = en && self.hovered(&act);
             cb::fill_rounded_rect(cr, r.x, r.y, r.w, r.h, TILE_R, alpha(style.fg, if hov { 0.12 } else { 0.06 }));
             let a = if en { 1.0 } else { 0.4 };
-            svg::draw_path(cr, icon, r.x + 18.0, r.y + 16.0, 22.0, alpha(style.accent, a), Some(2.0));
-            cb::draw_pango_text(cr, r.x + 18.0, r.y + 46.0, &title, "Inter, Sans Bold 15px", alpha(style.fg, a), Some((r.w - 30.0) as i32));
-            cb::draw_pango_text(cr, r.x + 18.0, r.y + 66.0, &sub, "Inter, Sans 12px", alpha(muted, a), Some((r.w - 30.0) as i32));
+            if grid {
+                svg::draw_path(cr, icon, r.x + 16.0, r.y + 19.0, 22.0, alpha(style.accent, a), Some(2.0));
+                cb::draw_pango_text(cr, r.x + 50.0, r.y + 11.0, &title, "Inter, Sans Bold 14px", alpha(style.fg, a), Some((r.w - 92.0) as i32));
+                cb::draw_pango_text(cr, r.x + 50.0, r.y + 31.0, &sub, "Inter, Sans 12px", alpha(muted, a), Some((r.w - 62.0) as i32));
+            } else {
+                svg::draw_path(cr, icon, r.x + 18.0, r.y + 16.0, 22.0, alpha(style.accent, a), Some(2.0));
+                cb::draw_pango_text(cr, r.x + 18.0, r.y + 46.0, &title, "Inter, Sans Bold 15px", alpha(style.fg, a), Some((r.w - 30.0) as i32));
+                cb::draw_pango_text(cr, r.x + 18.0, r.y + 66.0, &sub, "Inter, Sans 12px", alpha(muted, a), Some((r.w - 30.0) as i32));
+            }
             if en {
                 self.hit(r, act.clone());
             }
             if matches!(act, Act::Mirror | Act::MirrorPage) {
                 // The page with pairing and the paired phones.
-                self.icon_button(cr, r.x + r.w - 38.0, r.y + 8.0, 30.0, ICON_MORE, Act::MirrorPage, style, true);
+                let b = if grid { 28.0 } else { 30.0 };
+                self.icon_button(cr, r.x + r.w - b - 8.0, r.y + if grid { (th - b) / 2.0 } else { 8.0 }, b, ICON_MORE, Act::MirrorPage, style, true);
             }
         }
-        y += 92.0 + 12.0;
+        y += if grid { 2.0 * th + 10.0 } else { th } + 12.0;
 
         // Media.
         match d.media.clone().filter(|m| !m.title.is_empty() || m.playing) {
@@ -658,10 +714,32 @@ impl PhoneView {
                 self.scroll.reset(0.0);
             }
             Act::Back => {
-                self.page = Page::Main;
+                self.page = match self.page {
+                    Page::SmsThread | Page::SmsNew => Page::Sms,
+                    _ => Page::Main,
+                };
+                self.scroll.reset(0.0);
                 self.reply = None;
                 self.focus = None;
+                self.sms_thread_id = None;
+                self.sms_new = None;
             }
+            Act::SmsPage => self.sms_open(),
+            Act::SmsThread(tid) => self.sms_thread(tid),
+            Act::SmsNew => {
+                self.page = Page::SmsNew;
+                self.sms_to = Query::default();
+                self.scroll.reset(0.0);
+            }
+            Act::SmsPick(number) => self.sms_compose(vec![number]),
+            Act::SmsSend => self.sms_send(),
+            Act::SmsAttach => self.sms_attach(),
+            Act::SmsUnattach(i) => {
+                if i < self.sms_files.len() {
+                    self.sms_files.remove(i);
+                }
+            }
+            Act::SmsFile(pid, uid, path) => self.sms_open_file(pid, uid, path),
             Act::Media(a) => self.cmd(PhoneCommand::Media { device: dev, action: a }),
             Act::Seek(bar) => {
                 if let Some(len) = self.device().and_then(|d| d.media.as_ref()).map(|m| m.length_ms) {
@@ -727,6 +805,58 @@ impl PhoneView {
     }
 }
 
+impl PhoneView {
+    fn sms_key(&mut self, special: u32, typed: Option<char>, ctrl: bool) -> Effect {
+        if special == ESC {
+            let q = match self.page {
+                Page::Sms => &mut self.sms_search,
+                Page::SmsNew => &mut self.sms_to,
+                _ => &mut self.sms_text,
+            };
+            if self.page != Page::SmsThread && !q.text.is_empty() {
+                *q = Query::default();
+                return Effect::Redraw;
+            }
+            return self.run(Act::Back);
+        }
+        if special == ENTER {
+            return match self.page {
+                Page::SmsThread => self.run(Act::SmsSend),
+                Page::SmsNew => match self.sms_new_rows().into_iter().next() {
+                    Some((_, n)) => self.run(Act::SmsPick(n)),
+                    None => Effect::None,
+                },
+                _ => Effect::None,
+            };
+        }
+        let q = match self.page {
+            Page::Sms => &mut self.sms_search,
+            Page::SmsNew => &mut self.sms_to,
+            _ => &mut self.sms_text,
+        };
+        match q.key(special, typed, ctrl) {
+            Some(_) => {
+                if self.page != Page::SmsThread {
+                    self.scroll.reset(0.0);
+                }
+                Effect::Redraw
+            }
+            None => Effect::None,
+        }
+    }
+}
+
+impl Drop for PhoneView {
+    fn drop(&mut self) {
+        if self.sms_opened {
+            // Messages stay on the phone; prism-phoned lets go of its copy.
+            std::thread::spawn(|| {
+                let _ = phone_request(&PhoneCommand::SmsClose);
+            });
+        }
+    }
+}
+
 impl CardView for PhoneView {
     fn draw(&mut self, cr: *mut Cairo, card: Rect, style: &Style, _theme: &Theme) {
         crate::ui::card_surface(cr, card.x, card.y, card.w, card.h, style);
@@ -737,6 +867,9 @@ impl CardView for PhoneView {
                 None => self.draw_pairing(cr, card, style, st),
                 Some(d) if self.page == Page::Notifications => self.draw_notifications(cr, card, style, d),
                 Some(_) if self.page == Page::Mirror => self.draw_mirror(cr, card, style),
+                Some(d) if self.page == Page::Sms => self.draw_sms_list(cr, card, style, &d),
+                Some(d) if self.page == Page::SmsThread => self.draw_sms_thread(cr, card, style, &d),
+                Some(_) if self.page == Page::SmsNew => self.draw_sms_new(cr, card, style),
                 Some(d) => self.draw_main(cr, card, style, d),
             },
         }
@@ -759,10 +892,12 @@ impl CardView for PhoneView {
     }
 
     fn scroll(&mut self, delta: f64) -> bool {
-        if self.page != Page::Notifications {
-            return false;
+        match self.page {
+            Page::Notifications | Page::Sms | Page::SmsNew => self.scroll.by(delta),
+            // Anchored at the newest message: wheel up goes back in time.
+            Page::SmsThread => self.scroll.by(-delta),
+            _ => false,
         }
-        self.scroll.by(delta)
     }
 
     fn key(&mut self, special: u32, typed: Option<char>, _shift: bool, ctrl: bool) -> Effect {
@@ -783,6 +918,9 @@ impl CardView for PhoneView {
                     };
                 }
             }
+        }
+        if matches!(self.page, Page::Sms | Page::SmsThread | Page::SmsNew) {
+            return self.sms_key(special, typed, ctrl);
         }
         if let Some(f) = self.focus.filter(|_| self.page == Page::Mirror) {
             match special {
@@ -825,6 +963,11 @@ impl CardView for PhoneView {
             }
             return true;
         }
+        let mut picked = false;
+        while let Ok(files) = self.sms_picked.1.try_recv() {
+            self.sms_files.extend(files);
+            picked = true;
+        }
         let seen = phone_client::generation();
         let playing = self.device().and_then(|d| d.media.as_ref()).is_some_and(|m| m.playing);
         if seen != self.seen {
@@ -833,9 +976,14 @@ impl CardView for PhoneView {
             if self.reply.as_ref().is_some_and(|(id, _)| !self.device().is_some_and(|d| d.notifications.iter().any(|n| n.id == *id))) {
                 self.reply = None;
             }
+            let sms = phone_client::sms();
+            if sms != self.sms {
+                self.sms = sms;
+                self.sms_changed();
+            }
             return true;
         }
-        playing
+        playing || picked
     }
 
     fn wake_in(&self) -> Option<std::time::Duration> {
