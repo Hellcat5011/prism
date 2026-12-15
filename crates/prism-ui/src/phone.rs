@@ -20,6 +20,9 @@ use crate::waker::Waker;
 
 #[path = "phone_sms.rs"]
 mod sms;
+#[path = "phone_sms_folders.rs"]
+mod sms_folders;
+use sms_folders::{Folder, Marks, SmsOp};
 
 pub const CARD_W: f64 = 480.0;
 pub const CARD_H: f64 = 600.0;
@@ -85,6 +88,19 @@ enum Act {
     SmsAttach,
     SmsUnattach(usize),
     SmsFile(i64, String, Option<String>),
+    /// The actions menu of a conversation (thread id).
+    SmsMenu(i64),
+    SmsDo(i64, SmsOp),
+    SmsFolder(Folder),
+    SmsDeleteAll,
+    SmsReadAll,
+    SmsUndo,
+    /// Selecting conversations: start with one, toggle one, all shown or none, act on them.
+    SmsSelect(i64),
+    SmsToggle(i64),
+    SmsSelectAll(Vec<i64>),
+    SmsSelectEnd,
+    SmsBulk(SmsOp),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -132,6 +148,17 @@ pub struct PhoneView {
     sms_older_asked: usize,
     /// An attachment to open once the phone has sent it.
     sms_want_file: Option<i64>,
+    /// Prism's own folders and read marks for the phone's conversations (`sms_folders`), and
+    /// which phone they belong to.
+    sms_marks: Marks,
+    sms_marks_dev: String,
+    sms_folder: Folder,
+    /// Open actions menu: thread id, and its anchor (right edge, top).
+    sms_menu: Option<(i64, f64, f64)>,
+    /// The last delete, archive or block, to undo: what it said, and the marks before it.
+    sms_undo: Option<(String, Marks)>,
+    /// Selection mode of the conversation list: the selected thread ids.
+    sms_selected: Option<std::collections::BTreeSet<i64>>,
 }
 
 /// Unix milliseconds now.
@@ -247,6 +274,12 @@ impl PhoneView {
             sms_picked: std::sync::mpsc::channel(),
             sms_older_asked: 0,
             sms_want_file: None,
+            sms_marks: Marks::default(),
+            sms_marks_dev: String::new(),
+            sms_folder: Folder::Inbox,
+            sms_menu: None,
+            sms_undo: None,
+            sms_selected: None,
         }
     }
 
@@ -725,8 +758,39 @@ impl PhoneView {
                 self.focus = None;
                 self.sms_thread_id = None;
                 self.sms_new = None;
+                self.sms_menu = None;
             }
             Act::SmsPage => self.sms_open(),
+            Act::SmsMenu(tid) => self.sms_menu_toggle(tid),
+            Act::SmsDo(tid, op) => self.sms_do(tid, op),
+            Act::SmsFolder(f) => {
+                self.sms_folder = f;
+                self.sms_menu = None;
+                self.sms_selected = None;
+                self.scroll.reset(0.0);
+            }
+            Act::SmsDeleteAll => self.sms_delete_all(),
+            Act::SmsReadAll => self.sms_read_all(),
+            Act::SmsUndo => self.sms_undo_last(),
+            Act::SmsSelect(tid) => self.sms_select(tid),
+            Act::SmsToggle(tid) => {
+                if let Some(sel) = self.sms_selected.as_mut() {
+                    if !sel.remove(&tid) {
+                        sel.insert(tid);
+                    }
+                }
+            }
+            Act::SmsSelectAll(ids) => {
+                if let Some(sel) = self.sms_selected.as_mut() {
+                    if ids.iter().all(|t| sel.contains(t)) {
+                        sel.clear();
+                    } else {
+                        sel.extend(ids);
+                    }
+                }
+            }
+            Act::SmsSelectEnd => self.sms_selected = None,
+            Act::SmsBulk(op) => self.sms_bulk(op),
             Act::SmsThread(tid) => self.sms_thread(tid),
             Act::SmsNew => {
                 self.page = Page::SmsNew;
@@ -809,6 +873,14 @@ impl PhoneView {
 
 impl PhoneView {
     fn sms_key(&mut self, special: u32, typed: Option<char>, ctrl: bool) -> Effect {
+        if self.sms_menu.is_some() && special == ESC {
+            self.sms_menu = None;
+            return Effect::Redraw;
+        }
+        if self.sms_selected.is_some() && special == ESC && self.page == Page::Sms {
+            self.sms_selected = None;
+            return Effect::Redraw;
+        }
         if special == ESC {
             let q = match self.page {
                 Page::Sms => &mut self.sms_search,
@@ -887,13 +959,20 @@ impl CardView for PhoneView {
 
     fn click(&mut self, x: f64, y: f64, _shift: bool) -> Effect {
         self.pointer = (x, y);
-        match self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| a.clone()) {
+        let hit = self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| a.clone());
+        // An open actions menu takes the click: its items, its own button, else it closes.
+        if self.sms_menu.is_some() && !matches!(hit, Some(Act::SmsDo(..)) | Some(Act::SmsMenu(_)) | Some(Act::SmsSelect(_))) {
+            self.sms_menu = None;
+            return Effect::Redraw;
+        }
+        match hit {
             Some(a) => self.run(a),
             None => Effect::None,
         }
     }
 
     fn scroll(&mut self, delta: f64) -> bool {
+        self.sms_menu = None;
         match self.page {
             Page::Notifications | Page::Sms | Page::SmsNew => self.scroll.by(delta),
             // Anchored at the newest message: wheel up goes back in time.
