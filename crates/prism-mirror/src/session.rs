@@ -88,6 +88,9 @@ pub fn connect(key: &AdbKey, target: &Target, prompt: impl FnMut() + Clone) -> R
             if tries.is_empty() {
                 return Err("the phone is not on the network: turn on Wireless debugging (same Wi-Fi), or plug it in".into());
             }
+            // Not announced over mDNS: Wireless debugging is off (Samsung turns it off on lock)
+            // and the remembered address is stale, its port changes each time it comes back.
+            let announced = found.iter().any(|f| wanted.contains(&f.name));
             let mut last = String::new();
             for (guid, addr) in tries {
                 match Connection::connect_tcp(key, addr, prompt.clone()) {
@@ -98,7 +101,11 @@ pub fn connect(key: &AdbKey, target: &Target, prompt: impl FnMut() + Clone) -> R
                     Err(e) => last = e,
                 }
             }
-            Err(last)
+            if announced {
+                Err(last)
+            } else {
+                Err(format!("cannot find the phone: turn on Wireless debugging in its Developer options (same Wi-Fi), or plug it in with USB debugging on ({last})"))
+            }
         }
     }
 }

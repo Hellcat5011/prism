@@ -329,6 +329,8 @@ impl PhoneView {
                 (b.trim_end_matches('…').to_string() + "…", Act::MirrorPage)
             } else if m.running {
                 ("Mirroring now".to_string(), Act::MirrorPage)
+            } else if m.error.is_some() {
+                ("Could not connect".to_string(), Act::MirrorPage)
             } else if m.paired.is_empty() && m.searched && m.usb.is_empty() {
                 ("Set up first".to_string(), Act::MirrorPage)
             } else {
@@ -951,7 +953,13 @@ impl CardView for PhoneView {
         let mg = mirror_client::generation();
         if mg != self.mirror_seen {
             self.mirror_seen = mg;
+            let had_error = self.mirror.error.is_some();
             self.mirror = mirror_client::snapshot();
+            // A start from the main page's tile that failed: show why.
+            if !had_error && self.mirror.error.is_some() && self.page == Page::Main {
+                self.page = Page::Mirror;
+                self.focus = None;
+            }
             // A phone waiting to pair fills in its address.
             if self.pair_addr.text.is_empty() {
                 if let Some(a) = self.mirror.pairing.first() {
