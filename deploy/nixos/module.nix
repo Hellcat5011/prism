@@ -81,6 +81,9 @@ in
         wireplumber pulseaudio networkmanager bluez brightnessctl ddcutil
         curl ffmpeg matugen wtype zbar plocate xdg-user-dirs xdg-utils
         gtk3 glib tesseract
+        # Adwaita-dark for GTK3 programs (the file picker of xdg-desktop-portal-gtk): GTK3 has
+        # only light Adwaita built in.
+        gnome-themes-extra
         (python3.withPackages (ps: with ps; [ numpy pillow onnxruntime ]))
       ]);
       # /share/prism: assets; /lib: libpam_prism_keyring.so for Settings' checks;
@@ -113,21 +116,33 @@ in
       environment.sessionVariables.XDG_DATA_DIRS = schemaDirs;
       programs.gdk-pixbuf.modulePackages = [ pkgs.librsvg ];
 
-      xdg.portal = {
-        enable = true;
-        extraPortals = [ prism pkgs.xdg-desktop-portal-gtk ];
-        config.niri = {
+      xdg.portal = let
+        prefs = {
           default = [ "gtk" ];
+          # The file picker of xdg-desktop-portal-gnome is GTK4/libadwaita, so it looks like
+          # Nautilus (color-scheme, matugen's gtk-4.0 colours); gtk's is GTK3. gtk when gnome's
+          # is missing.
+          "org.freedesktop.impl.portal.FileChooser" = [ "gnome" "gtk" ];
           "org.freedesktop.impl.portal.Screenshot" = [ "prism" ];
           "org.freedesktop.impl.portal.ScreenCast" = [ "prism" ];
           "org.freedesktop.impl.portal.Settings" = [ "prism" "gtk" ];
           "org.freedesktop.impl.portal.Inhibit" = [ "none" ];
         };
+      in {
+        enable = true;
+        extraPortals = [ prism pkgs.xdg-desktop-portal-gtk pkgs.xdg-desktop-portal-gnome ];
+        # mango and niri by name; common for any other compositor.
+        config = { common = prefs; mango = prefs; niri = prefs; };
       };
 
       # Services Prism talks to.
       services.pipewire = { enable = true; pulse.enable = true; };
       networking.networkmanager.enable = true;
+      # The VPN page imports .ovpn files through NetworkManager's OpenVPN plugin.
+      networking.networkmanager.plugins = [ pkgs.networkmanager-openvpn ];
+      # Members add and change connections (Wi-Fi, VPN imports) without a password prompt
+      # per change; nmcli starts a new process each time, so polkit would ask every time.
+      users.users.${cfg.user}.extraGroups = [ "networkmanager" ];
       hardware.bluetooth.enable = true;
       services.upower.enable = true;
       services.power-profiles-daemon.enable = lib.mkDefault true;

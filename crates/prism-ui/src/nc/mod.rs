@@ -2546,10 +2546,13 @@ impl NcView {
                 }
             }
             Hit::VpnImport => {
-                let tx = self.status.tx.clone();
+                // Imported here, not by the status worker: the Control Centre often closes while
+                // the file dialog has focus, and its worker (with any request sent to it) goes
+                // with it. The result comes as a notification, as from the tray.
                 std::thread::spawn(move || match crate::portal::pick_files("Import VPN profiles (.ovpn, WireGuard .conf)") {
                     Ok(files) if !files.is_empty() => {
-                        let _ = tx.send(StatusRequest::ImportVpn(files));
+                        let (msg, err) = crate::status::import_vpns(&files);
+                        crate::tray::notify(if err { "VPN import failed" } else { "VPN import" }, &msg);
                     }
                     Ok(_) => {}
                     Err(e) => eprintln!("[prism-ui/vpn] file dialog: {e}"),

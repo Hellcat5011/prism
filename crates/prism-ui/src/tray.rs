@@ -216,7 +216,8 @@ impl Shared {
     }
 }
 
-fn notify(summary: &str, body: &str) {
+/// A notification from Prism (VPN imports from the tray and the Control Centre).
+pub(crate) fn notify(summary: &str, body: &str) {
     if let Ok(c) = zbus::blocking::Connection::session() {
         const D: &str = "org.freedesktop.Notifications";
         let hints: HashMap<&str, Value> = HashMap::new();

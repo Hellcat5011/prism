@@ -117,7 +117,7 @@ a library they were built against is missing or of another version, it says whic
 
 `deploy/nixos/module.nix` (with `package.nix` beside it) builds Prism with Nix and sets up what
 `deploy/install.sh` does elsewhere: the `prismd` user service, run-time programs, fonts, the portal, the lock
-screen's PAM service, polkit, PipeWire, NetworkManager, Bluetooth, UPower, UDisks2 and the phone sync firewall
+screen's PAM service, polkit, PipeWire, NetworkManager (with its OpenVPN plugin), Bluetooth, UPower, UDisks2 and the phone sync firewall
 ports. `prism-ctl deps` still lists what is missing; install those through `configuration.nix`, not with
 pacman.
 

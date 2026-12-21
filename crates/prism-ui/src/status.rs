@@ -60,8 +60,6 @@ pub enum StatusRequest {
     VpnUp(String),
     /// Deactivate: (settings path, active connection path).
     VpnDown(String, String),
-    /// Import VPN profiles (.ovpn / WireGuard .conf) with nmcli.
-    ImportVpn(Vec<std::path::PathBuf>),
     ScanBluetooth,
     PairBluetooth(String),
     CancelPair(String),
@@ -349,15 +347,6 @@ fn handle_bus(req: StatusRequest, ops: &Arc<Mutex<Ops>>, again: &Sender<StatusRe
             });
             true
         }
-        StatusRequest::ImportVpn(files) => {
-            ops.lock().unwrap().vpn_msg = Some((format!("Importing {} file{}\u{2026}", files.len(), if files.len() == 1 { "" } else { "s" }), false));
-            let ops = Arc::clone(ops);
-            background(again, move || {
-                let msg = import_vpns(&files);
-                ops.lock().unwrap().vpn_msg = Some(msg);
-            });
-            true
-        }
         StatusRequest::ScanBluetooth => {
             bus.scan_bluetooth(BT_SCAN_SECS);
             true
@@ -427,6 +416,11 @@ pub fn import_vpns(files: &[std::path::PathBuf]) -> (String, bool) {
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("").trim().to_string();
                 eprintln!("[prism-ui/vpn] import {}: {err}", f.display());
+                // NetworkManager without the plugin for this kind: say so once instead of a list
+                // of file names.
+                if err.contains("unknown VPN plugin") {
+                    return (format!("NetworkManager has no {kind} plugin (install NetworkManager-{kind}); nothing imported"), true);
+                }
                 failed.push(f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
             }
             Err(e) => {

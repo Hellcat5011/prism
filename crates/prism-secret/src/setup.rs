@@ -559,34 +559,62 @@ fn portal_text(desktops: &[String]) -> String {
 }
 
 /// Point the Secret portal at Prism in every portals.conf there is (one is made when none is).
+/// `text` (a portals.conf) choosing Prism's Secret portal: other Secret lines turned off, its line
+/// first under [preferred] (a [preferred] section added when there is none).
+fn with_prism_secret(text: &str) -> String {
+    let mut out = String::new();
+    let mut added = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("org.freedesktop.impl.portal.Secret") {
+            out.push_str(OFF);
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        if !added && line.trim() == "[preferred]" {
+            out.push_str(&format!("{MARK} Prism's keyring (removed when it is turned off)\norg.freedesktop.impl.portal.Secret=prism-secret\n"));
+            added = true;
+        }
+    }
+    if !added {
+        out.push_str(&format!("[preferred]\n{MARK} Prism's keyring (removed when it is turned off)\norg.freedesktop.impl.portal.Secret=prism-secret\n"));
+    }
+    out
+}
+
+/// The system's portals.conf that applies now (`<desktop>-portals.conf` before `portals.conf`, in
+/// XDG_CONFIG_DIRS, then the data folders): (file name, text). xdg-desktop-portal reads only the
+/// first file it finds, so a user file must carry the system's choices too.
+fn system_portals_conf(desktops: &[String]) -> Option<(String, String)> {
+    let env_dirs = |var: &str, fallback: &str| -> Vec<PathBuf> {
+        let v = std::env::var(var).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| fallback.to_string());
+        v.split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect()
+    };
+    let mut dirs: Vec<PathBuf> = env_dirs("XDG_CONFIG_DIRS", "/etc/xdg").into_iter().map(|d| d.join("xdg-desktop-portal")).collect();
+    dirs.push(PathBuf::from("/etc/xdg-desktop-portal"));
+    dirs.extend(env_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share").into_iter().map(|d| d.join("xdg-desktop-portal")));
+    let mut names: Vec<String> = desktops.iter().map(|d| format!("{d}-portals.conf")).collect();
+    names.push("portals.conf".into());
+    dirs.iter().find_map(|d| names.iter().find_map(|n| std::fs::read_to_string(d.join(n)).ok().map(|t| (n.clone(), t))))
+}
+
 fn portals_on(env: &Env, ch: &mut Changes) -> Result<(), String> {
     let confs = env.portals_confs();
     if confs.is_empty() {
-        let p = env.config_home.join("xdg-desktop-portal/portals.conf");
-        return write_new(&p, &format!("{MARK} made by Prism for its keyring; removed when it is turned off.\n[preferred]\norg.freedesktop.impl.portal.Secret=prism-secret\n"), ch);
+        // A copy of the system's file with Prism's line (only Prism's line would hide the system's
+        // default and per-portal choices).
+        // (Not in a test run: the host's files would decide the result.)
+        let system = if Env::testing() { None } else { system_portals_conf(&env.desktops) };
+        let (name, text) = system.unwrap_or_else(|| ("portals.conf".into(), String::new()));
+        let p = env.config_home.join("xdg-desktop-portal").join(name);
+        let body = format!("{MARK} made by Prism for its keyring (a copy of the system's, with its line); removed when it is turned off.\n{}", with_prism_secret(&text));
+        return write_new(&p, &body, ch);
     }
     for p in confs {
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let mut out = String::new();
-        let mut added = false;
-        for line in text.lines() {
-            if line.trim_start().starts_with("org.freedesktop.impl.portal.Secret") {
-                out.push_str(OFF);
-                out.push_str(line);
-                out.push('\n');
-                continue;
-            }
-            out.push_str(line);
-            out.push('\n');
-            if !added && line.trim() == "[preferred]" {
-                out.push_str(&format!("{MARK} Prism's keyring (removed when it is turned off)\norg.freedesktop.impl.portal.Secret=prism-secret\n"));
-                added = true;
-            }
-        }
-        if !added {
-            out.push_str(&format!("[preferred]\n{MARK} Prism's keyring (removed when it is turned off)\norg.freedesktop.impl.portal.Secret=prism-secret\n"));
-        }
-        std::fs::write(&p, out).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::write(&p, with_prism_secret(&text)).map_err(|e| format!("{}: {e}", p.display()))?;
         ch.add("portals", p.display().to_string());
     }
     Ok(())
