@@ -62,6 +62,10 @@ impl Dh {
 
     /// The shared AES key from the peer's public key (None for a key out of range).
     pub fn derive(&self, peer: &[u8]) -> Option<AesKey> {
+        // Leading zero bytes carry no value: libsecret built with GnuTLS sends a sign byte (00)
+        // before a key whose top bit is set (129 bytes for a 1024-bit group).
+        let first = peer.iter().position(|b| *b != 0).unwrap_or(peer.len());
+        let peer = &peer[first..];
         if peer.is_empty() || peer.len() > self.group.bytes() {
             return None;
         }
@@ -135,12 +139,30 @@ mod tests {
     }
 
     #[test]
+    fn sign_byte_before_the_key() {
+        // A peer key with its top bit set, sent with a leading 00 (libsecret + GnuTLS).
+        let (a, b) = loop {
+            let b = Dh::new(Group::Ietf1024);
+            if b.public().len() == 128 && b.public()[0] & 0x80 != 0 {
+                break (Dh::new(Group::Ietf1024), b);
+            }
+        };
+        let mut padded = vec![0u8];
+        padded.extend_from_slice(&b.public());
+        let ka = a.derive(&padded).expect("padded key accepted");
+        let kb = b.derive(&a.public()).unwrap();
+        let (iv, ct) = ka.encrypt(b"secret");
+        assert_eq!(&*kb.decrypt(&iv, &ct).unwrap(), b"secret");
+    }
+
+    #[test]
     fn bad_peer_keys() {
         let a = Dh::new(Group::Ietf1024);
         assert!(a.derive(&[]).is_none());
         assert!(a.derive(&[1]).is_none());
         assert!(a.derive(&[0, 0, 1]).is_none());
         assert!(a.derive(&[0xff; 129]).is_none());
+        assert!(a.derive(&[0; 129]).is_none());
         let p_minus_1 = (Group::Ietf1024.prime() - 1u32).to_bytes_be();
         assert!(a.derive(&p_minus_1).is_none());
     }

@@ -5,6 +5,20 @@ let
   prism = pkgs.callPackage ./package.nix { src = cfg.src; };
   pamModule = "${prism}/lib/libpam_prism_keyring.so";
   prismKeyring = cfg.keyring.backend == "prism";
+  # GSettings schemas: NixOS keeps them in per-package folders that only wrapped GTK apps see.
+  schemaDirs = map (p: "${p}/share/gsettings-schemas/${p.name}")
+    [ pkgs.gsettings-desktop-schemas pkgs.gtk3 ];
+  # prismd with the schema folders in front of the manager's XDG_DATA_DIRS. The systemd user
+  # manager keeps the environment it started with (it can outlive logins), so the session
+  # variable alone may not reach prismd, prism-ui and matugen's hooks.
+  # gdk-pixbuf's own loaders have no SVG (icon themes are mostly SVG): the loaders cache with
+  # librsvg's, as programs.gdk-pixbuf builds it (also set for the session below).
+  pixbufCache = config.environment.sessionVariables.GDK_PIXBUF_MODULE_FILE;
+  prismdStart = pkgs.writeShellScript "prismd-start" ''
+    export XDG_DATA_DIRS="${lib.concatStringsSep ":" schemaDirs}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+    export GDK_PIXBUF_MODULE_FILE="${pixbufCache}"
+    exec ${prism}/bin/prismd "$@"
+  '';
 in
 {
   options.programs.prism = {
@@ -84,7 +98,7 @@ in
         environment.PATH = lib.mkForce
           "/run/wrappers/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin";
         serviceConfig = {
-          ExecStart = "${prism}/bin/prismd";
+          ExecStart = prismdStart;
           Restart = "always";
           RestartSec = 1;
         };
@@ -95,6 +109,9 @@ in
       security.polkit.enable = true;
       # GSettings (EDS, icon theme) need dconf.
       programs.dconf.enable = true;
+      # ... and the schemas: for the session too (terminals, scripts), besides prismd's start.
+      environment.sessionVariables.XDG_DATA_DIRS = schemaDirs;
+      programs.gdk-pixbuf.modulePackages = [ pkgs.librsvg ];
 
       xdg.portal = {
         enable = true;
@@ -197,7 +214,7 @@ in
       services.greetd = {
         enable = true;
         settings.default_session = {
-          command = "${pkgs.cage}/bin/cage -s -- ${prism}/bin/prism-lock --greeter";
+          command = "${pkgs.coreutils}/bin/env GDK_PIXBUF_MODULE_FILE=${pixbufCache} ${pkgs.cage}/bin/cage -s -- ${prism}/bin/prism-lock --greeter";
           user = "greeter";
         };
       };
