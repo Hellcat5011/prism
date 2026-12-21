@@ -39,7 +39,9 @@ const PAM_UPDATE_AUTHTOK: c_int = 0x2000;
 const DATA: &CStr = c"prism-keyring-authtok";
 /// Longer passwords are not handled (the helper reads at most this much).
 const MAX_PW: usize = 4096;
-const HELPER: &str = "/usr/bin/prism-secretd";
+/// Root's prism-secretd: the package's, else NixOS's system profile (a symlink into the store,
+/// resolved first).
+const HELPERS: [&str; 2] = ["/usr/bin/prism-secretd", "/run/current-system/sw/bin/prism-secretd"];
 
 #[link(name = "pam")]
 unsafe extern "C" {
@@ -218,11 +220,16 @@ fn read_owned(path: &[u8], uid: libc::uid_t) -> Option<Vec<u8>> {
     (ok && out.len() <= MAX_UNIT).then_some(out)
 }
 
-/// /usr/bin/prism-secretd, else the ExecStart of the user's prism-secretd unit (written by the
-/// switch; only ever run with the user's own ids).
+/// Root's prism-secretd (`HELPERS`), else the ExecStart of the user's prism-secretd unit (written
+/// by the switch; only ever run with the user's own ids).
 fn helper_path(u: &User) -> Vec<u8> {
-    if owned_file(HELPER.as_bytes(), 0) {
-        return HELPER.as_bytes().to_vec();
+    use std::os::unix::ffi::OsStrExt;
+    for h in HELPERS {
+        let Ok(real) = std::fs::canonicalize(h) else { continue };
+        let real = real.as_os_str().as_bytes();
+        if owned_file(real, 0) {
+            return real.to_vec();
+        }
     }
     let unit = join(&u.home, "/.config/systemd/user/prism-secretd.service");
     let Some(text) = read_owned(&unit, u.uid) else { return Vec::new() };
@@ -273,7 +280,7 @@ fn spawn_helper(user: &[u8], mode: &CStr, payload: &[u8]) {
         return;
     };
     let Some(home_c) = cstring(&[&home]) else { return };
-    let pathenv = c"PATH=/usr/local/bin:/usr/bin:/bin";
+    let pathenv = c"PATH=/usr/local/bin:/usr/bin:/bin:/run/current-system/sw/bin";
     let argv = [path.as_ptr(), mode.as_ptr(), null()];
     let envp = [h.as_ptr(), us.as_ptr(), ln.as_ptr(), rt.as_ptr(), bus.as_ptr(), pathenv.as_ptr(), null()];
     let devnull = c"/dev/null";

@@ -118,7 +118,8 @@ impl Zone {
         if matches!(name, "UTC" | "Etc/UTC" | "GMT" | "Z") {
             return Some(Zone::utc());
         }
-        let read = |n: &str| std::fs::read(PathBuf::from("/usr/share/zoneinfo").join(n)).ok().and_then(|d| parse_tzif(&d));
+        // /usr/share/zoneinfo; NixOS has only /etc/zoneinfo.
+        let read = |n: &str| ["/usr/share/zoneinfo", "/etc/zoneinfo"].iter().find_map(|z| std::fs::read(PathBuf::from(z).join(n)).ok()).and_then(|d| parse_tzif(&d));
         // libical's own names carry a prefix: "/freeassociation.sourceforge.net/Europe/Berlin",
         // "/citadel.org/20190914_1/Europe/Berlin".
         read(name).or_else(|| name.match_indices('/').map(|(i, _)| &name[i + 1..]).filter(|rest| rest.contains('/')).find_map(read))

@@ -35,9 +35,33 @@ fn is_portal(id: &str) -> bool {
         return true;
     }
     let root_owned = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0);
-    p.file_name().is_some_and(|n| n == "xdg-desktop-portal")
-        && p.parent().is_some_and(|d| PORTAL_DIRS.iter().any(|x| d == std::path::Path::new(x)) && root_owned(d))
-        && root_owned(p)
+    if !p.file_name().is_some_and(|n| n == "xdg-desktop-portal") || !root_owned(p) {
+        return false;
+    }
+    if p.parent().is_some_and(|d| PORTAL_DIRS.iter().any(|x| d == std::path::Path::new(x)) && root_owned(d)) {
+        return true;
+    }
+    // NixOS: in the store, named by the system profile's (root's) service files.
+    p.starts_with("/nix/store/") && NIX_PORTAL_FILES.iter().any(|f| nix_exec(f).is_some_and(|e| e == p))
+}
+
+/// NixOS's files that start xdg-desktop-portal (D-Bus activation, user unit).
+const NIX_PORTAL_FILES: [&str; 2] = [
+    "/run/current-system/sw/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
+    "/run/current-system/sw/share/systemd/user/xdg-desktop-portal.service",
+];
+
+/// The program of `file`'s Exec= / ExecStart= line, when the file is root's.
+fn nix_exec(file: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(file).ok()?;
+    if std::fs::metadata(&real).ok()?.uid() != 0 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&real).ok()?;
+    let v = text.lines().find_map(|l| l.strip_prefix("ExecStart=").or_else(|| l.strip_prefix("Exec=")))?;
+    let prog = v.split_whitespace().next()?;
+    std::fs::canonicalize(prog).ok()
 }
 
 pub struct PortalObj {

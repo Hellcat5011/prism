@@ -33,18 +33,22 @@ fn default_remember() -> bool {
     true
 }
 
+/// Folders with Wayland session files (`<data dir>/wayland-sessions`: /usr/share's, and on NixOS
+/// the system profile's, which holds them when `/share/wayland-sessions` is linked).
+fn session_dirs() -> Vec<PathBuf> {
+    prism_common::sysdirs::data_dirs().into_iter().map(|d| d.join("wayland-sessions")).filter(|d| d.is_dir()).collect()
+}
+
 pub fn detect_default_session() -> String {
-    // 1. Check /usr/share/wayland-sessions/
-    let session_dir = Path::new("/usr/share/wayland-sessions");
-    if session_dir.is_dir() {
-        let priority = ["mango", "niri", "hyprland", "sway"];
-        for name in &priority {
-            let desktop_file = session_dir.join(format!("{}.desktop", name));
-            if desktop_file.exists() {
-                return name.to_string();
-            }
+    // 1. Session files.
+    let priority = ["mango", "niri", "hyprland", "sway"];
+    for name in &priority {
+        if session_dirs().iter().any(|d| d.join(format!("{}.desktop", name)).exists()) {
+            return name.to_string();
         }
-        if let Ok(entries) = fs::read_dir(session_dir) {
+    }
+    for session_dir in session_dirs() {
+        if let Ok(entries) = fs::read_dir(&session_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
@@ -58,7 +62,7 @@ pub fn detect_default_session() -> String {
 
     // 2. Check binary paths
     for bin in &["mango", "niri", "hyprland", "sway"] {
-        if Path::new(&format!("/usr/bin/{}", bin)).exists() || Path::new(&format!("/usr/local/bin/{}", bin)).exists() {
+        if prism_common::sysdirs::system_bin(bin).is_some() {
             return bin.to_string();
         }
     }
@@ -260,8 +264,8 @@ pub struct Session {
 /// Wayland sessions installed on the system (Name and Exec of each .desktop file), sorted.
 pub fn sessions() -> Vec<Session> {
     let mut out = Vec::new();
-    for dir in ["/usr/share/wayland-sessions", "/usr/local/share/wayland-sessions"] {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
+    for dir in session_dirs() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
         for e in entries.flatten() {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) != Some("desktop") {

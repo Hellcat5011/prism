@@ -31,6 +31,7 @@ pub mod render;
 pub mod runtime;
 pub mod secret;
 pub mod sound;
+pub mod sysdirs;
 pub mod theme;
 pub mod video;
 pub mod wallpaper;

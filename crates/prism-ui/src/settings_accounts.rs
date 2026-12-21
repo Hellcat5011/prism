@@ -24,7 +24,10 @@ const GOA: &str = "org.gnome.OnlineAccounts";
 const GOA_PATH: &str = "/org/gnome/OnlineAccounts";
 const GOA_MANAGER: &str = "/org/gnome/OnlineAccounts/Manager";
 const ACCOUNT_IFACE: &str = "org.gnome.OnlineAccounts.Account";
-const GOA_GTK: &str = "/usr/bin/gnome-online-accounts-gtk";
+/// gnome-online-accounts-gtk, wherever the system installed it (/usr/bin, NixOS profiles).
+fn goa_gtk() -> Option<std::path::PathBuf> {
+    prism_common::sysdirs::system_bin("gnome-online-accounts-gtk")
+}
 const ICLOUD: &str = "https://caldav.icloud.com";
 
 /// GOA providers with calendars.
@@ -93,7 +96,7 @@ fn refresh() {
 // ── GNOME Online Accounts ────────────────────────────────────────────────
 
 fn goa_available() -> bool {
-    std::path::Path::new("/usr/share/dbus-1/services/org.gnome.OnlineAccounts.service").exists()
+    prism_common::sysdirs::dbus_service("org.gnome.OnlineAccounts")
 }
 
 fn list_accounts(conn: &Connection) -> Result<Vec<Account>, String> {
@@ -187,7 +190,11 @@ fn account_actions(conn: &Connection, a: &Account) -> Result<(), String> {
 /// Google and Microsoft: GOA's own dialog (gnome-online-accounts-gtk), installed first if the
 /// user agrees.
 fn browser_sign_in(provider: &str) -> Result<(), String> {
-    if !std::path::Path::new(GOA_GTK).exists() {
+    if goa_gtk().is_none() {
+        if prism_common::sysdirs::is_nixos() {
+            tell("Calendar accounts", &format!("{provider} accounts are added with gnome-online-accounts-gtk. Add pkgs.gnome-online-accounts-gtk to environment.systemPackages, rebuild, then try again."));
+            return Ok(());
+        }
         if !std::path::Path::new("/usr/bin/pacman").exists() {
             tell("Calendar accounts", &format!("{provider} accounts are added with gnome-online-accounts-gtk. Install it with your package manager, then try again."));
             return Ok(());
@@ -204,12 +211,13 @@ fn browser_sign_in(provider: &str) -> Result<(), String> {
         }
         s.verdict(Verdict::Done);
         let ok = std::process::Command::new("pkexec").args(["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "gnome-online-accounts-gtk"]).status().is_ok_and(|st| st.success());
-        if !ok || !std::path::Path::new(GOA_GTK).exists() {
+        if !ok || goa_gtk().is_none() {
             tell("Calendar accounts", "gnome-online-accounts-gtk was not installed. Install it with: sudo pacman -S gnome-online-accounts-gtk");
             return Ok(());
         }
     }
-    let child = prism_common::apps::app_command(GOA_GTK, &[]).spawn().map_err(|e| format!("gnome-online-accounts-gtk: {e}"))?;
+    let Some(bin) = goa_gtk() else { return Ok(()) };
+    let child = prism_common::apps::app_command(&bin.to_string_lossy(), &[]).spawn().map_err(|e| format!("gnome-online-accounts-gtk: {e}"))?;
     crate::reap(child);
     tell("Calendar accounts", &format!("Choose {provider} in the window that opened and sign in. Its calendars appear in Prism a minute after, and in Settings > Calendar Accounts."));
     Ok(())

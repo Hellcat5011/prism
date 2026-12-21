@@ -62,7 +62,8 @@ pub fn provider(conn: &Connection) -> Provider {
     let dbus = |m: &str| conn.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), m, &(SVC,));
     let Ok(pid) = dbus("GetConnectionUnixProcessID").and_then(|r| r.body().deserialize::<u32>()) else { return Provider::Nothing };
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
-    if comm.starts_with("gnome-keyring") {
+    // NixOS runs it through a wrapper: ".gnome-keyring-daemon-wrapped" (comm ".gnome-keyring-").
+    if comm.trim_start_matches('.').starts_with("gnome-keyring") {
         Provider::GnomeKeyring(pid)
     } else if comm == "prism-secretd" {
         match unit_main_pid(conn) {
@@ -377,8 +378,15 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
     })
 }
 
-/// prism-secretd next to the running program, else on PATH.
+/// prism-secretd next to the running program, else on PATH. On NixOS the running program is in
+/// the store, whose path changes with every rebuild (and is collected later), so the unit gets
+/// the system profile's stable link when it leads to the same program.
 pub fn find_bin() -> Option<PathBuf> {
+    let stable = PathBuf::from("/run/current-system/sw/bin/prism-secretd");
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    if exe_dir.as_deref().is_some_and(|d| d.starts_with("/nix/store")) && stable.exists() {
+        return Some(stable);
+    }
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("prism-secretd"))).filter(|p| p.exists());
     here.or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("prism-secretd")).find(|p| p.exists())))
 }
@@ -681,11 +689,14 @@ pub fn switch_on(env: &Env, snap: &Snapshot, password: &[u8]) -> Result<Report, 
             let _ = (env.systemctl)(&["stop", u]);
         }
         ch.save(&env.state_file())?;
-        // One started outside systemd (by PAM) is ended too.
-        if let Provider::GnomeKeyring(pid) = provider(&env.conn) {
+        // One started outside systemd (by PAM) is ended too. There can be more than one (NixOS:
+        // PAM's `--login` daemon and a D-Bus activated one): when another takes the name over,
+        // it is ended as well.
+        for _ in 0..3 {
+            let Provider::GnomeKeyring(pid) = provider(&env.conn) else { break };
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            wait_for(&env.conn, |p| *p != Provider::GnomeKeyring(pid), Duration::from_secs(5));
         }
-        wait_for(&env.conn, |p| !matches!(p, Provider::GnomeKeyring(_)), Duration::from_secs(5));
         let _ = (env.systemctl)(&["daemon-reload"]);
         (env.systemctl)(&["enable", "--now", UNIT]).map_err(|e| format!("starting prism-secretd: {e}"))?;
         ch.add("enabled", UNIT);

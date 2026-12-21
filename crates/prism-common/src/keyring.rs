@@ -249,9 +249,17 @@ pub fn passwd_follows() -> bool {
 /// later prism-shell package does not conflict with it). PAM loads it by its full path.
 pub const LOCAL_PAM_MODULE: &str = "/usr/local/lib/security/pam_prism_keyring.so";
 
+/// NixOS: the module as the prism-shell package links it into the system profile.
+pub const NIX_PAM_MODULE: &str = "/run/current-system/sw/lib/libpam_prism_keyring.so";
+
 /// How a PAM line names pam_prism_keyring: by name when it is in the system's module folder
 /// (the prism-shell package), by full path for a manual install. None when not installed.
 pub fn prism_pam_module() -> Option<&'static str> {
+    if crate::sysdirs::is_nixos() {
+        // The package's library, linked into the system profile; NixOS's own PAM lines (the
+        // module's `programs.prism.keyring.unlockAtLogin`) name it by store path.
+        return std::path::Path::new(NIX_PAM_MODULE).is_file().then_some(NIX_PAM_MODULE);
+    }
     if PAM_DIRS.iter().any(|d| std::path::Path::new(d).join("pam_prism_keyring.so").is_file()) {
         Some("pam_prism_keyring.so")
     } else if std::path::Path::new(LOCAL_PAM_MODULE).is_file() {
@@ -304,6 +312,15 @@ pub fn set_login_pam(greeter: LoginUnlock, passwd: bool) -> Result<(), String> {
     }
     if greeter != LoginUnlock::Off && !greetd {
         return Err(format!("{GREETD_PAM} is missing: is greetd installed?"));
+    }
+    if crate::sysdirs::is_nixos() {
+        // /etc/pam.d is built from configuration.nix and replaced on every rebuild.
+        let want = match want_greeter {
+            LoginUnlock::Off => "off",
+            LoginUnlock::Gnome => "gnome",
+            LoginUnlock::Prism => "prism",
+        };
+        return Err(format!("NixOS builds /etc/pam.d itself: set programs.prism.keyring.unlockAtLogin = \"{want}\"; in configuration.nix and rebuild"));
     }
     let g = match want_greeter {
         LoginUnlock::Off => "off",
@@ -365,8 +382,12 @@ pub fn default_keyring_file() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// gnome-keyring-daemon's process name (comm, 15 bytes), plain or NixOS's wrapped one
+/// (".gnome-keyring-daemon-wrapped"), as a pgrep/pkill pattern.
+const GKD_COMM: &str = "gnome-keyring-d|\\.gnome-keyring-";
+
 fn keyring_daemons() -> bool {
-    std::process::Command::new("pgrep").args(["-u", &unsafe { libc::getuid() }.to_string(), "-x", "gnome-keyring-d"]).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    std::process::Command::new("pgrep").args(["-u", &unsafe { libc::getuid() }.to_string(), "-x", GKD_COMM]).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// Make the default keyring gnome-keyring's "login" keyring (the one pam_gnome_keyring unlocks):
@@ -398,7 +419,7 @@ pub fn make_login_default() -> Result<Option<std::path::PathBuf>, String> {
     };
     systemctl(&["stop", "gnome-keyring-daemon.socket", "gnome-keyring-daemon.service"]);
     // Daemons started outside systemd (XDG autostart).
-    let _ = std::process::Command::new("pkill").args(["-u", &unsafe { libc::getuid() }.to_string(), "-x", "gnome-keyring-d"]).status();
+    let _ = std::process::Command::new("pkill").args(["-u", &unsafe { libc::getuid() }.to_string(), "-x", GKD_COMM]).status();
     let t = std::time::Instant::now();
     while keyring_daemons() && t.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(100));

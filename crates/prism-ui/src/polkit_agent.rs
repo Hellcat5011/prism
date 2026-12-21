@@ -22,7 +22,12 @@ const AUTHORITY: &str = "org.freedesktop.PolicyKit1";
 const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const AGENT_PATH: &str = "/org/prism/PolicyKit1/AuthenticationAgent";
 const SOCKET: &str = "/run/polkit/agent-helper.socket";
-const HELPER: &str = "/usr/lib/polkit-1/polkit-agent-helper-1";
+/// polkit's setuid helper: Arch's path, else NixOS's setuid wrapper.
+const HELPERS: [&str; 3] = ["/usr/lib/polkit-1/polkit-agent-helper-1", "/usr/libexec/polkit-agent-helper-1", "/run/wrappers/bin/polkit-agent-helper-1"];
+
+fn helper() -> &'static str {
+    HELPERS.iter().copied().find(|p| std::path::Path::new(p).exists()).unwrap_or(HELPERS[0])
+}
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
@@ -149,12 +154,13 @@ fn check(user: &str, cookie: &str, password: &str) -> Result<bool, String> {
         write!(w, "{user}\n{cookie}\n").map_err(|e| e.to_string())?;
         (Box::new(w), Box::new(s))
     } else {
-        let mut child = std::process::Command::new(HELPER)
+        let helper = helper();
+        let mut child = std::process::Command::new(helper)
             .arg(user)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .map_err(|e| format!("{HELPER}: {e}"))?;
+            .map_err(|e| format!("{helper}: {e}"))?;
         let mut w = child.stdin.take().unwrap();
         writeln!(w, "{cookie}").map_err(|e| e.to_string())?;
         let r = child.stdout.take().unwrap();

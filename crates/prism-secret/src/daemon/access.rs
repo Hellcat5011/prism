@@ -119,7 +119,8 @@ pub fn app_of_pid(pid: u32) -> (String, String) {
 }
 
 /// Prism's own programs (`TRUSTED`): next to prism-secretd, or root's in root's /usr/bin or
-/// /usr/local/bin (the package's, when prism-secretd runs from elsewhere).
+/// /usr/local/bin (the package's, when prism-secretd runs from elsewhere), or on NixOS the one
+/// the system profile links to.
 fn trusted(id: &str) -> bool {
     let p = Path::new(id);
     if !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| TRUSTED.contains(&n)) {
@@ -131,7 +132,15 @@ fn trusted(id: &str) -> bool {
         return true;
     }
     let root_owned = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0);
-    (dir == Path::new("/usr/bin") || dir == Path::new("/usr/local/bin")) && root_owned(dir) && root_owned(p)
+    if (dir == Path::new("/usr/bin") || dir == Path::new("/usr/local/bin")) && root_owned(dir) && root_owned(p) {
+        return true;
+    }
+    // NixOS: the program the system profile (root's) links to, in the read-only store. Only that
+    // exact file: anyone can add other files to the store.
+    let name = p.file_name().unwrap_or_default();
+    ["/run/current-system/sw/bin"].iter().any(|d| {
+        std::fs::canonicalize(Path::new(d).join(name)).is_ok_and(|real| real == p && real.starts_with("/nix/store/") && root_owned(&real))
+    })
 }
 
 /// Process `pid` runs in a sandbox: a PID namespace below prism-secretd's (Flatpak, bubblewrap,

@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 /// not part of Prism's service: restarting or stopping prismd must never kill the user's apps.
 /// Falls back to running the program directly without systemd.
 pub fn app_command(program: &str, args: &[String]) -> Command {
-    if Path::new("/usr/bin/systemd-run").exists() || Path::new("/bin/systemd-run").exists() {
+    if crate::sysdirs::system_bin("systemd-run").is_some() || Path::new("/bin/systemd-run").exists() {
         let mut cmd = Command::new("systemd-run");
         let name: String = Path::new(program)
             .file_name()
@@ -229,8 +229,9 @@ impl DesktopApp {
     /// Spawns the application process
     pub fn launch(&self) -> std::io::Result<Child> {
         // Try gtk-launch first for desktop applications
-        if !self.terminal && Path::new("/usr/bin/gtk-launch").exists() && !self.id.is_empty() {
-            let mut cmd = app_command("/usr/bin/gtk-launch", std::slice::from_ref(&self.id));
+        let gtk_launch = crate::sysdirs::system_bin("gtk-launch").filter(|_| !self.terminal && !self.id.is_empty());
+        if let Some(gtk_launch) = gtk_launch {
+            let mut cmd = app_command(&gtk_launch.to_string_lossy(), std::slice::from_ref(&self.id));
             cmd.stdin(std::process::Stdio::null());
             cmd.stdout(std::process::Stdio::null());
             cmd.stderr(std::process::Stdio::null());

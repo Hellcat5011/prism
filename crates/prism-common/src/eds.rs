@@ -201,7 +201,7 @@ fn message(e: &zbus::Error) -> String {
 
 /// Whether evolution-data-server is installed (its calendar service can be started).
 pub fn available() -> bool {
-    ["/usr/share/dbus-1/services/org.gnome.evolution.dataserver.Calendar8.service", "/usr/share/dbus-1/services/org.gnome.evolution.dataserver.Sources5.service"].iter().all(|p| std::path::Path::new(p).exists())
+    ["org.gnome.evolution.dataserver.Calendar8", "org.gnome.evolution.dataserver.Sources5"].iter().all(|n| crate::sysdirs::dbus_service(n))
 }
 
 #[cfg(test)]
