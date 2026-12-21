@@ -8,6 +8,7 @@
 # Prism
 
 > A native Rust Wayland desktop shell for **MangoWM**, with config snippets for **Niri** and **Hyprland**.
+> Runs on **Arch Linux** (pacman package) and **NixOS** (module), and builds from source elsewhere.
 
 Launcher, search, notification center, bar, dock, desktop widgets, lock screen, greeter and more in one shell.
 It draws with cairo/pango straight into Wayland layer surfaces, runs one resident UI process and sits at 0% CPU
@@ -92,6 +93,16 @@ curl -LO https://github.com/Hellcat5011/prism/releases/download/v$VER/prism-shel
 sudo pacman -U prism-shell-$VER-1-x86_64.pkg.tar.zst
 prism-setup          # once, as your user
 ```
+
+**NixOS (module):** clone the repository, then in `/etc/nixos/configuration.nix`:
+
+```nix
+imports = [ /home/you/prism/deploy/nixos/module.nix ];
+programs.prism = { enable = true; user = "you"; };
+```
+
+`sudo nixos-rebuild switch` builds the clone; `git pull` and rebuild again to update. Greeter, keyring and calendar options are in
+[docs/INSTALL.md](docs/INSTALL.md#nixos-module).
 
 **Any distribution (from source):**
 

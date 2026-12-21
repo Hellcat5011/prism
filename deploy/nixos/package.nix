@@ -1,20 +1,23 @@
-{ lib, rustPlatform, fetchFromGitHub, pkg-config, librsvg, coreutils
+{ lib, rustPlatform, pkg-config, librsvg, coreutils
 , wayland, libxkbcommon, cairo, pango, gdk-pixbuf, gtk3, glib
 , dbus, ffmpeg, pipewire, libusb1, pam
-# A local checkout instead of the GitHub release, e.g. `src = /home/me/prism;`
-# (programs.prism.src in module.nix).
+# The Prism checkout to build. By default the one this file is in (deploy/nixos/../..), so a
+# clone builds itself. Needed only when this file was copied out of a checkout (e.g. into
+# /etc/nixos): then point it at one (programs.prism.src in module.nix).
 , src ? null
 }:
 
 let
-  github = fetchFromGitHub {
-    owner = "Hellcat5011";
-    repo = "prism";
-    rev = "76d16e092e09942388801ae5ab4e75b80091706b";
-    hash = "sha256-XhEejSSLIsjQ2uGvH32elwoRzHLK/45DyB9BFloP0Ck=";
-  };
-  source = if src == null then github else lib.cleanSourceWith {
-    inherit src;
+  here = ../..;
+  root =
+    if src != null then src
+    else if builtins.pathExists (here + "/Cargo.toml") && builtins.pathExists (here + "/crates/prism-ui")
+    then here
+    else throw ''
+      prism: package.nix is not inside a Prism checkout. Set programs.prism.src to one
+      (e.g. src = /home/you/prism;) or import deploy/nixos/module.nix from the checkout.'';
+  source = lib.cleanSourceWith {
+    src = root;
     # The build folder and VCS data stay out of the store.
     filter = path: type: let b = baseNameOf path; in
       !(type == "directory" && (b == "target" || b == ".git")) && lib.cleanSourceFilter path type;

@@ -14,7 +14,9 @@ in
       type = lib.types.nullOr lib.types.path;
       default = null;
       example = lib.literalExpression "/home/me/prism";
-      description = "Build from this checkout instead of the pinned GitHub release.";
+      description = ''
+        The Prism checkout to build. Default: the one this module is in. Needed only when
+        module.nix and package.nix were copied out of a checkout (e.g. into /etc/nixos).'';
     };
 
     user = lib.mkOption {

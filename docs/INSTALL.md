@@ -56,9 +56,10 @@ Network / Bluetooth tray icons (VPN, device and send-file menus). The Control Ce
 filter, bulk import of .ovpn / WireGuard files through `nmcli`), Bluetooth devices have a Send button, and its
 tiles are chosen in Settings > Notifications. Stop the program a service replaces before turning it on.
 
-There are three ways to install. On Arch Linux and Arch-based systems (CachyOS, EndeavourOS, Manjaro once it
+There are four ways to install. On Arch Linux and Arch-based systems (CachyOS, EndeavourOS, Manjaro once it
 has caught up with Arch's FFmpeg and PipeWire), the pacman package is the simplest: nothing to compile, and
-pacman brings in the libraries and keeps track of the files.
+pacman brings in the libraries and keeps track of the files. On NixOS, use the module in `deploy/nixos/`
+([below](#nixos-module)): it builds Prism and sets up the services, PAM and greeter from `configuration.nix`.
 
 ## Arch Linux: pacman package
 
@@ -111,6 +112,96 @@ To update, do the same with the new release.
 The installer sees the prebuilt binaries and installs them without compiling; everything else is as below. When
 a library they were built against is missing or of another version, it says which; update the system
 (`sudo pacman -Syu`) or build from source. `deploy/package-release.sh` makes the same archive locally.
+
+## NixOS: module
+
+`deploy/nixos/module.nix` (with `package.nix` beside it) builds Prism with Nix and sets up what
+`deploy/install.sh` does elsewhere: the `prismd` user service, run-time programs, fonts, the portal, the lock
+screen's PAM service, polkit, PipeWire, NetworkManager, Bluetooth, UPower, UDisks2 and the phone sync firewall
+ports. `prism-ctl deps` still lists what is missing; install those through `configuration.nix`, not with
+pacman.
+
+1. Get the sources and import the module in `/etc/nixos/configuration.nix`:
+
+   ```bash
+   git clone https://github.com/Hellcat5011/prism.git ~/prism
+   ```
+
+   ```nix
+   {
+     imports = [ ./hardware-configuration.nix /home/you/prism/deploy/nixos/module.nix ];
+
+     programs.prism = {
+       enable = true;
+       user = "you";               # whose wallpaper and settings the greeter shows
+       # greeter.enable = true;    # Prism's greetd login screen
+       # keyring.backend = "prism";
+     };
+
+     environment.systemPackages = [ pkgs.mango ];   # or niri / hyprland
+   }
+   ```
+
+   The module builds the checkout it is in, so this clone is what gets installed.
+
+2. `sudo nixos-rebuild switch`, then log out and back in (or `systemctl --user start prismd`).
+
+3. Include your compositor's snippet ([Compositor](#compositor)); the module links the deploy folder to
+   `/run/current-system/sw/share/prism/deploy`.
+
+**Updating**: `git pull` in the clone, then `sudo nixos-rebuild switch`. Each rebuild copies the checkout
+into the Nix store (without `target/` and `.git`) and builds it; the first build takes a while (see the note
+under [build from source](#any-distribution-build-from-source)).
+
+**Copying the module elsewhere**: `module.nix` and `package.nix` may also live in `/etc/nixos/prism/`
+(imported as `./prism/module.nix`), but then they are no longer inside a checkout, so
+`programs.prism.src = /home/you/prism;` must say where it is. Without it the rebuild stops with
+"package.nix is not inside a Prism checkout".
+
+### Options
+
+| Option | Default | What it does |
+|---|---|---|
+| `programs.prism.enable` | `false` | Prism and the services it uses |
+| `programs.prism.user` | (required) | The user whose wallpaper and settings the greeter shows |
+| `programs.prism.src` | the checkout holding the module | The Prism checkout to build; needed only when the module files were copied out of one |
+| `programs.prism.greeter.enable` | `false` | greetd with `cage -s -- prism-lock --greeter`, and `/var/lib/greetd/prism` for the user's snapshot |
+| `programs.prism.calendar.enable` | `true` | evolution-data-server, GNOME Online Accounts and `gnome-online-accounts-gtk` (Settings > Desktop > Calendar Accounts) |
+| `programs.prism.keyring.backend` | `"gnome"` | `"gnome"`: gnome-keyring. `"prism"`: Prism's keyring; login no longer starts gnome-keyring |
+| `programs.prism.keyring.unlockAtLogin` | follows `backend` | `"off"`, `"gnome"` or `"prism"`: which keyring the login password unlocks (console login and greetd) |
+
+### Greeter
+
+`greeter.enable` sets `services.greetd.settings.default_session`, so remove any other greeter you set there
+(tuigreet, regreet, ...), or the rebuild stops with "conflicting definition values". The session list comes
+from `/run/current-system/sw/share/wayland-sessions`, filled by the compositor packages in
+`environment.systemPackages`. Test it with `sudo systemctl restart greetd` from a TTY before rebooting.
+
+### Keyring
+
+NixOS builds `/etc/pam.d` from `configuration.nix`, so Prism's Settings cannot add its PAM lines there
+(Settings > Greeter > Unlock Keyring at Login says which option to set instead). To move to Prism's keyring:
+
+1. With the default `keyring.backend = "gnome"`, switch on Settings > System > Use Prism's Keyring. It copies
+   gnome-keyring's items and takes over the Secret Service.
+2. Set `programs.prism.keyring.backend = "prism";` and rebuild. Logging in then unlocks Prism's keyring
+   (`pam_prism_keyring` in the `login` service, which greetd includes) and `passwd` keeps it in step with your
+   password; gnome-keyring is no longer started at login.
+
+To go back, switch it off in Settings (optionally copying the items back), then remove the `keyring.backend`
+line and rebuild.
+
+### Calendar
+
+With `calendar.enable` (the default), EDS and GOA are registered with the session bus and systemd. Google and
+Microsoft accounts are signed in through `gnome-online-accounts-gtk` (installed by the module), CalDAV ones in
+Settings > Desktop > Calendar Accounts. The calendar addresses live in the Secret Service, so a keyring must be
+running (either backend).
+
+### Uninstall
+
+Remove the import and the `programs.prism` block, rebuild, then delete what Prism keeps in your home if you no
+longer want it: `~/.config/prism`, `~/.local/share/prism`, `~/.local/state/prism`, `~/.cache/prism`.
 
 ## Any distribution: build from source
 
@@ -219,7 +310,8 @@ Firefox's Add-ons page.
 ## Compositor
 
 Include the snippet for your compositor. It sets up the keybinds and, for MangoWM, the layer rules (blur only behind cards).
-`/path/to/prism` is the folder you installed from, or `/usr/share/prism` with the pacman package:
+`/path/to/prism` is the folder you installed from, `/usr/share/prism` with the pacman package, or
+`/run/current-system/sw/share/prism` with the NixOS module:
 
 | Compositor | Add to config |
 |---|---|
