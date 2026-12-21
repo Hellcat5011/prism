@@ -101,7 +101,9 @@ imports = [ /home/you/prism/deploy/nixos/module.nix ];
 programs.prism = { enable = true; user = "you"; };
 ```
 
-`sudo nixos-rebuild switch` builds the clone; `git pull` and rebuild again to update. Greeter, keyring and calendar options are in
+`sudo nixos-rebuild switch` builds the clone (log out and back in after the first time); `git pull` and
+rebuild again to update. The module also sets up what NixOS does differently (GSettings schemas, SVG icons,
+portals and the GTK4 file picker, NetworkManager's OpenVPN plugin). Greeter, keyring and calendar options are in
 [docs/INSTALL.md](docs/INSTALL.md#nixos-module).
 
 **Any distribution (from source):**

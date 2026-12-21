@@ -116,10 +116,24 @@ a library they were built against is missing or of another version, it says whic
 ## NixOS: module
 
 `deploy/nixos/module.nix` (with `package.nix` beside it) builds Prism with Nix and sets up what
-`deploy/install.sh` does elsewhere: the `prismd` user service, run-time programs, fonts, the portal, the lock
-screen's PAM service, polkit, PipeWire, NetworkManager (with its OpenVPN plugin), Bluetooth, UPower, UDisks2 and the phone sync firewall
-ports. `prism-ctl deps` still lists what is missing; install those through `configuration.nix`, not with
-pacman.
+`deploy/install.sh` does elsewhere: the `prismd` user service, run-time programs, fonts, the lock screen's PAM
+service, polkit, PipeWire, Bluetooth, UPower, UDisks2 and the phone sync firewall ports. On top of that it
+covers what NixOS does differently:
+
+- **GSettings and SVG icons**: dconf, the GSettings schemas and a gdk-pixbuf loader cache with librsvg, for
+  the session and for `prismd` itself (started through a small script that adds them), so Prism follows the
+  icon theme and draws SVG icon themes. Without them `gsettings` says "No schemas installed" and icons are
+  blank.
+- **Portals**: Prism's portal (screenshots, screen sharing, settings), xdg-desktop-portal-gtk, and
+  xdg-desktop-portal-gnome for the file picker (GTK4, so it looks like Nautilus and follows `color-scheme`
+  and matugen's `gtk-4.0` colours; gtk's is used when gnome's is missing). The choices are written for
+  `mango`, `niri` and every other desktop (`common`).
+- **NetworkManager**: the OpenVPN plugin (the VPN page imports `.ovpn` files through it) and `user` in the
+  `networkmanager` group, so adding connections does not ask for a password each time.
+- **Themes**: `gnome-themes-extra`, so GTK3 programs can use `Adwaita-dark`
+  (`gsettings set org.gnome.desktop.interface gtk-theme Adwaita-dark`); GTK3 ignores `color-scheme`.
+
+`prism-ctl deps` still lists what is missing; install those through `configuration.nix`, not with pacman.
 
 1. Get the sources and import the module in `/etc/nixos/configuration.nix`:
 
@@ -149,6 +163,10 @@ pacman.
 3. Include your compositor's snippet ([Compositor](#compositor)); the module links the deploy folder to
    `/run/current-system/sw/share/prism/deploy`.
 
+After the first rebuild, log out and back in once: group membership and session variables reach only new
+logins. After later rebuilds, `systemctl --user restart prismd` is enough (open apps keep running);
+`journalctl --user -u prismd -f` shows its log.
+
 **Updating**: `git pull` in the clone, then `sudo nixos-rebuild switch`. Each rebuild copies the checkout
 into the Nix store (without `target/` and `.git`) and builds it; the first build takes a while (see the note
 under [build from source](#any-distribution-build-from-source)).
@@ -157,6 +175,17 @@ under [build from source](#any-distribution-build-from-source)).
 (imported as `./prism/module.nix`), but then they are no longer inside a checkout, so
 `programs.prism.src = /home/you/prism;` must say where it is. Without it the rebuild stops with
 "package.nix is not inside a Prism checkout".
+
+### Your own scripts
+
+Most NixOS programs run through a wrapper, so their process name is not the program's: Ghostty runs as
+`.ghostty-wrapped` and gnome-keyring as `.gnome-keyring-daemon-wrapped` (`/proc/<pid>/comm` keeps the first
+15 characters, e.g. `.ghostty-wrappe`). A matugen hook such as `pkill -USR2 -x ghostty` (reload Ghostty's
+colours) then finds nothing; match both names: `pkill -USR2 -x 'ghostty|\.ghostty-wrappe'`. Scripts that
+change the theme with `gsettings` work once the module is in place (see GSettings above).
+
+Fonts (Nerd Fonts and others) go in `fonts.packages`, e.g. `fonts.packages = [ pkgs.nerd-fonts.jetbrains-mono ];`,
+then `systemctl --user restart prismd` so Prism's font lists see them.
 
 ### Options
 
